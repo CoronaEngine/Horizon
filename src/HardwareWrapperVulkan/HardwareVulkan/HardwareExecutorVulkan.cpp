@@ -2,6 +2,7 @@
 
 #include "corona/kernel/core/i_logger.h"
 #include <algorithm>
+#include <chrono>
 
 struct GraphicsSubmitChainState
 {
@@ -309,7 +310,15 @@ DeviceManager::QueueUtils *HardwareExecutorVulkan::pickQueueAndCommit(std::atomi
                                                                       std::vector<DeviceManager::QueueUtils> &currentQueues,
                                                                       std::function<bool(DeviceManager::QueueUtils *currentRecordQueue)> commitCommand)
 {
+    if (currentQueues.empty())
+    {
+        CFW_LOG_ERROR("[pickQueueAndCommit] No queues available for submission");
+        return nullptr;
+    }
+
     DeviceManager::QueueUtils *queue;
+    size_t consecutiveInvalidTimelineValues = 0;
+    auto lastInvalidTimelineLog = std::chrono::steady_clock::time_point{};
 
     while (true)
     {
@@ -348,10 +357,26 @@ DeviceManager::QueueUtils *HardwareExecutorVulkan::pickQueueAndCommit(std::atomi
                 if (timelineCounterValue == UINT64_MAX)
                 {
                     queue->queueMutex->unlock();
-                    CFW_LOG_ERROR("[pickQueueAndCommit] Queue {} timeline semaphore has invalid value UINT64_MAX, skipping",
-                                  queueIndex);
+                    ++consecutiveInvalidTimelineValues;
+
+                    auto const now = std::chrono::steady_clock::now();
+                    if (lastInvalidTimelineLog.time_since_epoch().count() == 0 ||
+                        now - lastInvalidTimelineLog >= std::chrono::seconds(1))
+                    {
+                        CFW_LOG_ERROR("[pickQueueAndCommit] Queue {} timeline semaphore has invalid value UINT64_MAX, skipping",
+                                      queueIndex);
+                        lastInvalidTimelineLog = now;
+                    }
+
+                    if (consecutiveInvalidTimelineValues >= currentQueues.size())
+                    {
+                        CFW_LOG_ERROR("[pickQueueAndCommit] All {} queues have invalid timeline semaphores; aborting submit",
+                                      currentQueues.size());
+                        return nullptr;
+                    }
                     continue; // 跳过这个队列，尝试下一个
                 }
+                consecutiveInvalidTimelineValues = 0;
 
                 if (timelineCounterValue >= queue->timelineValue->load(std::memory_order_acquire))
                 {
@@ -673,6 +698,15 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit()
         default:
             CFW_LOG_ERROR("Unknown executor type in HardwareExecutorVulkan!");
             break;
+        }
+
+        if (submittedQueue == nullptr)
+        {
+            this->currentRecordQueue = nullptr;
+            this->lastSignalValue = 0;
+            waitSemaphores.clear();
+            signalSemaphores.clear();
+            waitFence = VK_NULL_HANDLE;
         }
 
         if (queueType == CommandRecordVulkan::ExecutorType::Graphics &&

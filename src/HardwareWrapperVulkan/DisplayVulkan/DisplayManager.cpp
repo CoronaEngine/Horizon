@@ -657,6 +657,10 @@ bool DisplayManager::displayFrame(void *surface, HardwareImage displayImage)
         *displayDeviceExecutor << &blitCmd << &transitionCmd
                                << displayDeviceExecutor->wait(waitSemaphoreInfos, signalSemaphoreInfos)
                                << displayDeviceExecutor->commit();
+        if (displayDeviceExecutor->currentRecordQueue == nullptr)
+        {
+            return false;
+        }
 
         VkPresentInfoKHR presentInfo{};
         presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
