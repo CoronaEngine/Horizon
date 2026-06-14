@@ -23,6 +23,8 @@ ImageFormatInfo convertImageFormat(ImageFormat format)
         return {VK_FORMAT_R8G8B8A8_SINT, 4, false};
     case ImageFormat::RGBA8_SRGB:
         return {VK_FORMAT_R8G8B8A8_SRGB, 4, false};
+    case ImageFormat::RGBA8_UNORM:
+        return {VK_FORMAT_R8G8B8A8_UNORM, 4, false};
     case ImageFormat::RGBA16_UINT:
         return {VK_FORMAT_R16G16B16A16_UINT, 8, false};
     case ImageFormat::RGBA16_SINT:

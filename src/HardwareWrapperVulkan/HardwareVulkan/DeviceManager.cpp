@@ -81,7 +81,7 @@ void DeviceManager::cleanUpDeviceManager()
         return;
     }
 
-    vkDeviceWaitIdle(logicalDevice);
+    waitIdle();
 
     // 清理跨设备导入的 semaphore
     for (auto &[foreignSem, localSem] : importedTimelineSemaphores)
@@ -112,6 +112,45 @@ void DeviceManager::cleanUpDeviceManager()
     currentGraphicsQueueIndex = 0;
     currentComputeQueueIndex = 0;
     currentTransferQueueIndex = 0;
+}
+
+void DeviceManager::waitIdle()
+{
+    if (logicalDevice == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    std::vector<std::shared_ptr<std::mutex>> mutexes;
+    auto collectMutexes = [&mutexes](const std::vector<QueueUtils> &queues)
+    {
+        for (const auto &queue : queues)
+        {
+            if (queue.queueMutex)
+            {
+                mutexes.push_back(queue.queueMutex);
+            }
+        }
+    };
+    collectMutexes(graphicsQueues);
+    collectMutexes(computeQueues);
+    collectMutexes(transferQueues);
+
+    std::sort(mutexes.begin(), mutexes.end(),
+              [](const auto &lhs, const auto &rhs) { return lhs.get() < rhs.get(); });
+    mutexes.erase(std::unique(mutexes.begin(), mutexes.end(),
+                             [](const auto &lhs, const auto &rhs) {
+                                 return lhs.get() == rhs.get();
+                             }),
+                  mutexes.end());
+
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(mutexes.size());
+    for (const auto &mutex : mutexes)
+    {
+        locks.emplace_back(*mutex);
+    }
+    vkDeviceWaitIdle(logicalDevice);
 }
 
 void DeviceManager::destroyQueueResources(std::vector<QueueUtils> &queues)
@@ -403,9 +442,10 @@ std::vector<DeviceManager::QueueUtils> DeviceManager::pickAvailableQueues(std::f
         }
     };
 
+    // DisplayManager is the only caller. Presentation work also records
+    // graphics/transfer barriers, so dedicated compute/transfer queues are not
+    // valid candidates even if the surface reports present support.
     addMatchingQueues(graphicsQueues);
-    addMatchingQueues(computeQueues);
-    addMatchingQueues(transferQueues);
 
     return result;
 }

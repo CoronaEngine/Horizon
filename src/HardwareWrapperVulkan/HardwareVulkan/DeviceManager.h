@@ -52,6 +52,7 @@ class DeviceManager
 
     void initDeviceManager(const CreateCallback &createCallback, const VkInstance &vkInstance, const VkPhysicalDevice &physicalDevice);
     void cleanUpDeviceManager();
+    void waitIdle();
 
     ExternalSemaphoreHandle exportSemaphore(VkSemaphore &semaphore);
 

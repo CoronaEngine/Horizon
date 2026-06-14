@@ -22,7 +22,7 @@ void DisplayManager::cleanUpDisplayManager()
 
     if (device != VK_NULL_HANDLE)
     {
-        vkDeviceWaitIdle(device);
+        displayDevice->deviceManager.waitIdle();
     }
 
     // 按照正确的顺序清理资源
@@ -55,7 +55,6 @@ void DisplayManager::cleanUpDisplayManager()
     // 清理状态
     presentQueues.clear();
     mainDeviceExecutor.reset();
-    //displayDeviceExecutors.clear();
     displayDeviceExecutor.reset();
     waitedExecutor.reset();
     displaySurface = nullptr;
@@ -79,14 +78,6 @@ void DisplayManager::cleanupSyncObjects()
         }
     }
     acquireFences.clear();
-
-    // for (auto& fence : copyFences) {
-    //     if (fence != VK_NULL_HANDLE) {
-    //         vkDestroyFence(device, fence, nullptr);
-    //         fence = VK_NULL_HANDLE;
-    //     }
-    // }
-    // copyFences.clear();
 
     for (auto &sem : imageAvailableSemaphores)
     {
@@ -210,13 +201,6 @@ void DisplayManager::createSyncObjects()
         coronaHardwareCheck(vkCreateFence(device, &fenceInfo, nullptr, &acquireFences[i]));
     }
 
-    // CFW_LOG_INFO("Using Acquire Fence for present synchronization (VK_EXT_swapchain_maintenance1 removed)");
-
-    /*displayDeviceExecutors.resize(imageCount);
-    for (size_t i = 0; i < imageCount; i++)
-    {
-        displayDeviceExecutors[i] = std::make_shared<HardwareExecutorVulkan>(displayDevice);
-    }*/
 }
 
 void DisplayManager::createVkSurface(void *surface)
@@ -335,7 +319,7 @@ void DisplayManager::createSwapChain()
     surfaceFormat = formats[0];
     for (const auto &availableFormat : formats)
     {
-        if (availableFormat.format == VK_FORMAT_R8G8B8A8_SRGB &&
+        if (availableFormat.format == VK_FORMAT_R8G8B8A8_UNORM &&
             availableFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
         {
             surfaceFormat = availableFormat;
@@ -386,19 +370,9 @@ void DisplayManager::createSwapChain()
         throw std::runtime_error("Swapchain does not support required image usage flags");
     }
 
-    std::vector<uint32_t> queueFamilies(displayDevice->deviceManager.getQueueFamilyNumber());
-    std::iota(queueFamilies.begin(), queueFamilies.end(), 0);
-
-    if (queueFamilies.size() > 1)
-    {
-        createInfo.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
-        createInfo.queueFamilyIndexCount = static_cast<uint32_t>(queueFamilies.size());
-        createInfo.pQueueFamilyIndices = queueFamilies.data();
-    }
-    else
-    {
-        createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    }
+    // Rendering and presentation both use graphics+present queues. Keep the
+    // swapchain exclusive instead of advertising every device queue family.
+    createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
     createInfo.preTransform = capabilities.currentTransform;
     createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -435,6 +409,7 @@ void DisplayManager::createSwapChain()
         swapChainImages[i].imageHandle = swapChainVkImages[i];
         swapChainImages[i].imageSize = displaySize;
         swapChainImages[i].imageFormat = surfaceFormat.format;
+        swapChainImages[i].imageUsage = createInfo.imageUsage;
         swapChainImages[i].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         swapChainImages[i].arrayLayers = 1;
         swapChainImages[i].mipLevels = 1;
@@ -448,11 +423,9 @@ void DisplayManager::createSwapChain()
 
 void DisplayManager::recreateSwapChain()
 {
-    VkDevice device = displayDevice->deviceManager.getLogicalDevice();
-    vkDeviceWaitIdle(device);
+    displayDevice->deviceManager.waitIdle();
 
     cleanupSyncObjects();
-    //displayDeviceExecutors.clear();
     cleanupSwapChainImages();
 
     createSwapChain();
@@ -580,7 +553,6 @@ bool DisplayManager::displayFrame(void *surface, HardwareImage displayImage)
         if (waitedExecutor)
         {
             mainDeviceExecutor->wait(*waitedExecutor);
-            //displayDeviceExecutors[currentFrame]->wait(*waitedExecutor);
             displayDeviceExecutor->wait(*waitedExecutor);
         }
 
@@ -659,7 +631,7 @@ bool DisplayManager::displayFrame(void *surface, HardwareImage displayImage)
             waitInfo.pNext = nullptr;
             waitInfo.semaphore = imageAvailableSemaphores[currentFrame];
             waitInfo.value = 0;
-            waitInfo.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            waitInfo.stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
             waitSemaphoreInfos.push_back(waitInfo);
         }
 
@@ -681,10 +653,6 @@ bool DisplayManager::displayFrame(void *surface, HardwareImage displayImage)
                                                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                                    VK_ACCESS_2_NONE);
 
-        /**displayDeviceExecutors[currentFrame] << &blitCmd << &transitionCmd
-                                              << displayDeviceExecutors[currentFrame]->wait(waitSemaphoreInfos, signalSemaphoreInfos)
-                                              << displayDeviceExecutors[currentFrame]->commit();*/
-
         displayDeviceExecutor->waitFence = acquireFences[currentFrame];
         *displayDeviceExecutor << &blitCmd << &transitionCmd
                                << displayDeviceExecutor->wait(waitSemaphoreInfos, signalSemaphoreInfos)
@@ -697,53 +665,23 @@ bool DisplayManager::displayFrame(void *surface, HardwareImage displayImage)
         presentInfo.swapchainCount = 1;
         presentInfo.pSwapchains = &swapChain;
         presentInfo.pImageIndices = &imageIndex;
-        presentInfo.pNext = nullptr;  // 不再使用 VkSwapchainPresentFenceInfoKHR
+        presentInfo.pNext = nullptr;
 
-        // 移除: VK_EXT_swapchain_maintenance1 相关代码
-        // VkSwapchainPresentFenceInfoKHR presentFenceInfo{};
-        // presentFenceInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR;
-        // presentFenceInfo.swapchainCount = 1;
-        // presentFenceInfo.pFences = &presentFences[currentFrame];
-        // presentFenceInfo.pNext = const_cast<void *>(presentInfo.pNext);
-        // presentInfo.pNext = &presentFenceInfo;
-
-        bool presentOutOfDate = false;
-        auto commitToQueue = [&](DeviceManager::QueueUtils *currentRecordQueue) -> bool {
-            // 让 pickQueueAndCommit 后续提交使用正确的 present 队列
-            displayDeviceExecutor->currentRecordQueue = currentRecordQueue;
-
-            // 1. 先执行 Present（只依赖 binary semaphore）
-            VkResult presentResult = vkQueuePresentKHR(currentRecordQueue->vkQueue, &presentInfo);
-
-            if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR)
-            {
-                presentOutOfDate = true;
-            }
-            else if (presentResult != VK_SUCCESS)
-            {
-                CFW_LOG_ERROR("vkQueuePresentKHR failed: {}", static_cast<int>(presentResult));
-                return false;
-            }
-
-            // 2. 提交一个空的命令缓冲区来推进 timeline
-            // 这确保 pickQueueAndCommit 增加的 timelineValue 能被 GPU signal
-            vkResetCommandBuffer(currentRecordQueue->commandBuffer, 0);
-
-            VkCommandBufferBeginInfo beginInfo{};
-            beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-
-            vkBeginCommandBuffer(currentRecordQueue->commandBuffer, &beginInfo);
-            vkEndCommandBuffer(currentRecordQueue->commandBuffer); // 空命令
-
-            return true;
-        };
-
-        displayDeviceExecutor->pickQueueAndCommit(currentQueueIndex, presentQueues, commitToQueue);
-        if (presentOutOfDate)
+        auto& presentQueue = presentQueues[currentQueueIndex.fetch_add(1) % presentQueues.size()];
+        VkResult presentResult = VK_SUCCESS;
+        {
+            std::lock_guard<std::mutex> presentLock(*presentQueue.queueMutex);
+            presentResult = vkQueuePresentKHR(presentQueue.vkQueue, &presentInfo);
+        }
+        if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR)
         {
             recreateSwapChain();
             return true;
+        }
+        if (presentResult != VK_SUCCESS)
+        {
+            CFW_LOG_ERROR("vkQueuePresentKHR failed: {}", static_cast<int>(presentResult));
+            return false;
         }
 
         currentFrame = (currentFrame + 1) % swapChainImages.size();

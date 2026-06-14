@@ -151,7 +151,7 @@ ComputePipelineVulkan::~ComputePipelineVulkan()
 
     if (device != VK_NULL_HANDLE)
     {
-        vkDeviceWaitIdle(device);
+        globalHardwareContext.getMainDevice()->deviceManager.waitIdle();
 
         if (pipeline != VK_NULL_HANDLE)
         {

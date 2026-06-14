@@ -44,7 +44,7 @@ void ResourceManager::cleanUpResourceManager()
     VkDevice logicalDevice = device->getLogicalDevice();
 
     // 等待设备空闲
-    vkDeviceWaitIdle(logicalDevice);
+    device->waitIdle();
 
     // 清理bindless描述符相关资源
     for (auto &bindlessDesc : bindlessDescriptors)
@@ -873,11 +873,11 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer)
             VkResult result = vkWaitSemaphores(device->getLogicalDevice(), &waitInfo, timeoutNs);
             if (result == VK_TIMEOUT) {
                 CFW_LOG_WARNING("[ResourceManager] destroyBuffer: timeout waiting for GPU operations, forcing device wait");
-                vkDeviceWaitIdle(device->getLogicalDevice());
+                device->waitIdle();
             } else if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
                 CFW_LOG_ERROR("[ResourceManager] destroyBuffer: vkWaitSemaphores failed with {}", static_cast<int>(result));
                 // 回退到 vkDeviceWaitIdle
-                vkDeviceWaitIdle(device->getLogicalDevice());
+                device->waitIdle();
             }
             // 如果是 VK_ERROR_DEVICE_LOST，不再调用任何 Vulkan API，直接清理
         } else {

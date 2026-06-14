@@ -2,7 +2,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <numeric>
 #include <unordered_map>
 
 #include "Horizon.h"
@@ -60,7 +59,6 @@ class DisplayManager
     std::shared_ptr<HardwareExecutorVulkan> waitedExecutor;
     std::shared_ptr<HardwareExecutorVulkan> mainDeviceExecutor;
     std::shared_ptr<HardwareExecutorVulkan> displayDeviceExecutor;
-    //std::vector<std::shared_ptr<HardwareExecutorVulkan>> displayDeviceExecutors;
 
     // 内部方法
     void cleanUpDisplayManager();

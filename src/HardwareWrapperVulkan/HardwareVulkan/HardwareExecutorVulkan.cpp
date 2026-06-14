@@ -397,31 +397,31 @@ DeviceManager::QueueUtils *HardwareExecutorVulkan::pickQueueAndCommit(std::atomi
         return nullptr;
     }
 
-    // P0 修复：确保 currentRecordQueue 始终指向本次选出的队列
-    // commit() 的 lambda 已经设置了此值（幂等），但外部调用者（如 displayFrame 的 present lambda）
-    // 可能不会设置。统一在此处赋值，保证后续 timeline 管理和 vkQueueSubmit2 作用于正确的队列。
+    // Keep the public state in sync for wait(), but use the locked local queue
+    // throughout this submit. Another submission must never redirect this
+    // command buffer or timeline operation to a different queue family.
     this->currentRecordQueue = queue;
 
     {
 
         VkCommandBufferSubmitInfo commandBufferSubmitInfo{};
         commandBufferSubmitInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-        commandBufferSubmitInfo.commandBuffer = currentRecordQueue->commandBuffer;
+        commandBufferSubmitInfo.commandBuffer = queue->commandBuffer;
 
         // 用单次 fetch_add 同时获取 wait 和 signal 值，消除两次原子操作间的竞态窗口
-        uint64_t waitValue = currentRecordQueue->timelineValue->fetch_add(1);
+        uint64_t waitValue = queue->timelineValue->fetch_add(1);
         uint64_t signalValue = waitValue + 1;
 
         VkSemaphoreSubmitInfo timelineWaitSemaphoreSubmitInfo{};
         timelineWaitSemaphoreSubmitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-        timelineWaitSemaphoreSubmitInfo.semaphore = currentRecordQueue->timelineSemaphore;
+        timelineWaitSemaphoreSubmitInfo.semaphore = queue->timelineSemaphore;
         timelineWaitSemaphoreSubmitInfo.value = waitValue;
         timelineWaitSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         waitSemaphores.push_back(timelineWaitSemaphoreSubmitInfo);
 
         VkSemaphoreSubmitInfo timelineSignalSemaphoreSubmitInfo{};
         timelineSignalSemaphoreSubmitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-        timelineSignalSemaphoreSubmitInfo.semaphore = currentRecordQueue->timelineSemaphore;
+        timelineSignalSemaphoreSubmitInfo.semaphore = queue->timelineSemaphore;
         timelineSignalSemaphoreSubmitInfo.value = signalValue;
         timelineSignalSemaphoreSubmitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         signalSemaphores.push_back(timelineSignalSemaphoreSubmitInfo);
@@ -503,7 +503,7 @@ DeviceManager::QueueUtils *HardwareExecutorVulkan::pickQueueAndCommit(std::atomi
             CFW_LOG_ERROR("[commit] Aborting submit due to invalid semaphore state");
             // 回滚 fetch_add：提交未发生，timeline 值不应递增，
             // 否则 semaphore counter 永远无法追上 timelineValue 导致死锁
-            currentRecordQueue->timelineValue->fetch_sub(1);
+            queue->timelineValue->fetch_sub(1);
             waitSemaphores.clear();
             signalSemaphores.clear();
             waitFence = VK_NULL_HANDLE;
@@ -520,12 +520,12 @@ DeviceManager::QueueUtils *HardwareExecutorVulkan::pickQueueAndCommit(std::atomi
         submitInfo.commandBufferInfoCount = 1;
         submitInfo.pCommandBufferInfos = &commandBufferSubmitInfo;
 
-        VkResult result = vkQueueSubmit2(currentRecordQueue->vkQueue, 1, &submitInfo, waitFence);
+        VkResult result = vkQueueSubmit2(queue->vkQueue, 1, &submitInfo, waitFence);
         if (result != VK_SUCCESS)
         {
             CFW_LOG_ERROR("Failed to submit command buffer! VkResult: {}", coronaHardwareResultStr(result));
             // 提交失败：回滚 timeline 值，解锁 mutex，避免死锁
-            currentRecordQueue->timelineValue->fetch_sub(1);
+            queue->timelineValue->fetch_sub(1);
             waitSemaphores.clear();
             signalSemaphores.clear();
             waitFence = VK_NULL_HANDLE;
@@ -541,7 +541,7 @@ DeviceManager::QueueUtils *HardwareExecutorVulkan::pickQueueAndCommit(std::atomi
         {
             deferredReleaseQueue.push_back({signalValue,
                                             std::move(resource),
-                                            currentRecordQueue->timelineSemaphore});
+                                            queue->timelineSemaphore});
         }
         localPendingResources.clear();
 
@@ -550,7 +550,7 @@ DeviceManager::QueueUtils *HardwareExecutorVulkan::pickQueueAndCommit(std::atomi
         {
             deferredReleaseQueue.push_back({signalValue,
                                             std::move(resource),
-                                            currentRecordQueue->timelineSemaphore});
+                                            queue->timelineSemaphore});
         }
         pendingResources.clear();
     }
@@ -655,32 +655,17 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit()
                                                 commitToQueue);
             break;
         case CommandRecordVulkan::ExecutorType::Compute:
-            if (!hardwareContext->deviceManager.computeQueues.empty())
-            {
-                submittedQueue = pickQueueAndCommit(hardwareContext->deviceManager.currentComputeQueueIndex,
-                                                    hardwareContext->deviceManager.computeQueues,
-                                                    commitToQueue);
-            }
-            else
-            {
-                submittedQueue = pickQueueAndCommit(hardwareContext->deviceManager.currentGraphicsQueueIndex,
-                                                    hardwareContext->deviceManager.graphicsQueues,
-                                                    commitToQueue);
-            }
+            // Resource ownership transfers between dedicated queue families are
+            // not modeled yet. Graphics queues support the complete graphics,
+            // compute and transfer stage set used by the generated barriers.
+            submittedQueue = pickQueueAndCommit(hardwareContext->deviceManager.currentGraphicsQueueIndex,
+                                                hardwareContext->deviceManager.graphicsQueues,
+                                                commitToQueue);
             break;
         case CommandRecordVulkan::ExecutorType::Transfer:
-            if (!hardwareContext->deviceManager.transferQueues.empty())
-            {
-                submittedQueue = pickQueueAndCommit(hardwareContext->deviceManager.currentTransferQueueIndex,
-                                                    hardwareContext->deviceManager.transferQueues,
-                                                    commitToQueue);
-            }
-            else
-            {
-                submittedQueue = pickQueueAndCommit(hardwareContext->deviceManager.currentGraphicsQueueIndex,
-                                                    hardwareContext->deviceManager.graphicsQueues,
-                                                    commitToQueue);
-            }
+            submittedQueue = pickQueueAndCommit(hardwareContext->deviceManager.currentGraphicsQueueIndex,
+                                                hardwareContext->deviceManager.graphicsQueues,
+                                                commitToQueue);
             break;
         case CommandRecordVulkan::ExecutorType::Invalid:
             CFW_LOG_ERROR("No valid command to commit in HardwareExecutorVulkan!");
@@ -697,7 +682,7 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit()
             this->lastSignalValue > 0)
         {
             gGraphicsSubmitChains[graphicsSubmitChainDevice] =
-                {this->currentRecordQueue->timelineSemaphore, this->lastSignalValue};
+                {submittedQueue->timelineSemaphore, this->lastSignalValue};
         }
 
         commandList.clear();
