@@ -1,5 +1,5 @@
 ﻿#include "ResourceManager.h"
-
+#include <numeric>
 #include "HardwareWrapperVulkan/HardwareContext.h"
 #include "HardwareWrapperVulkan/ResourcePool.h"
 
