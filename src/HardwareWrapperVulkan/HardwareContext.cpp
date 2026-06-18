@@ -32,7 +32,8 @@ HardwareContext::HardwareContext()
     std::vector<VkPhysicalDevice> devices(deviceCount);
     vkEnumeratePhysicalDevices(vkInstance, &deviceCount, devices.data());
 
-    hardwareUtils.reserve(devices.size());
+    VkPhysicalDevice selectedPhysicalDevice = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties selectedProperties{};
     for (const auto &physicalDevice : devices)
     {
         VkPhysicalDeviceProperties properties{};
@@ -48,16 +49,29 @@ HardwareContext::HardwareContext()
             continue;
         }
 
-        auto utils = std::make_shared<HardwareUtils>();
-        utils->deviceManager.initDeviceManager(hardwareCreateInfos, vkInstance, physicalDevice);
-        utils->resourceManager.initResourceManager(utils->deviceManager);
-        hardwareUtils.push_back(std::move(utils));
+        if (selectedPhysicalDevice == VK_NULL_HANDLE ||
+            getDeviceTypePriority(properties.deviceType) <
+                getDeviceTypePriority(selectedProperties.deviceType))
+        {
+            selectedPhysicalDevice = physicalDevice;
+            selectedProperties = properties;
+        }
     }
 
-    if (hardwareUtils.empty())
+    if (selectedPhysicalDevice == VK_NULL_HANDLE)
     {
         throw std::runtime_error("No Vulkan 1.4-capable GPU found.");
     }
+
+    // Volk exposes one global device dispatch table in this build. Creating
+    // multiple logical devices would make the last device overwrite calls for
+    // the selected main device. Cross-device rendering is not enabled here, so
+    // initialize only the preferred device.
+    hardwareUtils.reserve(1);
+    auto utils = std::make_shared<HardwareUtils>();
+    utils->deviceManager.initDeviceManager(hardwareCreateInfos, vkInstance, selectedPhysicalDevice);
+    utils->resourceManager.initResourceManager(utils->deviceManager);
+    hardwareUtils.push_back(std::move(utils));
 
     //setupCrossDeviceSemaphores();
 
@@ -95,8 +109,6 @@ void HardwareContext::prepareFeaturesChain()
     hardwareCreateInfos.requiredInstanceExtensions = [](const VkInstance &, const VkPhysicalDevice &) {
         std::set<const char *> extensions{
             "VK_KHR_surface",
-            // VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME,      // 移除: 未使用且部分设备不支持
-            // VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, // 移除: surface_maintenance1 的依赖
             VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
             VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
             VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME};
@@ -116,7 +128,6 @@ void HardwareContext::prepareFeaturesChain()
     hardwareCreateInfos.requiredDeviceExtensions = [](const VkInstance &, const VkPhysicalDevice &) {
         return std::set<const char *>{
             VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-            // VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,  // 移除: 部分 AMD 核显不支持
             VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
             VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
             VK_KHR_MULTIVIEW_EXTENSION_NAME,
@@ -144,6 +155,7 @@ void HardwareContext::prepareFeaturesChain()
         features.shaderInt16 = VK_TRUE;
         features.wideLines = VK_TRUE;
         features.fragmentStoresAndAtomics = VK_TRUE;
+        features.geometryShader = VK_TRUE;
 
         VkPhysicalDeviceVulkan11Features features11{};
         features11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -158,6 +170,7 @@ void HardwareContext::prepareFeaturesChain()
         features12.shaderUniformBufferArrayNonUniformIndexing = VK_TRUE;
         features12.descriptorBindingUniformBufferUpdateAfterBind = VK_TRUE;
         features12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+        features12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
         features12.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
         features12.descriptorBindingPartiallyBound = VK_TRUE;
         features12.runtimeDescriptorArray = VK_TRUE;
@@ -169,11 +182,7 @@ void HardwareContext::prepareFeaturesChain()
         VkPhysicalDeviceVulkan13Features features13{};
         features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         features13.synchronization2 = VK_TRUE;
-
-        // 移除: swapchainMaintenance1 特性 (部分 AMD 核显不支持)
-        // VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT features_swapchain_maintenance1{};
-        // features_swapchain_maintenance1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
-        // features_swapchain_maintenance1.swapchainMaintenance1 = VK_TRUE;
+        features13.shaderDemoteToHelperInvocation = VK_TRUE;
 
         return (DeviceFeaturesChain() | features | features11 | features12 | features13);
     };

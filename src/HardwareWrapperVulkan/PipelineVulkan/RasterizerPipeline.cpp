@@ -328,7 +328,7 @@ RasterizerPipelineVulkan::~RasterizerPipelineVulkan()
 
     if (device != VK_NULL_HANDLE)
     {
-        vkDeviceWaitIdle(device);
+        globalHardwareContext.getMainDevice()->deviceManager.waitIdle();
 
         if (frameBuffers != VK_NULL_HANDLE)
         {
@@ -378,7 +378,7 @@ void RasterizerPipelineVulkan::invalidateFramebufferResources()
 
     if (device != VK_NULL_HANDLE)
     {
-        vkDeviceWaitIdle(device);
+        globalHardwareContext.getMainDevice()->deviceManager.waitIdle();
 
         if (frameBuffers != VK_NULL_HANDLE)
         {
@@ -628,7 +628,27 @@ void RasterizerPipelineVulkan::createGraphicsPipeline(EmbeddedShader::ShaderCode
     colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
 
-    std::vector<VkPipelineColorBlendAttachmentState> colorBlendAttachments(renderTargets.size(), colorBlendAttachment);
+    std::vector<VkPipelineColorBlendAttachmentState> colorBlendAttachments;
+    colorBlendAttachments.reserve(renderTargets.size());
+    for (const auto &renderTarget : renderTargets)
+    {
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        {
+            const auto handle = globalImageStorages.acquire_read(renderTarget.getImageID());
+            format = handle->imageFormat;
+        }
+
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(
+            mainDevice->deviceManager.getPhysicalDevice(), format, &properties);
+
+        auto attachment = colorBlendAttachment;
+        attachment.blendEnable =
+            (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)
+                ? VK_TRUE
+                : VK_FALSE;
+        colorBlendAttachments.push_back(attachment);
+    }
 
     VkPipelineColorBlendStateCreateInfo colorBlending{};
     colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;

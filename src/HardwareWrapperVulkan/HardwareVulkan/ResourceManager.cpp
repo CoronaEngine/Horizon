@@ -1,5 +1,5 @@
 ﻿#include "ResourceManager.h"
-
+#include <numeric>
 #include "HardwareWrapperVulkan/HardwareContext.h"
 #include "HardwareWrapperVulkan/ResourcePool.h"
 
@@ -44,7 +44,7 @@ void ResourceManager::cleanUpResourceManager()
     VkDevice logicalDevice = device->getLogicalDevice();
 
     // 等待设备空闲
-    vkDeviceWaitIdle(logicalDevice);
+    device->waitIdle();
 
     // 清理bindless描述符相关资源
     for (auto &bindlessDesc : bindlessDescriptors)
@@ -630,35 +630,85 @@ VkImageView ResourceManager::createImageView(ImageHardwareWrap &image, uint32_t 
 
 void ResourceManager::destroyImage(ImageHardwareWrap &image)
 {
-    if (vmaAllocator == VK_NULL_HANDLE)
+    if (vmaAllocator == VK_NULL_HANDLE || image.imageHandle == VK_NULL_HANDLE)
     {
         return;
     }
 
     VkDevice logicalDevice = device->getLogicalDevice();
 
-    // if (image.generateMips) {
-    //     // 清理每个 mip level 的视图
-    //     for (auto& mipView : image.mipLevelImageViews) {
-    //         if (mipView != VK_NULL_HANDLE) {
-    //             vkDestroyImageView(logicalDevice, mipView, nullptr);
-    //         }
-    //     }
-    //     image.mipLevelImageViews.clear();
-    // }
+    std::vector<VkSemaphore> semaphores;
+    std::vector<uint64_t> waitValues;
 
-    // 清理主 ImageView
-    /*if (image.imageView != VK_NULL_HANDLE) {
-        vkDestroyImageView(logicalDevice, image.imageView, nullptr);
+    auto collectQueueSemaphores = [&](const std::vector<DeviceManager::QueueUtils> &queues) {
+        for (const auto &queue : queues)
+        {
+            if (queue.timelineSemaphore != VK_NULL_HANDLE && queue.timelineValue)
+            {
+                uint64_t currentValue = queue.timelineValue->load(std::memory_order_acquire);
+                if (currentValue > 0)
+                {
+                    semaphores.push_back(queue.timelineSemaphore);
+                    waitValues.push_back(currentValue);
+                }
+            }
+        }
+    };
+
+    collectQueueSemaphores(device->graphicsQueues);
+    collectQueueSemaphores(device->computeQueues);
+    collectQueueSemaphores(device->transferQueues);
+
+    if (!semaphores.empty())
+    {
+        VkSemaphoreWaitInfo waitInfo{};
+        waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        waitInfo.pNext = nullptr;
+        waitInfo.flags = 0;
+        waitInfo.semaphoreCount = static_cast<uint32_t>(semaphores.size());
+        waitInfo.pSemaphores = semaphores.data();
+        waitInfo.pValues = waitValues.data();
+
+        constexpr uint64_t timeoutNs = 2'000'000'000ULL;
+        VkResult result = vkWaitSemaphores(logicalDevice, &waitInfo, timeoutNs);
+        if (result == VK_TIMEOUT)
+        {
+            CFW_LOG_WARNING("[ResourceManager] destroyImage: timeout waiting for GPU operations, forcing device wait");
+            device->waitIdle();
+        }
+        else if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+        {
+            CFW_LOG_ERROR("[ResourceManager] destroyImage: vkWaitSemaphores failed with {}", static_cast<int>(result));
+            device->waitIdle();
+        }
+    }
+
+    if (image.imageView != VK_NULL_HANDLE)
+    {
         image.imageView = VK_NULL_HANDLE;
-    }*/
+    }
 
-    // 销毁图像
-    /*if (image.imageHandle != VK_NULL_HANDLE) {
-        vmaDestroyImage(vmaAllocator, image.imageHandle, image.imageAlloc);
-        image.imageHandle = VK_NULL_HANDLE;
-        image.imageAlloc = VK_NULL_HANDLE;
-    }*/
+    for (auto &[_, view] : image.allSubViews)
+    {
+        if (view != VK_NULL_HANDLE)
+        {
+            vkDestroyImageView(logicalDevice, view, nullptr);
+            view = VK_NULL_HANDLE;
+        }
+    }
+    image.allSubViews.clear();
+
+    const VkDeviceSize allocationSize = image.imageAllocInfo.size;
+    vmaDestroyImage(vmaAllocator, image.imageHandle, image.imageAlloc);
+    image.imageHandle = VK_NULL_HANDLE;
+    image.imageAlloc = VK_NULL_HANDLE;
+    image.imageAllocInfo = {};
+    image.imageSize = {0, 0};
+    image.bindlessIndex = -1;
+    if (deviceMemorySize >= allocationSize)
+    {
+        deviceMemorySize -= allocationSize;
+    }
 }
 
 ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t elementCount,
@@ -873,11 +923,11 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer)
             VkResult result = vkWaitSemaphores(device->getLogicalDevice(), &waitInfo, timeoutNs);
             if (result == VK_TIMEOUT) {
                 CFW_LOG_WARNING("[ResourceManager] destroyBuffer: timeout waiting for GPU operations, forcing device wait");
-                vkDeviceWaitIdle(device->getLogicalDevice());
+                device->waitIdle();
             } else if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
                 CFW_LOG_ERROR("[ResourceManager] destroyBuffer: vkWaitSemaphores failed with {}", static_cast<int>(result));
                 // 回退到 vkDeviceWaitIdle
-                vkDeviceWaitIdle(device->getLogicalDevice());
+                device->waitIdle();
             }
             // 如果是 VK_ERROR_DEVICE_LOST，不再调用任何 Vulkan API，直接清理
         } else {
