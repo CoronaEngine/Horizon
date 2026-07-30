@@ -1,4 +1,4 @@
-// Disney Principled PBR demo using the same scene as example_ibl (orbs / bunny + IBL probes).
+// Disney Principled PBR chart: 10 parameter rows x 11 value columns (0.0 .. 1.0).
 
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3.h>
@@ -23,7 +23,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,7 +31,9 @@ namespace
 {
 constexpr uint32_t disney_width = 1280;
 constexpr uint32_t disney_height = 720;
-constexpr size_t orb_count = 25;
+constexpr int chart_row_count = 10;
+constexpr int chart_col_count = 11;
+constexpr int chart_sphere_count = chart_row_count * chart_col_count;
 
 const std::filesystem::path asset_root =
     std::filesystem::path(__FILE__).parent_path().parent_path() / "assets";
@@ -152,134 +153,48 @@ struct IblMesh
     std::vector<uint32_t> indices;
 };
 
-uint32_t fourcc(char a, char b, char c, uint8_t d)
+IblMesh make_uv_sphere(int slices, int stacks)
 {
-    return static_cast<uint32_t>(static_cast<uint8_t>(a)) | (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) | (static_cast<uint32_t>(d) << 24);
-}
-
-template <typename T>
-T read_pod(const std::vector<std::byte>& bytes, size_t& cursor)
-{
-    T value {};
-    std::memcpy(&value, bytes.data() + cursor, sizeof(T));
-    cursor += sizeof(T);
-    return value;
-}
-
-IblMesh load_bgfx_mesh(const std::filesystem::path& path)
-{
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file.is_open())
-        throw std::runtime_error("Failed to open mesh file: " + path.string());
-
-    const std::streamsize file_size = file.tellg();
-    file.seekg(0, std::ios::beg);
-    std::vector<std::byte> bytes(static_cast<size_t>(file_size));
-    file.read(reinterpret_cast<char*>(bytes.data()), file_size);
-
-    const uint32_t chunk_vb = fourcc('V', 'B', ' ', 0x1);
-    const uint32_t chunk_ib = fourcc('I', 'B', ' ', 0x0);
-    const uint32_t chunk_pri = fourcc('P', 'R', 'I', 0x0);
-
-    constexpr uint16_t attrib_id_position = 0x0001;
-    constexpr uint16_t attrib_id_normal = 0x0002;
-    constexpr uint16_t attrib_type_id_uint8 = 0x0001;
-    constexpr uint16_t attrib_type_id_float = 0x0004;
-
     IblMesh mesh;
-    uint32_t group_base_vertex = 0;
-    size_t cursor = 0;
+    mesh.vertices.reserve(static_cast<size_t>((slices + 1) * (stacks + 1)));
+    mesh.indices.reserve(static_cast<size_t>(slices * stacks * 6));
 
-    while (cursor + sizeof(uint32_t) <= bytes.size())
+    for (int y = 0; y <= stacks; ++y)
     {
-        const uint32_t chunk = read_pod<uint32_t>(bytes, cursor);
-        if (chunk == chunk_vb)
+        const float v = static_cast<float>(y) / static_cast<float>(stacks);
+        const float phi = v * glm::pi<float>();
+        const float sin_phi = std::sin(phi);
+        const float cos_phi = std::cos(phi);
+
+        for (int x = 0; x <= slices; ++x)
         {
-            cursor += 16 + 24 + 64;
+            const float u = static_cast<float>(x) / static_cast<float>(slices);
+            const float theta = u * glm::two_pi<float>();
+            const float sin_theta = std::sin(theta);
+            const float cos_theta = std::cos(theta);
 
-            const uint8_t num_attrs = read_pod<uint8_t>(bytes, cursor);
-            const uint16_t stride = read_pod<uint16_t>(bytes, cursor);
-
-            int32_t position_offset = -1;
-            int32_t normal_offset = -1;
-            uint16_t normal_type = 0;
-            for (uint8_t i = 0; i < num_attrs; ++i)
-            {
-                const uint16_t attr_offset = read_pod<uint16_t>(bytes, cursor);
-                const uint16_t attr_id = read_pod<uint16_t>(bytes, cursor);
-                cursor += 1;
-                const uint16_t type_id = read_pod<uint16_t>(bytes, cursor);
-                cursor += 2;
-
-                if (attr_id == attrib_id_position)
-                    position_offset = attr_offset;
-                if (attr_id == attrib_id_normal)
-                {
-                    normal_offset = attr_offset;
-                    normal_type = type_id;
-                }
-            }
-
-            if (position_offset < 0 || normal_offset < 0)
-                throw std::runtime_error("Mesh misses position/normal attribute: " + path.string());
-
-            const uint16_t num_vertices = read_pod<uint16_t>(bytes, cursor);
-            group_base_vertex = static_cast<uint32_t>(mesh.vertices.size());
-            mesh.vertices.reserve(mesh.vertices.size() + num_vertices);
-
-            for (uint16_t v = 0; v < num_vertices; ++v)
-            {
-                const std::byte* vertex_data = bytes.data() + cursor + static_cast<size_t>(v) * stride;
-
-                IblVertex vertex;
-                std::memcpy(vertex.position.data(), vertex_data + position_offset, sizeof(float) * 3);
-
-                if (normal_type == attrib_type_id_uint8)
-                {
-                    uint8_t packed[3];
-                    std::memcpy(packed, vertex_data + normal_offset, 3);
-                    for (int c = 0; c < 3; ++c)
-                        vertex.normal[c] = static_cast<float>(packed[c]) / 255.0f * 2.0f - 1.0f;
-                }
-                else if (normal_type == attrib_type_id_float)
-                {
-                    std::memcpy(vertex.normal.data(), vertex_data + normal_offset, sizeof(float) * 3);
-                }
-                else
-                {
-                    throw std::runtime_error("Unsupported normal attribute type in mesh: " + path.string());
-                }
-
-                mesh.vertices.push_back(vertex);
-            }
-            cursor += static_cast<size_t>(num_vertices) * stride;
+            IblVertex vertex;
+            vertex.normal = { sin_phi * cos_theta, cos_phi, sin_phi * sin_theta };
+            vertex.position = vertex.normal;
+            mesh.vertices.push_back(vertex);
         }
-        else if (chunk == chunk_ib)
+    }
+
+    for (int y = 0; y < stacks; ++y)
+    {
+        for (int x = 0; x < slices; ++x)
         {
-            const uint32_t num_indices = read_pod<uint32_t>(bytes, cursor);
-            mesh.indices.reserve(mesh.indices.size() + num_indices);
-            for (uint32_t i = 0; i < num_indices; ++i)
-            {
-                const uint16_t index = read_pod<uint16_t>(bytes, cursor);
-                mesh.indices.push_back(group_base_vertex + index);
-            }
-        }
-        else if (chunk == chunk_pri)
-        {
-            const uint16_t material_len = read_pod<uint16_t>(bytes, cursor);
-            cursor += material_len;
-            const uint16_t num_prims = read_pod<uint16_t>(bytes, cursor);
-            for (uint16_t i = 0; i < num_prims; ++i)
-            {
-                const uint16_t name_len = read_pod<uint16_t>(bytes, cursor);
-                cursor += name_len;
-                cursor += 16 + 16 + 24 + 64;
-            }
-        }
-        else
-        {
-            throw std::runtime_error("Unsupported chunk in mesh (compressed?): " + path.string());
+            const uint32_t i0 = static_cast<uint32_t>(y * (slices + 1) + x);
+            const uint32_t i1 = i0 + 1;
+            const uint32_t i2 = i0 + static_cast<uint32_t>(slices + 1);
+            const uint32_t i3 = i2 + 1;
+
+            mesh.indices.push_back(i0);
+            mesh.indices.push_back(i2);
+            mesh.indices.push_back(i1);
+            mesh.indices.push_back(i1);
+            mesh.indices.push_back(i2);
+            mesh.indices.push_back(i3);
         }
     }
 
@@ -301,43 +216,121 @@ struct DisneyMaterial
     float clearcoat_gloss = 1.0f;
 };
 
+enum class ChartParam : int
+{
+    Subsurface = 0,
+    Metallic,
+    Specular,
+    SpecularTint,
+    Roughness,
+    Anisotropic,
+    Sheen,
+    SheenTint,
+    Clearcoat,
+    ClearcoatGloss,
+};
+
+constexpr const char* chart_param_names[] = {
+    "subsurface",     "metallic",      "specular",    "specularTint", "roughness",
+    "anisotropic",    "sheen",         "sheenTint",   "clearcoat",    "clearcoatGloss",
+};
+
+constexpr glm::vec3 chart_row_colors[chart_row_count] = {
+    glm::vec3(1.0f, 1.0f, 1.0f),       // subsurface
+    glm::vec3(1.0f, 0.86f, 0.12f),     // metallic
+    glm::vec3(0.92f, 0.12f, 0.12f),    // specular
+    glm::vec3(0.92f, 0.12f, 0.12f),    // specularTint
+    glm::vec3(0.42f, 0.32f, 0.92f),    // roughness
+    glm::vec3(0.92f, 0.18f, 0.78f),    // anisotropic
+    glm::vec3(0.62f, 0.18f, 0.14f),    // sheen
+    glm::vec3(0.62f, 0.18f, 0.14f),    // sheenTint
+    glm::vec3(0.10f, 0.34f, 0.40f),    // clearcoat
+    glm::vec3(0.10f, 0.34f, 0.40f),    // clearcoatGloss
+};
+
+DisneyMaterial make_default_chart_material(glm::vec3 base_color)
+{
+    DisneyMaterial material;
+    material.base_color = base_color;
+    return material;
+}
+
+DisneyMaterial make_chart_material(int row, int col)
+{
+    const float t = static_cast<float>(col) / static_cast<float>(chart_col_count - 1);
+    DisneyMaterial material = make_default_chart_material(chart_row_colors[row]);
+
+    switch (static_cast<ChartParam>(row))
+    {
+    case ChartParam::Subsurface: material.subsurface = t; break;
+    case ChartParam::Metallic: material.metallic = t; break;
+    case ChartParam::Specular: material.specular = t; break;
+    case ChartParam::SpecularTint: material.specular_tint = t; break;
+    case ChartParam::Roughness: material.roughness = t; break;
+    case ChartParam::Anisotropic: material.anisotropic = t; break;
+    case ChartParam::Sheen: material.sheen = t; break;
+    case ChartParam::SheenTint: material.sheen_tint = t; break;
+    case ChartParam::Clearcoat: material.clearcoat = t; break;
+    case ChartParam::ClearcoatGloss:
+        material.clearcoat = 1.0f;
+        material.clearcoat_gloss = t;
+        break;
+    }
+
+    return material;
+}
+
+std::array<DisneyMaterial, chart_sphere_count> build_chart_materials()
+{
+    std::array<DisneyMaterial, chart_sphere_count> materials {};
+    for (int row = 0; row < chart_row_count; ++row)
+    {
+        for (int col = 0; col < chart_col_count; ++col)
+            materials[static_cast<size_t>(row * chart_col_count + col)] = make_chart_material(row, col);
+    }
+    return materials;
+}
+
+glm::vec3 chart_sphere_position(int row, int col)
+{
+    constexpr float spacing = 1.12f;
+    const float x = (static_cast<float>(col) - (chart_col_count - 1) * 0.5f) * spacing;
+    const float y = ((chart_row_count - 1) * 0.5f - static_cast<float>(row)) * spacing;
+    return glm::vec3(x, y, 0.0f);
+}
+
 struct Settings
 {
     float exposure = 0.0f;
-    float bg_type = 3.0f;
     float env_rot_curr = 0.0f;
     float env_rot_dest = 0.0f;
     bool do_diffuse = true;
     bool do_specular = true;
     bool do_diffuse_ibl = true;
     bool do_specular_ibl = true;
-    int mesh_selection = 1; // 0: bunny, 1: orbs
     int current_probe = 0;
-    int selected_orb = 0;
-    glm::vec3 light_dir { -0.8f, 0.2f, -0.5f };
+    glm::vec3 light_dir { -0.35f, 0.55f, -0.75f };
     glm::vec3 light_col { 1.0f, 1.0f, 1.0f };
-    DisneyMaterial bunny_material {};
-    std::array<DisneyMaterial, orb_count> orb_materials {};
 };
 
 struct OrbitCamera
 {
     float yaw_curr = glm::pi<float>();
     float yaw_dest = glm::pi<float>();
-    float pitch_curr = glm::half_pi<float>();
-    float pitch_dest = glm::half_pi<float>();
-    float dist_curr = 3.0f;
-    float dist_dest = 3.0f;
+    float pitch_curr = 0.42f * glm::pi<float>();
+    float pitch_dest = 0.42f * glm::pi<float>();
+    float dist_curr = 13.5f;
+    float dist_dest = 13.5f;
     glm::vec3 target { 0.0f };
 
     void orbit(float dx, float dy)
     {
         yaw_dest += dx * glm::two_pi<float>();
-        pitch_dest = std::clamp(pitch_dest - dy * glm::pi<float>(), 0.02f * glm::pi<float>(),
-                                0.98f * glm::pi<float>());
+        pitch_dest = std::clamp(pitch_dest - dy * glm::pi<float>(), 0.15f * glm::pi<float>(),
+                                0.85f * glm::pi<float>());
     }
 
-    void dolly(float dz) { dist_dest = std::clamp(dist_dest + dist_dest * dz, 1.0f, 100.0f); }
+    void dolly(float dz) { dist_dest = std::clamp(dist_dest + dist_dest * dz, 4.0f, 40.0f); }
 
     void update(float dt)
     {
@@ -373,87 +366,16 @@ struct InputContext
     bool has_prev = false;
 };
 
-void init_orb_materials(std::array<DisneyMaterial, orb_count>& materials)
-{
-    for (size_t i = 0; i < orb_count; ++i)
-    {
-        const float u = static_cast<float>(i % 5) / 4.0f;
-        const float v = static_cast<float>(i / 5) / 4.0f;
-        materials[i].roughness = u;
-        materials[i].metallic = v;
-        materials[i].base_color = glm::mix(glm::vec3(0.9f, 0.1f, 0.1f), glm::vec3(0.9f, 0.85f, 0.2f), v);
-    }
-}
-
 template <typename VertShader, typename FragShader>
 void apply_material_to_pipeline(Corona::Horizon::RasterizerPipeline<VertShader, FragShader>& rasterizer,
-                                const DisneyMaterial& material, float is_skybox, float aspect, float bg_type)
+                                const DisneyMaterial& material, float aspect)
 {
     rasterizer.vpc.mat0 = glm::vec4(material.base_color, material.metallic);
     rasterizer.vpc.mat1 =
         glm::vec4(material.roughness, material.specular, material.specular_tint, material.subsurface);
     rasterizer.vpc.mat2 =
         glm::vec4(material.anisotropic, material.sheen, material.sheen_tint, material.clearcoat);
-    rasterizer.vpc.mat3 = glm::vec4(material.clearcoat_gloss, is_skybox, aspect, bg_type);
-}
-
-void apply_preset(DisneyMaterial& material, int preset)
-{
-    switch (preset)
-    {
-    case 0: // gold
-        material = DisneyMaterial {};
-        break;
-    case 1: // plastic
-        material.base_color = glm::vec3(0.05f, 0.5f, 0.9f);
-        material.metallic = 0.0f;
-        material.roughness = 0.35f;
-        material.specular = 0.5f;
-        material.clearcoat = 0.0f;
-        break;
-    case 2: // car paint
-        material.base_color = glm::vec3(0.8f, 0.05f, 0.05f);
-        material.metallic = 0.0f;
-        material.roughness = 0.25f;
-        material.clearcoat = 1.0f;
-        material.clearcoat_gloss = 0.9f;
-        break;
-    case 3: // fabric
-        material.base_color = glm::vec3(0.6f, 0.55f, 0.5f);
-        material.metallic = 0.0f;
-        material.roughness = 0.9f;
-        material.sheen = 1.0f;
-        material.sheen_tint = 0.5f;
-        break;
-    default: break;
-    }
-}
-
-void draw_material_editor(DisneyMaterial& material)
-{
-    ImGui::ColorEdit3("Base Color", &material.base_color.x);
-    ImGui::SliderFloat("Metallic", &material.metallic, 0.0f, 1.0f);
-    ImGui::SliderFloat("Roughness", &material.roughness, 0.0f, 1.0f);
-    ImGui::SliderFloat("Specular", &material.specular, 0.0f, 1.0f);
-    ImGui::SliderFloat("Specular Tint", &material.specular_tint, 0.0f, 1.0f);
-    ImGui::SliderFloat("Subsurface", &material.subsurface, 0.0f, 1.0f);
-    ImGui::SliderFloat("Anisotropic", &material.anisotropic, 0.0f, 1.0f);
-    ImGui::SliderFloat("Sheen", &material.sheen, 0.0f, 1.0f);
-    ImGui::SliderFloat("Sheen Tint", &material.sheen_tint, 0.0f, 1.0f);
-    ImGui::SliderFloat("Clearcoat", &material.clearcoat, 0.0f, 1.0f);
-    ImGui::SliderFloat("Clearcoat Gloss", &material.clearcoat_gloss, 0.0f, 1.0f);
-
-    if (ImGui::Button("Gold"))
-        apply_preset(material, 0);
-    ImGui::SameLine();
-    if (ImGui::Button("Plastic"))
-        apply_preset(material, 1);
-    ImGui::SameLine();
-    if (ImGui::Button("Car Paint"))
-        apply_preset(material, 2);
-    ImGui::SameLine();
-    if (ImGui::Button("Fabric"))
-        apply_preset(material, 3);
+    rasterizer.vpc.mat3 = glm::vec4(material.clearcoat_gloss, 0.0f, aspect, 0.0f);
 }
 
 void cursor_callback(GLFWwindow* window, double x, double y)
@@ -506,35 +428,19 @@ void run_example_disney_pbr()
         glfwCreateWindow(disney_width, disney_height, "Horizon Disney PBR [Vulkan]", nullptr, nullptr);
 
     InputContext input;
-    init_orb_materials(input.settings.orb_materials);
+    const std::array<DisneyMaterial, chart_sphere_count> chart_materials = build_chart_materials();
+
     glfwSetWindowUserPointer(window, &input);
     glfwSetCursorPosCallback(window, cursor_callback);
     glfwSetScrollCallback(window, scroll_callback);
 
     LightProbe probes[2] = { load_light_probe("bolonga"), load_light_probe("kyoto") };
+    IblMesh sphere_mesh = make_uv_sphere(48, 24);
 
-    IblMesh bunny_mesh = load_bgfx_mesh(asset_root / "meshes" / "bunny.bin");
-    IblMesh orb_mesh = load_bgfx_mesh(asset_root / "meshes" / "orb.bin");
-
-    const std::vector<IblVertex> sky_vertices = {
-        { { -1.0f, -1.0f, 1.0f }, {} },
-        { { 3.0f, -1.0f, 1.0f }, {} },
-        { { -1.0f, 3.0f, 1.0f }, {} },
-    };
-    const std::vector<uint32_t> sky_indices = { 0, 1, 2 };
-
-    Corona::Horizon::HardwareBuffer bunny_vb =
-        Corona::Horizon::HardwareBuffer::vertex(bunny_mesh.vertices, "example_disney_pbr.bunny.vb");
-    Corona::Horizon::HardwareBuffer bunny_ib =
-        Corona::Horizon::HardwareBuffer::index(bunny_mesh.indices, "example_disney_pbr.bunny.ib");
-    Corona::Horizon::HardwareBuffer orb_vb =
-        Corona::Horizon::HardwareBuffer::vertex(orb_mesh.vertices, "example_disney_pbr.orb.vb");
-    Corona::Horizon::HardwareBuffer orb_ib =
-        Corona::Horizon::HardwareBuffer::index(orb_mesh.indices, "example_disney_pbr.orb.ib");
-    Corona::Horizon::HardwareBuffer sky_vb =
-        Corona::Horizon::HardwareBuffer::vertex(sky_vertices, "example_disney_pbr.sky.vb");
-    Corona::Horizon::HardwareBuffer sky_ib =
-        Corona::Horizon::HardwareBuffer::index(sky_indices, "example_disney_pbr.sky.ib");
+    Corona::Horizon::HardwareBuffer sphere_vb =
+        Corona::Horizon::HardwareBuffer::vertex(sphere_mesh.vertices, "example_disney_pbr.sphere.vb");
+    Corona::Horizon::HardwareBuffer sphere_ib =
+        Corona::Horizon::HardwareBuffer::index(sphere_mesh.indices, "example_disney_pbr.sphere.ib");
 
     Corona::Horizon::HardwareImage final_output_image(Corona::Horizon::HardwareImageDesc::texture_2d(
         disney_width, disney_height, Corona::Horizon::Format::RGBA16_FLOAT,
@@ -542,7 +448,7 @@ void run_example_disney_pbr()
             Corona::Horizon::ImageUsageFlags::Sampled | Corona::Horizon::ImageUsageFlags::TransferSrc |
             Corona::Horizon::ImageUsageFlags::TransferDst,
         "example_disney_pbr.output"));
-    final_output_image.set_clear_color(0.19f, 0.19f, 0.19f, 1.0f);
+    final_output_image.set_clear_color(0.5f, 0.5f, 0.5f, 1.0f);
 
     Corona::Horizon::HardwareImage depth_image(Corona::Horizon::HardwareImageDesc::depth_attachment(
         disney_width, disney_height, Corona::Horizon::Format::D32, "example_disney_pbr.depth"));
@@ -559,19 +465,12 @@ void run_example_disney_pbr()
     Corona::Horizon::HardwareExecutor display_executor;
     Corona::Horizon::HardwareDisplayer display(glfwGetWin32Window(window));
 
-    Corona::Horizon::DrawIndexedParams bunny_params;
-    bunny_params.index_type = Corona::Horizon::IndexType::UInt32;
-    bunny_params.index_count = static_cast<uint32_t>(bunny_mesh.indices.size());
-
-    Corona::Horizon::DrawIndexedParams orb_params;
-    orb_params.index_type = Corona::Horizon::IndexType::UInt32;
-    orb_params.index_count = static_cast<uint32_t>(orb_mesh.indices.size());
-
-    Corona::Horizon::DrawIndexedParams sky_params;
-    sky_params.index_type = Corona::Horizon::IndexType::UInt32;
-    sky_params.index_count = static_cast<uint32_t>(sky_indices.size());
+    Corona::Horizon::DrawIndexedParams sphere_params;
+    sphere_params.index_type = Corona::Horizon::IndexType::UInt32;
+    sphere_params.index_count = static_cast<uint32_t>(sphere_mesh.indices.size());
 
     constexpr float aspect = static_cast<float>(disney_width) / static_cast<float>(disney_height);
+    constexpr float sphere_scale = 0.42f;
     const glm::mat4 proj = [] {
         glm::mat4 m = glm::perspectiveLH(glm::radians(45.0f), aspect, 0.1f, 100.0f);
         m[1][1] *= -1.0f;
@@ -590,38 +489,20 @@ void run_example_disney_pbr()
         ui.new_frame();
 
         Settings& s = input.settings;
-        ImGui::Begin("Disney PBR");
-        ImGui::Text("Scene (same as example_ibl)");
-        const char* mesh_names[] = { "Bunny", "Orbs (5x5)" };
-        ImGui::Combo("Mesh", &s.mesh_selection, mesh_names, IM_ARRAYSIZE(mesh_names));
+        ImGui::Begin("Disney PBR Chart");
+        ImGui::Text("10 rows (parameter) x 11 columns (0.0 .. 1.0)");
+        ImGui::Text("Rows: subsurface, metallic, specular, specularTint, roughness,");
+        ImGui::Text("      anisotropic, sheen, sheenTint, clearcoat, clearcoatGloss");
         const char* probe_names[] = { "Bolonga", "Kyoto" };
         ImGui::Combo("Light Probe", &s.current_probe, probe_names, IM_ARRAYSIZE(probe_names));
         ImGui::SliderFloat("Exposure", &s.exposure, -4.0f, 4.0f);
-        ImGui::SliderFloat("Background Mip", &s.bg_type, 0.0f, 7.0f, "%.0f (7 = irradiance)");
         ImGui::Checkbox("Direct Diffuse", &s.do_diffuse);
         ImGui::Checkbox("Direct Specular", &s.do_specular);
         ImGui::Checkbox("IBL Diffuse", &s.do_diffuse_ibl);
         ImGui::Checkbox("IBL Specular", &s.do_specular_ibl);
         ImGui::ColorEdit3("Light Color", &s.light_col.x);
         ImGui::SliderFloat3("Light Direction", &s.light_dir.x, -1.0f, 1.0f);
-
-        ImGui::Separator();
-        ImGui::Text("Material");
-
-        DisneyMaterial* active_material = &s.bunny_material;
-        if (s.mesh_selection == 1)
-        {
-            ImGui::SliderInt("Object Index", &s.selected_orb, 0, static_cast<int>(orb_count) - 1);
-            active_material = &s.orb_materials[static_cast<size_t>(s.selected_orb)];
-            if (ImGui::Button("Apply to All Orbs"))
-            {
-                const DisneyMaterial copy = *active_material;
-                for (auto& orb_mat : s.orb_materials)
-                    orb_mat = copy;
-            }
-        }
-
-        draw_material_editor(*active_material);
+        ImGui::Text("Camera: LMB orbit, RMB dolly, MMB rotate env, scroll zoom");
         ImGui::End();
 
         const auto now = std::chrono::high_resolution_clock::now();
@@ -664,44 +545,20 @@ void run_example_disney_pbr()
         rasterizer.vsp.skyEnvMtx = env_rot * camera.env_view_mtx();
         rasterizer.vsp.exposurePad = glm::vec4(s.exposure, 0.0f, 0.0f, 0.0f);
 
-        if (s.mesh_selection == 0)
+        for (int row = 0; row < chart_row_count; ++row)
         {
-            const glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.8f, 0.0f)) *
-                                    glm::rotate(glm::mat4(1.0f), glm::pi<float>(), glm::vec3(0.0f, 1.0f, 0.0f));
-            rasterizer.vpc.model = model;
-            apply_material_to_pipeline(rasterizer, s.bunny_material, 0.0f, aspect, s.bg_type);
-            rasterizer.record(bunny_ib, bunny_vb, bunny_params);
-        }
-        else
-        {
-            constexpr float grid = 5.0f;
-            constexpr float scale = 1.2f;
-            constexpr float spacing = 2.2f;
-            constexpr float y_adj = -0.8f;
-
-            for (float yy = 0.0f; yy < grid; yy += 1.0f)
+            for (int col = 0; col < chart_col_count; ++col)
             {
-                for (float xx = 0.0f; xx < grid; xx += 1.0f)
-                {
-                    const size_t orb_index = static_cast<size_t>(yy * grid + xx);
-                    const float tx =
-                        (xx / grid) * spacing - (1.0f + (scale - 1.0f) * 0.5f - 1.0f / grid);
-                    const float ty =
-                        y_adj / grid + (yy / grid) * spacing - (1.0f + (scale - 1.0f) * 0.5f - 1.0f / grid);
-                    const glm::mat4 model = glm::translate(glm::mat4(1.0f), glm::vec3(tx, ty, 0.0f)) *
-                                            glm::scale(glm::mat4(1.0f), glm::vec3(scale / grid));
+                const size_t index = static_cast<size_t>(row * chart_col_count + col);
+                const glm::vec3 position = chart_sphere_position(row, col);
+                const glm::mat4 model =
+                    glm::translate(glm::mat4(1.0f), position) * glm::scale(glm::mat4(1.0f), glm::vec3(sphere_scale));
 
-                    rasterizer.vpc.model = model;
-                    apply_material_to_pipeline(rasterizer, s.orb_materials[orb_index], 0.0f, aspect, s.bg_type);
-                    rasterizer.record(orb_ib, orb_vb, orb_params);
-                }
+                rasterizer.vpc.model = model;
+                apply_material_to_pipeline(rasterizer, chart_materials[index], aspect);
+                rasterizer.record(sphere_ib, sphere_vb, sphere_params);
             }
         }
-
-        DisneyMaterial sky_dummy {};
-        rasterizer.vpc.model = glm::mat4(1.0f);
-        apply_material_to_pipeline(rasterizer, sky_dummy, 1.0f, aspect, s.bg_type);
-        rasterizer.record(sky_ib, sky_vb, sky_params);
 
         Corona::Horizon::SubmitReceipt render_receipt =
             render_executor << rasterizer(disney_width, disney_height) << Corona::Horizon::submit;
