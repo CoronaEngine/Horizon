@@ -147,6 +147,13 @@ vector<uint32_t> SlangShaderCompiler::compile(const Function &function,
     ensure_session();
 
     string source = emit_slang_source(function);
+    string headers;
+    string header_contents;
+    function.for_each_header([&](string_view path) {
+        headers += ocarina::format("#include \"{}\"\n", path);
+        header_contents += RHIContext::read_file(fs::path{path});
+    });
+    source = headers + source;
     if (source.empty()) {
         OC_ERROR("Slang: empty source for function '{}'", function.func_name());
         return {};
@@ -159,6 +166,7 @@ vector<uint32_t> SlangShaderCompiler::compile(const Function &function,
         RHIContext::read_file(runtime_dir / "slang/slang_device_math.slang"),
         RHIContext::read_file(runtime_dir / "slang/slang_device_resource.slang"),
         string_view(global_session_->getBuildTagString()), slang_source_cache_version);
+    if (!headers.empty()) source_hash = hash64(source_hash, header_contents);
     const string cache_key = ocarina::format("{}_{}_{}_{}_{}", function.func_name(),
         source_hash, workgroup_size.x, workgroup_size.y, workgroup_size.z);
     const string cache_path = ocarina::format("{}/slang_cache/{}.spv",
