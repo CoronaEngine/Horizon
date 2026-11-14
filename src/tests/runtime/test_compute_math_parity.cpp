@@ -370,20 +370,30 @@ void test_half_conversion_midpoints(Device &device) {
     }
     auto source = device.create_buffer<float4>(count);
     auto output = device.create_buffer<uint2>(count);
-    Kernel kernel = [](BufferVar<float4> in, BufferVar<uint2> out) {
-        Half4 converted = make_half4(in.read(dispatch_id()));
+    auto scalar_output = device.create_buffer<uint2>(count);
+    Kernel kernel = [](BufferVar<float4> in, BufferVar<uint2> out, BufferVar<uint2> scalar_out) {
+        Float4 value = in.read(dispatch_id());
+        Half4 converted = make_half4(value);
         Half2 low = make_half2(converted.x, converted.y);
         Half2 high = make_half2(converted.z, converted.w);
         out.write(dispatch_id(), make_uint2(as<uint>(low), as<uint>(high)));
+        // Exercise the scalar conversion independently of the vector overload.
+        // Storing the packed bits prevents an optimizer from dropping rounding.
+        Half2 scalar_low = make_half2(float2half(value.x), float2half(value.y));
+        Half2 scalar_high = make_half2(float2half(value.z), float2half(value.w));
+        scalar_out.write(dispatch_id(), make_uint2(as<uint>(scalar_low), as<uint>(scalar_high)));
     };
     auto shader = device.compile(kernel, "compute-math-half-midpoints");
-    vector<uint2> actual(count);
+    vector<uint2> actual(count), scalar_actual(count);
     auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, output).dispatch(count)
-           << output.download(actual.data()) << synchronize() << commit();
+    stream << source.upload(input.data()) << shader(source, output, scalar_output).dispatch(count)
+           << output.download(actual.data()) << scalar_output.download(scalar_actual.data())
+           << synchronize() << commit();
     for (uint i = 0u; i < count; ++i)
-        for (uint c = 0u; c < 2u; ++c)
+        for (uint c = 0u; c < 2u; ++c) {
             check_uint(actual[i][c], expected[i][c], "half midpoint rounding", i, c);
+            check_uint(scalar_actual[i][c], expected[i][c], "scalar half midpoint rounding", i, c);
+        }
 }
 
 void test_half_array_arithmetic(Device &device) {
