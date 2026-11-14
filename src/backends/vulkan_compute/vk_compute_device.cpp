@@ -269,10 +269,83 @@ void VulkanComputeDevice::report_pipeline_statistics(VkPipeline pipeline, const 
         }
         output << '"';
     };
+    auto get_representations = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
+        vkGetDeviceProcAddr(device_, "vkGetPipelineExecutableInternalRepresentationsKHR"));
+    const std::filesystem::path statistics_path(pipeline_statistics_path_);
+    const auto representation_directory = statistics_path.parent_path() /
+        (statistics_path.stem().string() + "-representations");
+    std::error_code directory_error;
+    std::filesystem::create_directories(representation_directory, directory_error);
+    std::ofstream representation_metadata(statistics_path.string() + ".representations.csv", std::ios::app);
+    if (representation_metadata && representation_metadata.tellp() == std::streampos(0))
+        representation_metadata << "shader,executable_index,representation_name,description,is_text,bytes,file,status\n";
+    auto metadata_row = [&](uint32_t executable, const char *name, const char *detail, bool is_text,
+                            size_t bytes, const string &file, const string &status) {
+        auto field = [&](const char *value) {
+            representation_metadata << '"';
+            for (; *value; ++value) {
+                if (*value == '"') representation_metadata << '"';
+                representation_metadata << *value;
+            }
+            representation_metadata << '"';
+        };
+        field(description.c_str()); representation_metadata << ',' << executable << ',';
+        field(name); representation_metadata << ','; field(detail);
+        representation_metadata << ',' << int(is_text) << ',' << bytes << ',';
+        field(file.c_str()); representation_metadata << ','; field(status.c_str());
+        representation_metadata << '\n';
+    };
+    auto safe_name = [](string value) {
+        for (char &c : value)
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_')) c = '_';
+        return value.substr(0, 96);
+    };
+    static uint64_t representation_serial{};
+    const uint64_t serial = representation_serial++;
     for (uint32_t i = 0; i < count; ++i) {
         VkPipelineExecutableInfoKHR executable_info{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
         executable_info.pipeline = pipeline;
         executable_info.executableIndex = i;
+        if (!get_representations || directory_error || !representation_metadata) {
+            metadata_row(i, "", "", false, 0, "", "export-unavailable");
+        } else {
+            uint32_t representation_count{};
+            auto representation_result = get_representations(device_, &executable_info, &representation_count, nullptr);
+            if (representation_result != VK_SUCCESS || !representation_count) {
+                metadata_row(i, "", "", false, 0, "", "count-query-" + std::to_string(int(representation_result)));
+            } else {
+                vector<VkPipelineExecutableInternalRepresentationKHR> representations(representation_count);
+                for (auto &representation : representations)
+                    representation = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR};
+                representation_result = get_representations(device_, &executable_info, &representation_count, representations.data());
+                if (representation_result != VK_SUCCESS) {
+                    metadata_row(i, "", "", false, 0, "", "metadata-query-" + std::to_string(int(representation_result)));
+                } else {
+                    vector<vector<char>> contents(representation_count);
+                    for (uint32_t j = 0; j < representation_count; ++j) {
+                        contents[j].resize(representations[j].dataSize);
+                        representations[j].pData = contents[j].data();
+                    }
+                    representation_result = get_representations(device_, &executable_info, &representation_count, representations.data());
+                    for (uint32_t j = 0; j < representation_count; ++j) {
+                        const auto &representation = representations[j];
+                        const string filename = std::to_string(serial) + "_" + safe_name(description) + "_" +
+                            std::to_string(i) + "_" + std::to_string(j) + "_" + safe_name(representation.name) +
+                            (representation.isText ? ".txt" : ".bin");
+                        const auto path = representation_directory / filename;
+                        string status = "data-query-" + std::to_string(int(representation_result));
+                        if (representation_result == VK_SUCCESS) {
+                            std::ofstream file(path, std::ios::binary);
+                            file.write(contents[j].data(), std::streamsize(contents[j].size()));
+                            status = file ? "written" : "write-failed";
+                        }
+                        metadata_row(i, representation.name, representation.description,
+                            representation.isText != VK_FALSE, representation.dataSize, path.string(), status);
+                    }
+                }
+            }
+        }
         uint32_t statistic_count{};
         result = get_pipeline_executable_statistics_(device_, &executable_info, &statistic_count, nullptr);
         if (result != VK_SUCCESS || !statistic_count) {

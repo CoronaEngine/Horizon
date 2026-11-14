@@ -65,7 +65,8 @@ void VkComputeShader::create_pipeline(const vector<uint32_t> &spirv) noexcept {
     pci.layout = layout_;
     const bool capture_statistics = device_->has_pipeline_statistics();
     if (capture_statistics)
-        pci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+        pci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR |
+                     VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
     OC_VK_CHECK(vkCreateComputePipelines(
         device_->logical_device(), VK_NULL_HANDLE, 1u, &pci, nullptr, &pipeline_));
     if (capture_statistics)
