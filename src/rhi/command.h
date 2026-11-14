@@ -274,8 +274,8 @@ public:
     [[nodiscard]] size_t width() const noexcept { return res_.x; }
     [[nodiscard]] size_t height() const noexcept { return res_.y; }
     [[nodiscard]] size_t depth() const noexcept { return res_.z; }
-    [[nodiscard]] size_t width_in_bytes() const noexcept { return pixel_size(storage_) * width(); }
-    [[nodiscard]] size_t size_in_bytes() const noexcept { return height() * width_in_bytes(); }
+    [[nodiscard]] size_t width_in_bytes() const noexcept { return texture_row_bytes(storage_, width()); }
+    [[nodiscard]] size_t size_in_bytes() const noexcept { return texture_size_bytes(storage_, width(), height()); }
     [[nodiscard]] uint level() const noexcept { return level_; }
     [[nodiscard]] uint3 resolution() const noexcept { return res_; }
 };
@@ -317,8 +317,8 @@ public:
     [[nodiscard]] size_t width() const noexcept { return resolution_.x; }
     [[nodiscard]] size_t height() const noexcept { return resolution_.y; }
     [[nodiscard]] size_t depth() const noexcept { return resolution_.z; }
-    [[nodiscard]] size_t width_in_bytes() const noexcept { return pixel_size(pixel_storage_) * width(); }
-    [[nodiscard]] size_t size_in_bytes() const noexcept { return height() * width_in_bytes(); }
+    [[nodiscard]] size_t width_in_bytes() const noexcept { return texture_row_bytes(pixel_storage_, width()); }
+    [[nodiscard]] size_t size_in_bytes() const noexcept { return texture_size_bytes(pixel_storage_, width(), height()); }
     [[nodiscard]] uint3 resolution() const noexcept { return resolution_; }
 };
 

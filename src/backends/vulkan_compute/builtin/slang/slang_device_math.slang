@@ -592,12 +592,13 @@ float4x4 oc_inverse(float4x4 m) {
 [[vk::binding(1, 0)]] RWTexture2D<float4>    g_bindless_surf2d[];
 [[vk::binding(2, 0)]] Texture3D<float4>      g_bindless_tex3d[];
 [[vk::binding(3, 0)]] RWTexture3D<float4>    g_bindless_surf3d[];
+[allow("parameterBindingsOverlap")]
 [[vk::binding(5, 0)]] globallycoherent RWTexture2D<uint4> g_bindless_uint_surf2d[];
-[[vk::binding(6, 0)]] globallycoherent RWTexture3D<uint4> g_bindless_uint_surf3d[];
 // This array covers R32UI, RG32UI and RGBA32UI. Do not let Slang infer
 // Rgba32ui for every write; the Vulkan view provides the actual format.
 [allow("parameterBindingsOverlap")]
 [[vk::binding(5, 0)]] [vk::image_format("unknown")] RWTexture2D<uint4> g_native_uint_surf2d[];
+[[vk::binding(6, 0)]] globallycoherent RWTexture3D<uint4> g_bindless_uint_surf3d[];
 [[vk::binding(4, 0)]] SamplerState           g_samplers[16];
 [[vk::binding(7, 0)]] globallycoherent RWStructuredBuffer<uint> g_texture_write_locks;
 
@@ -663,7 +664,6 @@ void oc_nrd_tex2d_write(uint64_t image_index, int2 p, float4 value) {
 void oc_nrd_tex2d_write_uint(uint64_t image_index, int2 p, uint4 value) {
     g_bindless_uint_surf2d[uint(image_index)][p] = value;
 }
-float4 oc_nrd_tex2d_sample(uint64_t image_index, float2 uv) {
 
 // Captured/dispatch texture descriptors are uniform. Keep direct image
 // access separate from the legacy checked surface and BYTE alias paths.
@@ -704,6 +704,7 @@ void oc_tex2d_write_native(OCTextureDesc desc, int2 p, uint value) {
     oc_tex2d_write_native(desc, p, uint4(value, 0u, 0u, 0u));
 }
 
+float4 oc_nrd_tex2d_sample(uint64_t image_index, float2 uv) {
     return g_bindless_tex2d[uint(image_index)].SampleLevel(g_samplers[1], uv, 0.f);
 }
 float4 oc_nrd_tex2d_sample_point(uint64_t image_index, float2 uv) {
@@ -841,13 +842,17 @@ void oc_tex2d_write(OCTextureDesc desc, vector<uint8_t, 4> value, uint x, uint y
 
 
 float[N] oc_tex3d_sample_float<uint N>(OCTextureDesc desc, float u, float v, float w = 0.0f) {
+    // BC7_UNORM=17 and BC7_SRGB=18 are sampled-only 2D images at depth one.
+    if (desc.pixel_storage == 17u || desc.pixel_storage == 18u)
+        return oc_tex2d_sample_float<N>(desc, u, v);
     float4 value=g_bindless_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].SampleLevel(g_samplers[0], float3(u,v,w), 0);
     float result[N]; for(uint i=0;i<N;++i) result[i]=value[i]; return result;
 }
 
 float[N] oc_bindless_array_tex3d_sample<uint N>(OCBindlessArrayDesc arr, uint slot, float u, float v, float w = 0.0f) {
-    uint index=*((uint*)(arr.tex3d_slot + slot*4u));
-    OCTextureDesc desc={uint64_t(index),uint64_t(index),0,0};
+    uint tagged=*((uint*)(arr.tex3d_slot + slot*4u));
+    uint index=tagged & 0x7fffffffu;
+    OCTextureDesc desc={uint64_t(index),uint64_t(index),(tagged & 0x80000000u) ? 17u : 0u,0};
     return oc_tex3d_sample_float<N>(desc, u,v,w);
 }
 

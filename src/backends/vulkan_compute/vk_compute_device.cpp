@@ -176,6 +176,17 @@ void VulkanComputeDevice::init_logical_device() noexcept {
         feats2.pNext = &pipeline_features;
     }
     vkGetPhysicalDeviceFeatures2(phys_device_, &feats2);
+    // The queried base features, including textureCompressionBC, are enabled
+    // through feats2 below. Expose only the sampled formats we actually use.
+    has_bc7_ = feats2.features.textureCompressionBC == VK_TRUE;
+    for (VkFormat format : {VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK}) {
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(phys_device_, format, &properties);
+        constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        has_bc7_ &= (properties.optimalTilingFeatures & required) == required;
+    }
     if (has_pipeline_statistics_ && !pipeline_features.pipelineExecutableInfo) {
         has_pipeline_statistics_ = false;
         feats2.pNext = &f11;
@@ -606,10 +617,12 @@ VkImageAllocation VulkanComputeDevice::allocate_image(uint3 extent, VkFormat fmt
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             0, 0, nullptr, 0, nullptr, 1, &barrier);
     });
-    // Storage image descriptors address only the base mip.
-    vci.components = {};
-    vci.subresourceRange.levelCount = 1;
-    OC_VK_CHECK(vkCreateImageView(device_, &vci, nullptr, &result.storage_view));
+    if (usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+        // Storage image descriptors address only the base mip.
+        vci.components = {};
+        vci.subresourceRange.levelCount = 1;
+        OC_VK_CHECK(vkCreateImageView(device_, &vci, nullptr, &result.storage_view));
+    }
     {
         auto g = buffer_map_guard_.lock();
         image_map_[reinterpret_cast<handle_ty>(result.image)] = result;

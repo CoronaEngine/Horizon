@@ -103,6 +103,7 @@ public:
             for (auto &item : callbacks) item.second();
         }
         [[nodiscard]] virtual bool supports_buffer_export() const noexcept { return false; }
+        [[nodiscard]] virtual bool supports_bc7_textures() const noexcept { return false; }
         [[nodiscard]] virtual BufferExportMetadata buffer_export_metadata(handle_ty) const { return {}; }
         // Caller has completed all accesses in the previous owner before this
         // synchronous ownership transfer. Non-Vulkan backends need no barrier.
@@ -233,6 +234,7 @@ public:
     }
 
     [[nodiscard]] bool supports_buffer_export() const noexcept { return impl_->supports_buffer_export(); }
+    [[nodiscard]] bool supports_bc7_textures() const noexcept { return impl_->supports_bc7_textures(); }
     [[nodiscard]] BufferExportMetadata buffer_export_metadata(handle_ty handle) const {
         return impl_->buffer_export_metadata(handle);
     }
