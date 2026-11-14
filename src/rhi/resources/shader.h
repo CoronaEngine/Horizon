@@ -83,7 +83,9 @@ using prototype_to_shader_invocation_t = typename detail::prototype_to_shader_in
 
 class OC_RHI_API ShaderArgumentPack {
 private:
-    static constexpr auto Size = 256;
+    // REBLUR's flattened Dispatch has about 1.8 KiB of POD arguments. Keep
+    // those together instead of allocating one overflow node per scalar.
+    static constexpr auto Size = 2048;
     ocarina::vector<void *> args_;
     ocarina::array<std::byte, Size> pod_data_{};
     ocarina::list<ocarina::vector<std::byte>> dynamic_pod_data_;
@@ -117,7 +119,10 @@ private:
             oc_memcpy(storage.data(), addressof(arg), sizeof(raw_t));
             dst_ptr = storage.data();
         }
-        push_memory_block({dst_ptr, sizeof(raw_t), alignof(raw_t), Type::of<raw_t>()->max_member_size()});
+        // This layout property is fixed for raw_t. Type::of also walks every
+        // member of structs, so do that once rather than for every dispatch.
+        static const auto max_member_size = Type::of<raw_t>()->max_member_size();
+        push_memory_block({dst_ptr, sizeof(raw_t), alignof(raw_t), max_member_size});
     }
 
     template<typename T>
@@ -156,7 +161,13 @@ private:
     }
 
 public:
-    explicit ShaderArgumentPack(const Function *f = nullptr) : function_(f) {}
+    explicit ShaderArgumentPack(const Function *f = nullptr) : function_(f) {
+        if (f) {
+            const auto count = f->arguments().size() + f->captured_resources().size();
+            blocks_.reserve(count);
+            if (!f->is_raytracing()) args_.reserve(count);
+        }
+    }
     [[nodiscard]] span<void *> ptr() noexcept { return args_; }
     [[nodiscard]] bool has_accel_arguments() const noexcept { return !accel_arguments_.empty(); }
     [[nodiscard]] size_t num() const noexcept { return args_.size(); }
