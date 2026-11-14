@@ -12,6 +12,10 @@
 
 namespace ocarina {
 
+class Texture2D;
+
+class Texture2D;
+
 template<typename texture_type>
 class TextureBehaviour {
 public:
@@ -95,6 +99,32 @@ public:
         [this]<typename T>(const Target &elm, const T &xy) {
             this->write(elm, xy.x, xy.y);
         }(elm, decay_swizzle(xy));
+    // Native typed Vulkan access for uniform, in-bounds, whole-texel use.
+    template<typename Output, typename XY>
+    requires(std::is_same_v<texture_type, Texture2D>)
+    [[nodiscard]] auto read_native(const XY &pixel) const noexcept {
+        return make_expr<texture_type>(self()->expression()).template read_native<Output>(pixel);
+    }
+
+    template<typename XY, typename Value>
+    requires(std::is_same_v<texture_type, Texture2D>)
+    void write_native(const XY &pixel, const Value &value) const noexcept {
+        make_expr<texture_type>(self()->expression()).write_native(pixel, value);
+    }
+
+    }
+
+    // Native typed Vulkan access for uniform, in-bounds, whole-texel use.
+    template<typename Output, typename XY>
+    requires(std::is_same_v<texture_type, Texture2D>)
+    [[nodiscard]] auto read_native(const XY &pixel) const noexcept {
+        return make_expr<texture_type>(self()->expression()).template read_native<Output>(pixel);
+    }
+
+    template<typename XY, typename Value>
+    requires(std::is_same_v<texture_type, Texture2D>)
+    void write_native(const XY &pixel, const Value &value) const noexcept {
+        make_expr<texture_type>(self()->expression()).write_native(pixel, value);
     }
 
     template<typename X, typename Y, typename Z, typename Val>

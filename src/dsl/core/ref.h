@@ -256,6 +256,42 @@ struct Ref<Texture2D>
     : detail::EnableTextureSample<Ref<Texture2D>, 2>,
       detail::EnableTextureReadAndWrite<Ref<Texture2D>, 2> {
     OC_REF_COMMON(Ref<Texture2D>)
+
+public:
+    // Vulkan native typed access. The texture descriptor must be uniform and
+    // callers must supply in-bounds coordinates and the matching numeric type.
+    template<typename Output, typename XY>
+    requires(is_general_integer_vector2_v<remove_device_t<XY>> &&
+             (is_float_element_expr_v<Output> || is_uint_element_expr_v<Output>))
+    [[nodiscard]] Var<Output> read_native(const XY &pixel) const noexcept {
+        const Expression *texture = expression();
+        texture->mark(Usage::READ);
+        const Type *type = Type::of<Output>();
+        constexpr string_view name = [] {
+            if constexpr (std::is_same_v<Output, float>) return "oc_tex2d_read_native_float";
+            else if constexpr (std::is_same_v<Output, float2>) return "oc_tex2d_read_native_float2";
+            else if constexpr (std::is_same_v<Output, float4>) return "oc_tex2d_read_native_float4";
+            else if constexpr (std::is_same_v<Output, uint>) return "oc_tex2d_read_native_uint";
+            else if constexpr (std::is_same_v<Output, uint2>) return "oc_tex2d_read_native_uint2";
+            else {
+                static_assert(std::is_same_v<Output, uint4>, "Unsupported native texture access type");
+                return "oc_tex2d_read_native_uint4";
+            }
+        }();
+        return eval<Output>(Function::current()->call(type, name, {texture, OC_EXPR(pixel)}));
+    }
+
+    // Store the entire texel through the actual float/uint image view.
+    template<typename XY, typename Value>
+    requires(is_general_integer_vector2_v<remove_device_t<XY>> &&
+             (is_float_element_expr_v<Value> || is_uint_element_expr_v<Value>))
+    void write_native(const XY &pixel, const Value &value) const noexcept {
+        const Expression *texture = expression();
+        texture->mark(Usage::WRITE);
+        auto *function = Function::current();
+        function->expr_statement(function->call(nullptr, "oc_tex2d_write_native",
+                                                  {texture, OC_EXPR(pixel), OC_EXPR(value)}));
+    }
 };
 
 template<>

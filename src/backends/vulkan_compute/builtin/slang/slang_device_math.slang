@@ -587,11 +587,17 @@ float4x4 oc_inverse(float4x4 m) {
 [[vk::binding(0, 0)]] Texture2D<float4>      g_bindless_tex2d[];
 [allow("parameterBindingsOverlap")]
 [[vk::binding(0, 0)]] Texture2D<uint4>       g_nrd_uint_tex2d[];
+[allow("parameterBindingsOverlap")]
+[[vk::binding(0, 0)]] [vk::image_format("unknown")] Texture2D<uint4> g_native_uint_tex2d[];
 [[vk::binding(1, 0)]] RWTexture2D<float4>    g_bindless_surf2d[];
 [[vk::binding(2, 0)]] Texture3D<float4>      g_bindless_tex3d[];
 [[vk::binding(3, 0)]] RWTexture3D<float4>    g_bindless_surf3d[];
 [[vk::binding(5, 0)]] globallycoherent RWTexture2D<uint4> g_bindless_uint_surf2d[];
 [[vk::binding(6, 0)]] globallycoherent RWTexture3D<uint4> g_bindless_uint_surf3d[];
+// This array covers R32UI, RG32UI and RGBA32UI. Do not let Slang infer
+// Rgba32ui for every write; the Vulkan view provides the actual format.
+[allow("parameterBindingsOverlap")]
+[[vk::binding(5, 0)]] [vk::image_format("unknown")] RWTexture2D<uint4> g_native_uint_surf2d[];
 [[vk::binding(4, 0)]] SamplerState           g_samplers[16];
 [[vk::binding(7, 0)]] globallycoherent RWStructuredBuffer<uint> g_texture_write_locks;
 
@@ -658,6 +664,46 @@ void oc_nrd_tex2d_write_uint(uint64_t image_index, int2 p, uint4 value) {
     g_bindless_uint_surf2d[uint(image_index)][p] = value;
 }
 float4 oc_nrd_tex2d_sample(uint64_t image_index, float2 uv) {
+
+// Captured/dispatch texture descriptors are uniform. Keep direct image
+// access separate from the legacy checked surface and BYTE alias paths.
+float4 oc_tex2d_read_native_float4(OCTextureDesc desc, int2 p) {
+    return oc_nrd_tex2d_read(desc.tex_index, p);
+}
+float2 oc_tex2d_read_native_float2(OCTextureDesc desc, int2 p) {
+    return oc_tex2d_read_native_float4(desc, p).xy;
+}
+float oc_tex2d_read_native_float(OCTextureDesc desc, int2 p) {
+    return oc_tex2d_read_native_float4(desc, p).x;
+}
+uint4 oc_tex2d_read_native_uint4(OCTextureDesc desc, int2 p) {
+    return g_native_uint_tex2d[uint(desc.tex_index)].Load(int3(p, 0));
+}
+uint2 oc_tex2d_read_native_uint2(OCTextureDesc desc, int2 p) {
+    return oc_tex2d_read_native_uint4(desc, p).xy;
+}
+uint oc_tex2d_read_native_uint(OCTextureDesc desc, int2 p) {
+    return oc_tex2d_read_native_uint4(desc, p).x;
+}
+void oc_tex2d_write_native(OCTextureDesc desc, int2 p, float4 value) {
+    oc_nrd_tex2d_write(desc.surf_index, p, value);
+}
+void oc_tex2d_write_native(OCTextureDesc desc, int2 p, float2 value) {
+    oc_tex2d_write_native(desc, p, float4(value, 0.f, 0.f));
+}
+void oc_tex2d_write_native(OCTextureDesc desc, int2 p, float value) {
+    oc_tex2d_write_native(desc, p, float4(value, 0.f, 0.f, 0.f));
+}
+void oc_tex2d_write_native(OCTextureDesc desc, int2 p, uint4 value) {
+    g_native_uint_surf2d[uint(desc.surf_index)][p] = value;
+}
+void oc_tex2d_write_native(OCTextureDesc desc, int2 p, uint2 value) {
+    oc_tex2d_write_native(desc, p, uint4(value, 0u, 0u));
+}
+void oc_tex2d_write_native(OCTextureDesc desc, int2 p, uint value) {
+    oc_tex2d_write_native(desc, p, uint4(value, 0u, 0u, 0u));
+}
+
     return g_bindless_tex2d[uint(image_index)].SampleLevel(g_samplers[1], uv, 0.f);
 }
 float4 oc_nrd_tex2d_sample_point(uint64_t image_index, float2 uv) {
