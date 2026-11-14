@@ -900,6 +900,34 @@ bool oc_trace_occlusion(uint64_t handle, Ray ray) {
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
+TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float distance) {
+    distance = 0.f;
+    if (handle == 0) {
+        TriangleHit miss;
+        miss.inst_id = 0xffffffffu;
+        miss.prim_id = 0xffffffffu;
+        miss.bary = float2(0, 0);
+        return miss;
+    }
+    RaytracingAccelerationStructure accel = RaytracingAccelerationStructure(handle);
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(accel, RAY_FLAG_NONE, 1u, oc_native_ray(ray));
+    q.Proceed();
+    TriangleHit h;
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+        h.inst_id = q.CommittedInstanceID();
+        h.prim_id = q.CommittedPrimitiveIndex();
+        float2 uv = q.CommittedTriangleBarycentrics();
+        h.bary = float2(1.0f - uv.x - uv.y, uv.x);
+        distance = q.CommittedRayT();
+    } else {
+        h.inst_id = 0xffffffffu;
+        h.prim_id = 0xffffffffu;
+        h.bary = float2(0, 0);
+    }
+    return h;
+}
+
 TriangleHit oc_trace_closest(uint64_t handle, Ray ray) {
     if (handle == 0) {
         TriangleHit miss;
