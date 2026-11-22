@@ -1306,13 +1306,6 @@ void AstToSlangSource::visit(const CastExpr *expr) noexcept {
         case CastOp::STATIC:
             _emit_type_name(expr->type());
             current_scratch() << "(";
-            if (is_floating_value(expr->type()) && !is_half_value(expr->type()) &&
-                is_integer_value(expr->expression()->type())) {
-                current_scratch() << "oc_integer_to_float(";
-                expr->expression()->accept(*this);
-                current_scratch() << "))";
-                return;
-            }
             if (!is_half_value(expr->type()) && is_half_value(expr->expression()->type())) {
                 current_scratch() << "oc_half2float(";
                 expr->expression()->accept(*this);
