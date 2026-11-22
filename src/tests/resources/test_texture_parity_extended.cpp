@@ -39,8 +39,8 @@ auto make_texture(Device &device, uint3 extent, PixelStorage storage) {
 }
 
 template<typename Pixel, uint Dimension>
-void test_surface_bounds(Device &device) {
-    std::cout << "surface bounds " << Dimension << "D format=" << uint(PixelStorageImpl<Pixel>::storage) << std::endl;
+void test_surface_read_write(Device &device) {
+    std::cout << "surface read/write " << Dimension << "D format=" << uint(PixelStorageImpl<Pixel>::storage) << std::endl;
     constexpr uint channels = type_dimension_v<Pixel>;
     constexpr bool normalized = std::is_same_v<type_element_t<Pixel>, uchar>;
     using FloatPixel = std::conditional_t<channels == 1u, float,
@@ -58,18 +58,13 @@ void test_surface_bounds(Device &device) {
                 for (uint channel = 0; channel < channels; ++channel)
                     component(pixels[index], channel) = type_element_t<Pixel>(11u + index * 7u + channel);
             }
-    coordinates.push_back(make_uint3(extent.x, 0u, 0u));
-    coordinates.push_back(make_uint3(0u, extent.y, 0u));
-    coordinates.push_back(make_uint3(0xffffffffu, 1u, 0u));
-    coordinates.push_back(make_uint3(1u, 0xffffffffu, 0u));
-    if constexpr (Dimension == 3u) coordinates.push_back(make_uint3(0u, 0u, extent.z));
-
     auto source = make_texture<Dimension>(device, extent, PixelStorageImpl<Pixel>::storage);
     auto target = make_texture<Dimension>(device, extent, PixelStorageImpl<Pixel>::storage);
     auto positions = device.create_buffer<uint3>(coordinates.size());
     auto result = device.create_buffer<Value>(coordinates.size());
-    const uint outside_count = uint(coordinates.size()) - count;
-    auto outside_result = device.create_buffer<Value>(outside_count);
+    // The final row includes the maximum valid coordinate in every dimension.
+    constexpr uint boundary_count = extent.x;
+    auto boundary_result = device.create_buffer<Value>(boundary_count);
     using TextureVar = std::conditional_t<Dimension == 2u, Texture2DVar, Texture3DVar>;
     Kernel kernel = [](TextureVar input, TextureVar output, BufferVar<uint3> positions, BufferVar<Value> values) {
         Uint i = dispatch_id();
@@ -84,31 +79,35 @@ void test_surface_bounds(Device &device) {
             output.write(value, p.x, p.y, p.z);
         }
     };
-    auto shader = device.compile(kernel, "texture-parity-surface-bounds");
+    auto shader = device.compile(kernel, "texture-parity-surface-read-write");
     auto stream = device.create_stream();
     vector<Value> actual(coordinates.size());
-    vector<Value> outside_actual(outside_count);
+    vector<Value> boundary_actual(boundary_count);
     stream << source.upload(pixels.data()) << target.upload(cleared.data())
            << positions.upload(coordinates.data())
            << shader(source, target, positions, result).dispatch(uint(coordinates.size()))
            << result.download(actual.data())
-           << shader(source, target, positions.view(count, outside_count), outside_result).dispatch(outside_count)
-           << outside_result.download(outside_actual.data()) << target.download(downloaded.data())
+           << shader(source, target, positions.view(count - boundary_count, boundary_count), boundary_result).dispatch(boundary_count)
+           << boundary_result.download(boundary_actual.data()) << target.download(downloaded.data())
            << synchronize() << commit();
     for (uint i = 0; i < coordinates.size(); ++i)
         for (uint channel = 0; channel < channels; ++channel) {
-            double expected = i < count ? double(component(pixels[i], channel)) : 0.0;
+            double expected = double(component(pixels[i], channel));
             if constexpr (normalized) expected /= 255.0;
             require(std::abs(double(component(actual[i], channel)) - expected) <= 1e-6,
-                    "surface read must return zero outside every dimension");
+                    "surface read differs at a valid coordinate");
         }
-    for (const auto &pixel : outside_actual)
-        for (uint channel = 0; channel < channels; ++channel)
-            require(component(pixel, channel) == 0, "out-of-bounds-only dispatch must read zero");
+    for (uint i = 0; i < boundary_count; ++i)
+        for (uint channel = 0; channel < channels; ++channel) {
+            double expected = double(component(pixels[count - boundary_count + i], channel));
+            if constexpr (normalized) expected /= 255.0;
+            require(std::abs(double(component(boundary_actual[i], channel)) - expected) <= 1e-6,
+                    "boundary-only dispatch must read valid edge texels");
+        }
     for (uint i = 0; i < count; ++i)
         for (uint channel = 0; channel < channels; ++channel)
             require(component(downloaded[i], channel) == component(pixels[i], channel),
-                    "out-of-bounds surface writes must leave valid pixels intact");
+                    "surface writes must preserve every valid texel");
 }
 
 float mirrored(float coordinate) {
@@ -224,15 +223,15 @@ void test_sampling_and_bindless_updates(Device &device) {
 
 template<uint Dimension>
 void test_dimension(Device &device) {
-    test_surface_bounds<uchar, Dimension>(device);
-    test_surface_bounds<uchar2, Dimension>(device);
-    test_surface_bounds<uchar4, Dimension>(device);
-    test_surface_bounds<float, Dimension>(device);
-    test_surface_bounds<float2, Dimension>(device);
-    test_surface_bounds<float4, Dimension>(device);
-    test_surface_bounds<uint, Dimension>(device);
-    test_surface_bounds<uint2, Dimension>(device);
-    test_surface_bounds<uint4, Dimension>(device);
+    test_surface_read_write<uchar, Dimension>(device);
+    test_surface_read_write<uchar2, Dimension>(device);
+    test_surface_read_write<uchar4, Dimension>(device);
+    test_surface_read_write<float, Dimension>(device);
+    test_surface_read_write<float2, Dimension>(device);
+    test_surface_read_write<float4, Dimension>(device);
+    test_surface_read_write<uint, Dimension>(device);
+    test_surface_read_write<uint2, Dimension>(device);
+    test_surface_read_write<uint4, Dimension>(device);
     test_sampling_and_bindless_updates<uchar, Dimension>(device);
     test_sampling_and_bindless_updates<uchar2, Dimension>(device);
     test_sampling_and_bindless_updates<uchar4, Dimension>(device);

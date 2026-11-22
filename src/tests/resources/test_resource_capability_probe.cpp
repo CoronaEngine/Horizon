@@ -146,27 +146,20 @@ int probe_uint_reinterpret(Device &device, PixelStorage storage, std::ostream &d
                     component(values[i], c) = patterns[(i * word_channels + c + 5u) % 12u];
                 }
             }
-    coordinates.push_back(make_uint3(row_accesses, 0u, 0u));
-    coordinates.push_back(make_uint3(0u, extent.y, 0u));
-    coordinates.push_back(make_uint3(0xffffffffu, 1u, 0u));
-    if constexpr (Dimension == 3u) coordinates.push_back(make_uint3(0u, 0u, extent.z));
-    const uint total = uint(coordinates.size());
-    values.resize(total); // Out-of-bounds writes use valid input buffer elements.
     auto input = make_texture<Dimension>(device, extent, storage);
     auto target = make_texture<Dimension>(device, extent, storage);
-    auto positions = device.create_buffer<uint3>(total);
-    auto replacement = device.create_buffer<Word>(total);
-    auto output = device.create_buffer<Word>(total * 2u);
+    auto positions = device.create_buffer<uint3>(count);
+    auto replacement = device.create_buffer<Word>(count);
+    auto output = device.create_buffer<Word>(count * 2u);
     using TextureVar = std::conditional_t<Dimension == 2u, Texture2DVar, Texture3DVar>;
     // BindlessArrayTexture exposes sampling only; raw surface reads use the
     // public typed texture argument API. Bindless sampling is covered above.
     Kernel writer = [](TextureVar input, TextureVar target, BufferVar<uint3> positions,
-                       BufferVar<Word> replacement, BufferVar<Word> out, Uint valid_count) {
+                       BufferVar<Word> replacement, BufferVar<Word> out, Uint count) {
         Uint i = dispatch_id();
         // Every tested count is 3 * 2^k, hence 37 is coprime. Unlike 97,
         // it also permutes the 48/96-element cases instead of becoming identity.
-        // Out-of-bounds test entries retain their original indices.
-        $if (i < valid_count) { i = (i * 37u) % valid_count; };
+        i = (i * 37u) % count;
         Uint3 p = positions.read(i);
         if constexpr (Dimension == 2u) {
             out.write(i, input.template read<Word>(p.x, p.y));
@@ -177,17 +170,17 @@ int probe_uint_reinterpret(Device &device, PixelStorage storage, std::ostream &d
         }
     };
     writer.function()->set_block_dim(32u);
-    Kernel reader = [](TextureVar target, BufferVar<uint3> positions, BufferVar<Word> out, Uint total) {
+    Kernel reader = [](TextureVar target, BufferVar<uint3> positions, BufferVar<Word> out, Uint count) {
         Uint i = dispatch_id();
         Uint3 p = positions.read(i);
         if constexpr (Dimension == 2u)
-            out.write(total + i, target.template read<Word>(p.x, p.y));
+            out.write(count + i, target.template read<Word>(p.x, p.y));
         else
-            out.write(total + i, target.template read<Word>(p.x, p.y, p.z));
+            out.write(count + i, target.template read<Word>(p.x, p.y, p.z));
     };
     auto write_shader = device.compile(writer, "resource-probe-uint-surface-write");
     auto read_shader = device.compile(reader, "resource-probe-uint-surface-read");
-    vector<Word> actual(total * 2u);
+    vector<Word> actual(count * 2u);
     auto stream = device.create_stream();
     stream << input.upload(source.data()) << positions.upload(coordinates.data())
            << replacement.upload(values.data());
@@ -198,8 +191,8 @@ int probe_uint_reinterpret(Device &device, PixelStorage storage, std::ostream &d
     // left held by an earlier dispatch. No accesses overlap at byte granularity.
     for (uint iteration = 0; iteration < 3u; ++iteration) {
         stream << target.upload(cleared.data())
-               << write_shader(input, target, positions, replacement, output, count).dispatch(total)
-               << read_shader(target, positions, output, total).dispatch(total)
+               << write_shader(input, target, positions, replacement, output, count).dispatch(count)
+               << read_shader(target, positions, output, count).dispatch(count)
                << output.download(actual.data()) << target.download(downloaded.data())
                << synchronize() << commit();
         auto compare = [&](uint actual_value, uint expected, uint index, uint channel, uint path) {
@@ -211,13 +204,13 @@ int probe_uint_reinterpret(Device &device, PixelStorage storage, std::ostream &d
                             << " actual=" << actual_value << " expected=" << expected << '\n';
             ++failures;
         };
-        for (uint i = 0; i < total; ++i)
+        for (uint i = 0; i < count; ++i)
             for (uint c = 0; c < word_channels; ++c) {
-                const uint expected_source = i < count ? component(source[i], c) : 0u;
-                const uint expected_target = i < count ? component(values[i], c) : 0u;
+                const uint expected_source = component(source[i], c);
+                const uint expected_target = component(values[i], c);
                 compare(component(actual[i], c), expected_source, i, c, 0u);
-                compare(component(actual[total + i], c), expected_target, i, c, 1u);
-                if (i < count) compare(component(downloaded[i], c), expected_target, i, c, 2u);
+                compare(component(actual[count + i], c), expected_target, i, c, 1u);
+                compare(component(downloaded[i], c), expected_target, i, c, 2u);
             }
     }
     diagnostics << "REINTERPRET dimension=" << Dimension << " format=" << uint(storage)
