@@ -1,0 +1,10 @@
+# Tooling the Horizon build needs, installed into the project virtual environment.
+#
+# Versions are ranges, not pins: Horizon does not decide which Conan release the
+# checkout uses, and its cache is shared with CoronaEngine through the default
+# Conan home. Keep the lower bound at the API this repository actually needs.
+#   - a range such as "conan>=2.28,<3" makes pip inspect every release's metadata
+#     before choosing one, so a first install takes seconds longer than a pin;
+#   - the cost is paid once per environment, not per configure.
+conan>=2.28,<3
+ninja>=1.11
