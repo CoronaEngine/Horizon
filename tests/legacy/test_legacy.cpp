@@ -1074,6 +1074,9 @@ void test_gpu()
     const std::array<uint32_t, 8> zeros{};
     HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
     HardwareBuffer destination(zeros, HardwareBuffer::Usage::StorageBuffer);
+    expect(throws<std::invalid_argument>([&] { (void)source.acquireFromExternal(); }) &&
+           throws<std::invalid_argument>([&] { (void)destination.releaseToExternal(); }),
+           "local buffers must reject external ownership transfers");
     HardwareExecutor executor;
     auto& backend = HardwareBackendAccess::state(executor).backend;
     auto& pending = HardwareBackendAccess::state(executor).pending;

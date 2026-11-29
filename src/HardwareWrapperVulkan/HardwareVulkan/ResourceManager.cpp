@@ -988,8 +988,9 @@ ResourceManager::ExternalMemoryHandle ResourceManager::exportBufferMemory(Buffer
 ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const ExternalMemoryHandle &memHandle,
                                                                         uint32_t elementCount,
                                                                         uint32_t elementSize,
-                                                                        uint32_t allocSize,
-                                                                        VkBufferUsageFlags bufferUsage)
+                                                                        uint64_t allocSize,
+                                                                        VkBufferUsageFlags bufferUsage,
+                                                                        const HardwareBuffer::VulkanImportInfo* imported)
 {
 #if _WIN32 || _WIN64
     if (memHandle.handle == nullptr || memHandle.handle == INVALID_HANDLE_VALUE)
@@ -1021,9 +1022,32 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
 
     VkBufferCreateInfo bufferInfo{};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = allocSize;
+    bufferInfo.size = imported ? imported->bufferBytes : allocSize;
     bufferInfo.usage = bufferUsage;
-    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE; // 简化：独占更安全
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (imported) {
+        VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids};
+        vkGetPhysicalDeviceProperties2(device->getPhysicalDevice(), &props);
+        if (!std::ranges::equal(imported->deviceUUID, ids.deviceUUID) ||
+            !std::ranges::equal(imported->driverUUID, ids.driverUUID))
+            throw std::invalid_argument("External buffer GPU or driver UUID mismatch");
+        if (!logicalSize || logicalSize > bufferInfo.size || bufferInfo.size > allocSize || !bufferUsage ||
+            imported->memoryTypeIndex >= 32 || imported->queueFamilies.size() > device->getQueueFamilyNumber())
+            throw std::invalid_argument("Invalid external Vulkan buffer metadata");
+        const auto families = imported->queueFamilies;
+        for (size_t i = 0; i < families.size(); ++i) {
+            if (families[i] >= device->getQueueFamilyNumber() ||
+                std::ranges::find(families.first(i), families[i]) != families.first(i).end())
+                throw std::invalid_argument("Invalid external buffer queue family");
+        }
+        if (imported->queueFamilies.size() > 1) {
+            bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bufferInfo.queueFamilyIndexCount = static_cast<uint32_t>(imported->queueFamilies.size());
+            bufferInfo.pQueueFamilyIndices = imported->queueFamilies.data();
+        }
+        importedBuffer.externalSharing = bufferInfo.sharingMode;
+    }
     bufferInfo.pNext = nullptr;
 
     VkExternalMemoryBufferCreateInfo externalMemoryInfo{};
@@ -1031,6 +1055,16 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
     externalMemoryInfo.handleTypes = EXTERNAL_MEMORY_HANDLE_TYPE;
     externalMemoryInfo.pNext = nullptr;
     bufferInfo.pNext = &externalMemoryInfo;
+
+    if (imported) {
+        VkDeviceBufferMemoryRequirements request{VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS};
+        request.pCreateInfo = &bufferInfo;
+        VkMemoryRequirements2 required{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        vkGetDeviceBufferMemoryRequirements(device->getLogicalDevice(), &request, &required);
+        if (required.memoryRequirements.size != allocSize ||
+            !(required.memoryRequirements.memoryTypeBits & (1u << imported->memoryTypeIndex)))
+            throw std::invalid_argument("External allocation size or memory type does not match the buffer");
+    }
 
     // 查询外部缓冲区特性
     VkPhysicalDeviceExternalBufferInfo extBufInfo{};
@@ -1061,6 +1095,7 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     allocInfo.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // dedicated
+    if (imported) allocInfo.memoryTypeBits = 1u << imported->memoryTypeIndex;
     // 不添加 MAPPED / HOST flags，避免要求 Host 可见
     // 如果 extProps 表示需要 dedicatedOnly，则本路径满足
 
@@ -1072,9 +1107,6 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
                                  &importedBuffer.bufferHandle,
                                  &importedBuffer.bufferAlloc,
                                  &importedBuffer.bufferAllocInfo));
-
-    // 覆盖 size 以便后续 copy 时使用逻辑大小
-    importedBuffer.bufferAllocInfo.size = allocSize;
 
     CFW_LOG_DEBUG(
         "[Import] External buffer memory imported. "
