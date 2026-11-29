@@ -263,7 +263,9 @@ void ResourceManager::createBindlessDescriptorSet()
     const uint64_t aggregateBudget =
         nonzeroMin({props.maxUpdateAfterBindDescriptorsInAllPools,
                     props.maxPerStageUpdateAfterBindResources},
-                   kPreferredMaxResources) /
+                   // The preferred limit is per array, not the shared pool budget.
+                   // Apply it after reserving all arrays and their pool headroom.
+                   uint64_t{kPreferredMaxResources} * kBindlessArrayCount * kPoolHeadroom) /
         (kBindlessArrayCount * kPoolHeadroom);
 
     const auto deriveCapacity = [&](uint64_t perStageTypeLimit, uint64_t perSetTypeLimit)
