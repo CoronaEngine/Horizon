@@ -8,6 +8,12 @@
 #include "HardwareWrapperVulkan/HardwareVulkan/ResourceManager.h"
 #include <new>
 
+#if defined(__APPLE__)
+#import <Cocoa/Cocoa.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#endif
+
 namespace {
 struct PresentImageCommand final : CommandRecordVulkan
 {
@@ -238,14 +244,27 @@ void DisplayManager::createVkSurface(void *surface)
                                                 &vkSurface));
 
 #elif __APPLE__
-    VkMacOSSurfaceCreateInfoMVK createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_MACOS_SURFACE_CREATE_INFO_MVK;
-    createInfo.pView = surface;
+    // 窗口表面需要 CAMetalLayer：GLFW 的 Cocoa view 默认没有，
+    // 缺少时补一层（vkCreateMetalSurfaceEXT 通过 pLayer 传入）。
+    NSView *metalView = (__bridge NSView *)surface;
+    CAMetalLayer *metalLayer = (CAMetalLayer *)metalView.layer;
+    if (![metalLayer isKindOfClass:[CAMetalLayer class]])
+    {
+        metalLayer = [CAMetalLayer layer];
+        metalLayer.device = MTLCreateSystemDefaultDevice();
+        metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        [metalView setWantsLayer:YES];
+        [metalView setLayer:metalLayer];
+    }
+
+    VkMetalSurfaceCreateInfoEXT createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
+    createInfo.pLayer = metalLayer;
 
     auto instance = getHardwareContext().getVulkanInstance();
-    auto createSurface = reinterpret_cast<PFN_vkCreateMacOSSurfaceMVK>(
-        vkGetInstanceProcAddr(instance, "vkCreateMacOSSurfaceMVK"));
-    if (!createSurface) throw std::runtime_error("VK_MVK_macos_surface is unavailable");
+    auto createSurface = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(
+        vkGetInstanceProcAddr(instance, "vkCreateMetalSurfaceEXT"));
+    if (!createSurface) throw std::runtime_error("VK_EXT_metal_surface is unavailable");
     coronaHardwareCheck(createSurface(instance,
                                                 &createInfo,
                                                 nullptr,
