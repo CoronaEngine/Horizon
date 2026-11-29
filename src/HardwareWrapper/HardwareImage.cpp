@@ -24,6 +24,8 @@ ImageFormatInfo convertImageFormat(HardwareImage::Format format)
         return {VK_FORMAT_R8G8B8A8_UINT, 4, false};
     case RGBA8_SINT:
         return {VK_FORMAT_R8G8B8A8_SINT, 4, false};
+    case BGRA8_SRGB:
+        return {VK_FORMAT_B8G8R8A8_SRGB, 4, false};
     case RGBA8_SRGB:
         return {VK_FORMAT_R8G8B8A8_SRGB, 4, false};
     case RGBA16_UINT:

@@ -15,6 +15,13 @@ HardwareDisplayer::HardwareDisplayer(void* surface)
 {
 }
 
+uint32_t HardwareDisplayer::vulkanSurfaceFormat() const
+{
+    if (!impl_) return VK_FORMAT_UNDEFINED;
+    std::lock_guard lock(impl_->mutex);
+    return impl_->manager.prepareSurface(impl_->surface);
+}
+
 HardwareExecutor::Command HardwareDisplayer::operator()(const HardwareImage& image) const
 {
     return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::Display>(impl_, image));

@@ -73,9 +73,7 @@ HardwareExecutor::Command HardwareBuffer::createDeviceLocal(Usage usage, const v
 
     const auto count = static_cast<uint32_t>(elementCount);
     const auto stride = static_cast<uint32_t>(elementSize);
-    HardwareBuffer destination;
-    auto& manager = getHardwareContext().getMainDevice()->resourceManager;
-    destination.impl_.reset(new Impl(manager.createBuffer(count, stride, convertBufferUsage(usage), false, true)), releaseBuffer);
+    auto destination = deviceLocal(count, stride, usage);
     HardwareExecutor::Command upload(nullptr);
     if (count) {
         HardwareBuffer staging(count, stride, Usage::StorageBuffer, data);
@@ -83,6 +81,14 @@ HardwareExecutor::Command HardwareBuffer::createDeviceLocal(Usage usage, const v
     }
     *this = std::move(destination);
     return upload;
+}
+
+HardwareBuffer HardwareBuffer::deviceLocal(uint32_t count, uint32_t stride, Usage usage)
+{
+    HardwareBuffer result;
+    auto& manager = getHardwareContext().getMainDevice()->resourceManager;
+    result.impl_.reset(new Impl(manager.createBuffer(count, stride, convertBufferUsage(usage), false, true)), releaseBuffer);
+    return result;
 }
 
 HardwareBuffer::HardwareBuffer(uint32_t bufferSize, uint32_t elementSize, Usage usage, const void* data, bool useDedicated)
@@ -105,6 +111,21 @@ HardwareBuffer::HardwareBuffer(const ExternalHandle& memHandle, uint32_t bufferS
     auto& manager = getHardwareContext().getMainDevice()->resourceManager;
     impl_.reset(new Impl(manager.importBufferMemory(memoryHandle, bufferSize, elementSize, allocSize, convertBufferUsage(usage))),
                 releaseBuffer);
+}
+
+HardwareBuffer::HardwareBuffer(const ExternalHandle& handle, uint32_t count, uint32_t stride,
+                               const VulkanImportInfo& info)
+{
+    ResourceManager::ExternalMemoryHandle native{
+#ifdef _WIN32
+        handle.handle
+#else
+        handle.fd
+#endif
+    };
+    auto& manager = getHardwareContext().getMainDevice()->resourceManager;
+    impl_.reset(new Impl(manager.importBufferMemory(native, count, stride, info.allocationBytes,
+                                                     info.bufferUsage, &info)), releaseBuffer);
 }
 
 HardwareBuffer::operator bool() const
