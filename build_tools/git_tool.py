@@ -1,22 +1,33 @@
-"""Reuse Git when available, otherwise provision it in the current Conda env."""
+"""Reuse the Git found on PATH.
+
+Git is a system prerequisite: the build resolves the workspace state with real Git
+commands, and there is no PyPI distribution that provides a ``git`` executable
+worth depending on. The build therefore never installs it; it only fails with an
+actionable message when it is missing.
+"""
 
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
-
-from build_tools.conda_environment import conda_environment_lock, find_conda
 
 
-def find_git(prefix: Path, *, environment_only: bool = False) -> Path | None:
+def find_git(prefix: Path | None = None, *, environment_only: bool = False) -> Path | None:
+    """Return a usable Git, or None.
+
+    ``prefix`` stays part of the signature so callers (and tests) that describe an
+    environment can still ask "which Git belongs to this environment"; it is only
+    consulted when ``environment_only`` is set.
+    """
     candidates = []
     if not environment_only:
         executable = shutil.which("git")
         if executable:
             candidates.append(Path(executable))
-    relative_paths = ("Library/bin/git.exe", "Library/cmd/git.exe") if os.name == "nt" else ("bin/git",)
-    candidates.extend(prefix / relative for relative in relative_paths)
+    if prefix is not None:
+        relative_paths = ("bin/git", "Scripts/git.exe")
+        candidates.extend(Path(prefix) / relative for relative in relative_paths)
+
     for candidate in dict.fromkeys(candidates):
         if not candidate.is_file():
             continue
@@ -25,10 +36,10 @@ def find_git(prefix: Path, *, environment_only: bool = False) -> Path | None:
                 [str(candidate), "--version"], capture_output=True, text=True,
                 check=True, timeout=30,
             )
-            if result.stdout.startswith("git version "):
-                return candidate.resolve()
         except (OSError, subprocess.SubprocessError):
             continue
+        if result.stdout.startswith("git version "):
+            return candidate.resolve()
     return None
 
 
@@ -42,32 +53,11 @@ def _use_git(executable: Path) -> Path:
 
 
 def ensure_git() -> Path:
-    prefix = Path(sys.prefix).resolve()
-    executable = find_git(prefix)
-    if executable is not None:
-        return _use_git(executable)
-    if not (prefix / "conda-meta").is_dir():
+    executable = find_git()
+    if executable is None:
         raise RuntimeError(
-            "Git is unavailable and this Python is not in a Conda environment. "
-            "Run CMake configure or use conda run -n horizon-dev python build_tools/dev.py."
+            "Git was not found on PATH. The build needs it to read workspace state and "
+            "Conan needs it for source checkouts; install Git "
+            "(https://git-scm.com/downloads) and re-run the configure step."
         )
-
-    with conda_environment_lock(prefix):
-        # A different preset may have installed Git while this process waited.
-        executable = find_git(prefix)
-        if executable is None:
-            command = [
-                find_conda(prefix), "install", "--yes", "--prefix", str(prefix),
-                "--override-channels", "--channel", "conda-forge", "--freeze-installed", "git",
-            ]
-            if any((prefix / "conda-meta").glob("git-[0-9]*.json")):
-                command.append("--force-reinstall")
-            print(f"[Git] Installing Git into {prefix}", file=sys.stderr, flush=True)
-            try:
-                subprocess.run(command, stdout=sys.stderr, check=True)
-            except subprocess.CalledProcessError as error:
-                raise RuntimeError(f"Automatic Git installation failed (exit code {error.returncode})") from error
-            executable = find_git(prefix, environment_only=True)
-            if executable is None:
-                raise RuntimeError(f"Conda finished, but Git is not usable in {prefix}")
-        return _use_git(executable)
+    return _use_git(executable)

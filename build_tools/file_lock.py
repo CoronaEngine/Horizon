@@ -1,4 +1,4 @@
-"""Process locks shared by source preparation and Conda tool installation."""
+"""Process locks shared by source preparation and tool installation."""
 
 from contextlib import contextmanager
 import errno
