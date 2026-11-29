@@ -16,6 +16,7 @@ class DisplayManager
     DisplayManager(DisplayManager &&) = delete;
     DisplayManager &operator=(DisplayManager &&) = delete;
 
+    VkFormat prepareSurface(void* surface);
     void displayFrame(void *surface, const HardwareImage& source, HardwareExecutorVulkan& producer);
 
   private:

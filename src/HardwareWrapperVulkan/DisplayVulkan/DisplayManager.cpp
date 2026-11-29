@@ -443,6 +443,16 @@ void DisplayManager::setupCrossDeviceTransfer(const ResourceManager::ImageHardwa
     dstStaging = displayDevice->resourceManager.importBufferMemory(memHandle, srcStaging.elementCount, srcStaging.elementSize,srcStaging.bufferAllocInfo.size,srcStaging.bufferUsage);*/
 }
 
+VkFormat DisplayManager::prepareSurface(void* surface)
+{
+    if (displaySurface != surface) {
+        if (vkSurface || swapChain) cleanUpDisplayManager();
+        if (!surface || !initDisplayManager(surface)) return VK_FORMAT_UNDEFINED;
+        displaySurface = surface;
+    }
+    return surfaceFormat.format;
+}
+
 void DisplayManager::displayFrame(void *surface, const HardwareImage& source, HardwareExecutorVulkan& producer)
 {
     try
@@ -455,14 +465,7 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
 #endif
         // 检查是否需要重新初始化
         auto* handle = ResourceManager::get(source);
-        if (this->displaySurface != surface)
-        {
-            if (vkSurface != VK_NULL_HANDLE || swapChain != VK_NULL_HANDLE)
-                cleanUpDisplayManager();
-
-            if (!initDisplayManager(surface)) return;
-            this->displaySurface = surface;
-        }
+        if (prepareSurface(surface) == VK_FORMAT_UNDEFINED) return;
         const bool crossDevice = producer.hardwareContext != displayDevice;
         if (crossDevice &&
             (!displayImage.imageHandle || displayImage.imageSize != handle->imageSize ||

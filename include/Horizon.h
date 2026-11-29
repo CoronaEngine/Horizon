@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -92,6 +93,21 @@ public:
 #endif
     };
 
+    // Dedicated Vulkan buffer, bound at offset zero. Queue families and the NT handle
+    // are borrowed for the duration of the import.
+    struct VulkanImportInfo {
+        uint64_t bufferBytes{}, allocationBytes{};
+        uint32_t memoryTypeIndex{}, bufferUsage{};
+        std::span<const uint32_t> queueFamilies;
+        std::array<uint8_t, 16> deviceUUID{}, driverUUID{};
+    };
+    HardwareBuffer(const ExternalHandle&, uint32_t elementCount, uint32_t elementSize, const VulkanImportInfo&);
+
+    [[nodiscard]] HardwareExecutor::Command acquireFromExternal() const;
+    [[nodiscard]] HardwareExecutor::Command releaseToExternal() const;
+
+    friend bool operator==(const HardwareBuffer&, const HardwareBuffer&) = default;
+    static HardwareBuffer deviceLocal(uint32_t count, uint32_t stride, Usage usage);
     HardwareBuffer() = default;
     HardwareBuffer(uint32_t bufferSize, uint32_t elementSize, Usage usage, const void* data = nullptr, bool useDedicated = true);
 
@@ -173,7 +189,7 @@ public:
         BC5_RG_UNORM, BC5_RG_SNORM,
         ASTC_4x4_UNORM, ASTC_4x4_SRGB,
         RGBA8_UNORM, R32_FLOAT,
-        BC7_UNORM, BC7_SRGB,
+        BC7_UNORM, BC7_SRGB, BGRA8_SRGB,
     };
 
     enum class Usage : uint32_t {
@@ -224,6 +240,8 @@ struct HardwareDisplayer
 public:
     // Prefer the render device when it can present to the surface.
     explicit HardwareDisplayer(void* surface = nullptr);
+    // Format of the swapchain on the selected presentation device.
+    uint32_t vulkanSurfaceFormat() const;
     HardwareDisplayer(HardwareDisplayer&&) noexcept = default;
     HardwareDisplayer& operator=(HardwareDisplayer&&) noexcept = default;
 
