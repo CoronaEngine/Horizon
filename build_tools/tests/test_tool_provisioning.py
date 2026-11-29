@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from build_tools import conan_cache, conda_environment, dev, git_tool, ninja_tool, workflow
+from build_tools import conan_cache, dev, git_tool, ninja_tool, workflow
 from build_tools.file_lock import file_lock
 from build_tools.paths import REPO_ROOT
 
@@ -18,7 +18,9 @@ TOOLS = ((git_tool, "git", "git version 2.50.0\n"), (ninja_tool, "ninja", "1.13.
 
 
 def make_tool(prefix, name):
-    path = prefix / (f"Library/bin/{name}.exe" if os.name == "nt" else f"bin/{name}")
+    suffix = ".exe" if os.name == "nt" else ""
+    subdirectory = "Scripts" if os.name == "nt" else "bin"
+    path = prefix / subdirectory / f"{name}{suffix}"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch()
     return path
@@ -28,22 +30,21 @@ class ProvisioningTests(unittest.TestCase):
     @contextmanager
     def environment(self, module):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
-            prefix = Path(temporary).resolve() / "Conda environment"
-            (prefix / "conda-meta").mkdir(parents=True)
-            stack.enter_context(patch.object(module.sys, "prefix", str(prefix)))
+            prefix = Path(temporary).resolve() / "venv"
+            prefix.mkdir()
+            stack.enter_context(patch.object(sys, "prefix", str(prefix)))
             stack.enter_context(patch.object(module.shutil, "which", return_value=None))
-            stack.enter_context(patch.object(module, "find_conda", return_value="project-conda"))
-            stack.enter_context(patch.dict(os.environ, {"PATH": str(prefix / "empty"),
-                                                       "CONDA_PREFIX": str(prefix / "unrelated")}))
+            stack.enter_context(patch.dict(os.environ, {"PATH": str(prefix / "empty")}))
             yield prefix
 
-    def test_reuses_tools_without_conda(self):
+    def test_reuses_tools_from_path_environment_and_cache(self):
         for module, name, version in TOOLS:
-            for source in ("path", "environment", *(["cache"] if name == "ninja" else [])):
+            # Git is a system prerequisite (PATH only); Ninja can also come from
+            # the environment pip installs into, or from the build directory cache.
+            sources = ("path",) if name == "git" else ("path", "environment", "cache")
+            for source in sources:
                 with self.subTest(tool=name, source=source), self.environment(module) as prefix:
                     executable = make_tool(prefix if source == "environment" else prefix.parent / "external", name)
-                    if source != "environment":
-                        module.sys.prefix = str(prefix / "not-conda")
                     if source == "path":
                         module.shutil.which.return_value = str(executable)
                     with patch.object(module.subprocess, "run", return_value=
@@ -55,69 +56,57 @@ class ProvisioningTests(unittest.TestCase):
                     if source != "path":
                         self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(executable.parent))
 
-    def test_installs_missing_tools_and_repairs_broken_packages(self):
-        for module, name, version in TOOLS:
-            for repair in (False, True):
-                with self.subTest(tool=name, repair=repair), self.environment(module) as prefix:
-                    (prefix / f"conda-meta/{name}-extra-1.0-0.json").write_text("{}")
-                    if repair:
-                        make_tool(prefix, name)
-                        (prefix / f"conda-meta/{name}-1.0-0.json").write_text("{}")
-                    installs = []
+    def test_installs_missing_ninja_from_pypi(self):
+        with self.environment(ninja_tool) as prefix:
+            installs = []
 
-                    def run(command, **kwargs):
-                        if command[0] == "project-conda":
-                            installs.append(command)
-                            make_tool(prefix, name)
-                            return subprocess.CompletedProcess(command, 0)
-                        if not installs:
-                            raise subprocess.CalledProcessError(1, command)
-                        return subprocess.CompletedProcess(command, 0, version)
+            def run(command, **kwargs):
+                if command[:4] == [ninja_tool.sys.executable, "-m", "pip", "install"]:
+                    installs.append(command)
+                    make_tool(prefix, "ninja")
+                    return subprocess.CompletedProcess(command, 0)
+                return subprocess.CompletedProcess(command, 0, "1.13.2\n")
 
-                    with patch.object(module.subprocess, "run", side_effect=run):
-                        executable = getattr(module, f"ensure_{name}")()
-                    self.assertEqual(len(installs), 1)
-                    command = installs[0]
-                    self.assertEqual(command[command.index("--prefix") + 1], str(prefix))
-                    self.assertEqual(command[command.index("--channel") + 1], "conda-forge")
-                    self.assertIn("--freeze-installed", command)
-                    self.assertIn(name, command)
-                    self.assertEqual("--force-reinstall" in command, repair)
-                    self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(executable.parent))
+            with patch.object(ninja_tool.subprocess, "run", side_effect=run):
+                executable = ninja_tool.ensure_ninja()
+
+            self.assertEqual(len(installs), 1)
+            self.assertEqual(installs[0], [ninja_tool.sys.executable, "-m", "pip", "install",
+                                           "--disable-pip-version-check", "--quiet", "ninja>=1.11"])
+            self.assertEqual(executable, make_tool(prefix, "ninja").resolve())
+            self.assertEqual(os.environ["PATH"].split(os.pathsep)[0], str(executable.parent))
 
     def test_failed_or_incomplete_installation_is_not_accepted(self):
-        for module, name, _ in TOOLS:
-            for fails in (False, True):
-                with self.subTest(tool=name, fails=fails), self.environment(module):
-                    effect = subprocess.CalledProcessError(9, ["conda"]) if fails else None
-                    with patch.object(module.subprocess, "run", side_effect=effect,
-                                      return_value=subprocess.CompletedProcess([], 0)):
-                        with self.assertRaisesRegex(RuntimeError, "installation failed.*9" if fails else "not usable"):
-                            getattr(module, f"ensure_{name}")()
+        for fails in (False, True):
+            with self.subTest(fails=fails), self.environment(ninja_tool):
+                effect = subprocess.CalledProcessError(9, ["pip"]) if fails else None
+                with patch.object(ninja_tool.subprocess, "run", side_effect=effect,
+                                  return_value=subprocess.CompletedProcess([], 0, "1.13.2\n")):
+                    with self.assertRaisesRegex(RuntimeError,
+                                                "exit code 9" if fails else "not usable"):
+                        ninja_tool.ensure_ninja()
 
-    def test_missing_tools_outside_conda_do_not_trigger_installation(self):
-        for module, name, _ in TOOLS:
-            with self.subTest(tool=name), self.environment(module) as prefix:
-                module.sys.prefix = str(prefix / "system-python")
-                with patch.object(module.subprocess, "run") as run:
-                    with self.assertRaisesRegex(RuntimeError, "not in a Conda environment"):
-                        getattr(module, f"ensure_{name}")()
-                run.assert_not_called()
+    def test_missing_git_is_not_installed(self):
+        with self.environment(git_tool):
+            with patch.object(git_tool.subprocess, "run") as run:
+                with self.assertRaisesRegex(RuntimeError, "Git was not found on PATH"):
+                    git_tool.ensure_git()
+            run.assert_not_called()
 
     def test_waiter_rechecks_tool_before_installing(self):
-        for module, name, version in TOOLS:
-            with self.subTest(tool=name), self.environment(module):
-                @contextmanager
-                def installed_while_waiting(prefix):
-                    make_tool(prefix, name)
-                    yield
+        with self.environment(ninja_tool) as prefix:
+            @contextmanager
+            def installed_while_waiting(path, timeout=600):
+                make_tool(prefix, "ninja")
+                yield
 
-                with patch.object(module, "conda_environment_lock", installed_while_waiting), \
-                        patch.object(module.subprocess, "run", return_value=
-                                     subprocess.CompletedProcess([], 0, version)) as run:
-                    getattr(module, f"ensure_{name}")()
-                run.assert_called_once()
-                self.assertEqual(run.call_args.args[0][-1], "--version")
+            with patch.object(ninja_tool, "file_lock", installed_while_waiting), \
+                    patch.object(ninja_tool.subprocess, "run", return_value=
+                                 subprocess.CompletedProcess([], 0, "1.13.2\n")) as run:
+                ninja_tool.ensure_ninja()
+            # Only the version probe ran: the waiter found the tool and skipped pip.
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][-1], "--version")
 
     def test_unrunnable_tools_are_rejected(self):
         for module, name, _ in TOOLS:
@@ -134,27 +123,17 @@ class ProvisioningTests(unittest.TestCase):
                                                         subprocess.CompletedProcess([], 0, value)):
                 self.assertEqual(ninja_tool.probe_ninja("ninja"), accepted)
 
-    def test_conda_found_without_activated_shell(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            base = Path(temporary).resolve()
-            conda = base / ("Scripts/conda.exe" if os.name == "nt" else "bin/conda")
-            conda.parent.mkdir()
-            conda.touch()
-            with patch.dict(os.environ, {"CONDA_EXE": ""}), \
-                    patch.object(conda_environment.shutil, "which", return_value=None):
-                self.assertEqual(conda_environment.find_conda(base / "envs/project"), str(conda))
-
     def test_environment_lock_excludes_another_process_and_releases(self):
         script = (
             "import sys\nfrom pathlib import Path\n"
-            "from build_tools.conda_environment import conda_environment_lock\n"
-            "try:\n with conda_environment_lock(Path(sys.argv[1]), timeout=0.1): pass\n"
+            "from build_tools.file_lock import file_lock\n"
+            "try:\n with file_lock(Path(sys.argv[1]), timeout=0.1): pass\n"
             "except RuntimeError:\n sys.exit(7)\n"
         )
         with tempfile.TemporaryDirectory() as temporary:
             prefix = Path(temporary)
-            command = [sys.executable, "-B", "-c", script, str(prefix)]
-            with file_lock(prefix / "conda-meta/corona-tools.lock"):
+            command = [sys.executable, "-B", "-c", script, str(prefix / "horizon-tools.lock")]
+            with file_lock(prefix / "horizon-tools.lock"):
                 result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, timeout=15)
                 self.assertEqual(result.returncode, 7, result.stderr)
             result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, timeout=15)
