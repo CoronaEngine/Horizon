@@ -15,9 +15,9 @@ Ocarina 的源码目录已合并到 `src/`，旧 Horizon 的独立模块已移�
 完整渲染器的本机验证以 **Windows x64** 为主；`core` 目标族另有 Windows、Linux 和 macOS CI。
 Windows 推荐按下面顺序安装；安装后重新打开 PowerShell，使 `PATH` 生效。
 
-- Git：首次获取源码可使用 Git 或下载源码压缩包；构建时缺少 Git 会通过 Conda 自动安装。
-- [Miniforge / Miniconda / Conda](https://docs.conda.io/)：管理 Python、Conan、Git 和 Ninja，构建时自动准备这些工具。
-- CMake **4.0 或更高版本**：需预先安装并能在终端中运行。所有 preset 使用 Ninja，缺少 Ninja 时通过 Conda 自动安装。
+- Git：首次获取源码可使用 Git 或下载源码压缩包；构建复用 PATH 中的 Git，缺失时给出安装指引而不是自动安装。
+- [Python 3.11 或更高版本](https://www.python.org/downloads/)：首次 Configure 用它创建 `.venv`，并通过 pip 安装 Conan 与 Ninja（见 `build_tools/requirements-build.txt`）。
+- CMake **4.0 或更高版本**：需预先安装并能在终端中运行。所有 preset 使用 Ninja；缺少 Ninja 时由 pip 装入项目环境。
 - Visual Studio 或 Visual Studio Build Tools：安装“使用 C++ 的桌面开发”、MSVC x64/x86 生成工具和 Windows SDK。项目会自动识别本机已安装的 VS/MSVC，不限定某个 VS 年份。
 - Vulkan 开发组件：Vulkan Headers、Loader、Volk、VMA 和 Slang 由 Conan 提供，无需单独安装 Vulkan SDK。Windows 构建会部署 Conan 的 `vulkan-1.dll`；运行时仍需支持所需 Vulkan 功能的 GPU 驱动。Ocarina 固定使用 Vulkan Compute。
 - VS Code 和 **CMake Tools** 扩展：仅在使用 VS Code 构建时需要。
@@ -25,30 +25,33 @@ Windows 推荐按下面顺序安装；安装后重新打开 PowerShell，使 `PA
 先在 PowerShell 运行以下命令。它们都能显示版本号，就说明基础工具已准备好：
 
 ```powershell
-conda --version
+python --version
 cmake --version
 ```
 
 如果提示“找不到命令”，请检查对应工具是否已安装并加入 `PATH`，然后重新打开终端。
-通过根 CMake preset 配置时，会自动创建或复用 `horizon-dev` 环境。
-如果直接运行 `build_tools/dev.py`，则需先创建开发环境，再通过 `conda run -n horizon-dev python ...` 运行：
+通过根 CMake preset 配置时，会自动创建或复用仓库根目录的 `.venv`，并在其中安装
+`build_tools/requirements-build.txt` 声明的 Conan 与 Ninja。
+如果直接运行 `build_tools/dev.py`，用该环境的解释器（无需激活）：
 
 ```powershell
-conda create --yes --name horizon-dev --override-channels --channel conda-forge "python>=3.11" "conan>=2.28,<3"
+.venv\Scripts\python -m pip install -r build_tools\requirements-build.txt
+.venv\Scripts\python build_tools\dev.py build HorizonExamples --configuration Debug
 ```
 
 第一次创建环境和配置会下载或编译 Conan 依赖，耗时较长是正常现象。
 
-Git 优先复用 PATH 或当前 Python 所属 Conda 环境中的可用程序；Ninja 还会优先检查当前构建目录的缓存路径。
-缺失或无法运行时，通过 conda-forge 安装或修复到当前 Python 所属的 Conda 环境，并复检版本命令。
-安装仅更新当前进程和子进程的 PATH，不修改系统环境变量。两个工具在 Conan 编译依赖前准备好；
+Git 是系统前置要求：只复用 PATH 中可用的程序，缺失时给出安装指引，不会自动安装。
+Ninja 优先复用构建目录缓存、PATH 或项目环境中的程序，缺失时执行 `python -m pip install ninja` 装入当前环境。
+安装只更新当前进程和子进程的 PATH，不修改系统或用户环境变量。两个工具在 Conan 编译依赖前准备好；
 `conan_cache.py update` 同样会准备工具，`status` 只自动准备 Git，`clean` 不安装工具。
-Conda 安装使用环境内的 `conda-meta/corona-tools.lock`，与 CoronaEngine 共用同一环境时也会互斥。
+安装使用环境内的 `horizon-tools.lock` 加进程锁，多个 preset 同时配置时互斥。
 失效的 Ninja 缓存会在配置时替换；`build-fast` 会先刷新环境并重新配置，再启动构建。
 
-若仓库根目录已有 `.venv`，CMake 自动配置会优先使用其中的 Python 和 Conan，
-无需先激活环境或安装 Conda。该环境须包含 Python >=3.11 和 Conan >=2.28、<3，且已有可用的 Git 和 Ninja；普通 `.venv` 不会通过 Conda 安装工具。
-不存在 `.venv` 时，继续使用上面的 Conda 流程。
+项目 `.venv` 是唯一的开发环境：已存在时直接复用（版本低于 3.11 会报错并提示删除重建），
+不存在时由 Configure 自动创建并安装依赖，无需激活环境，也不需要任何包管理器。
+宿主机不允许仓库内的程序写仓库外缓存时（例如安全软件按程序所在目录限制），
+把环境放到仓库外：`-DHORIZON_VENV=<路径>` 或环境变量 `HORIZON_VENV=<路径>`，该路径同样会被自动创建。
 
 CLion 使用 Visual Studio 工具链时，可以直接加载项目的 CMake 配置；依赖准备会识别
 项目 `.venv`。新增源码或修改 CMake 后执行 **Reload CMake Project**，再构建所需 target。
@@ -96,16 +99,16 @@ CMake Tools 会单独启动构建进程。项目已为 Ninja + MSVC 的 C/C++ �
 
 ```powershell
 # 配置 Examples 的 Debug 构建
-conda run -n horizon-dev --no-capture-output python build_tools/dev.py configure --configuration Debug --target-family examples
+.venv\Scripts\python build_tools/dev.py configure --configuration Debug --target-family examples
 
 # 配置并构建一个目标；脚本会从目标名自动判断目标族
-conda run -n horizon-dev --no-capture-output python build_tools/dev.py build HorizonExamples --configuration Debug
+.venv\Scripts\python build_tools/dev.py build HorizonExamples --configuration Debug
 
 # 同一目标族可以一次构建多个目标
-conda run -n horizon-dev --no-capture-output python build_tools/dev.py build Horizon Helicon --configuration Debug
+.venv\Scripts\python build_tools/dev.py build Horizon Helicon --configuration Debug
 
 # 已配置过时，快速构建该目标族的全部 target
-conda run -n horizon-dev --no-capture-output python build_tools/dev.py build-fast all --configuration Debug --target-family examples
+.venv\Scripts\python build_tools/dev.py build-fast all --configuration Debug --target-family examples
 ```
 
 把 `examples` 换成 `core`、`engine`、`tools`、`ocarina` 或 `ocarina-tests`，即可构建相应目标族。`Debug` 的大小写必须保持不变；还可使用 `Release`、`RelWithDebInfo` 和 `MinSizeRel`。
