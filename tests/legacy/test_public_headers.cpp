@@ -7,6 +7,8 @@
 #include <type_traits>
 
 static_assert(requires(const HardwareBuffer& buffer, const HardwareImage& image, const HardwareDisplayer& display) {
+    { buffer.acquireFromExternal() } -> std::same_as<HardwareExecutor::Command>;
+    { buffer.releaseToExternal() } -> std::same_as<HardwareExecutor::Command>;
     { buffer.copyTo(buffer) } -> std::same_as<HardwareExecutor::Command>;
     { buffer.copyTo(image) } -> std::same_as<HardwareExecutor::Command>;
     { image.copyTo(image) } -> std::same_as<HardwareExecutor::Command>;
@@ -43,6 +45,7 @@ static_assert(requires(const HardwareBuffer& buffer, const HardwareImage& image)
 });
 static_assert(requires(HardwareBuffer& buffer) {
     { buffer.exportBufferMemory() } -> std::same_as<HardwareBuffer::ExternalHandle>;
+    HardwareBuffer(buffer.exportBufferMemory(), 1, 4, HardwareBuffer::VulkanImportInfo{});
     HardwareBuffer(buffer.exportBufferMemory(), 1, 4, 4, HardwareBuffer::Usage::StorageBuffer);
 });
 static_assert(std::is_constructible_v<HardwareBuffer, const uint16_t(&)[3], HardwareBuffer::Usage>);

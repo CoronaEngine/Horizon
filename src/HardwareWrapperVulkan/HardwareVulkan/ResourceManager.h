@@ -79,8 +79,9 @@ struct ResourceManager
     [[nodiscard]] BufferHardwareWrap importBufferMemory(const ExternalMemoryHandle &memHandle,
                                                         uint32_t elementCount,
                                                         uint32_t elementSize,
-                                                        uint32_t allocSize,
-                                                        VkBufferUsageFlags usage);
+                                                        uint64_t allocSize,
+                                                        VkBufferUsageFlags usage,
+                                                        const HardwareBuffer::VulkanImportInfo* imported = nullptr);
     [[nodiscard]] BufferHardwareWrap importHostBuffer(void *hostPtr, uint64_t size);
 
     // Descriptor operations
@@ -184,6 +185,7 @@ struct HardwareBuffer::Impl
     VmaAllocation bufferAlloc{VK_NULL_HANDLE};
     VmaAllocationInfo bufferAllocInfo{};
     bool hostImportedManualBind{false};
+    std::optional<VkSharingMode> externalSharing;
 
     int32_t bindlessIndex{-1};
 

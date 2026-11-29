@@ -159,3 +159,50 @@ HardwareExecutor::Command HardwareImage::copyTo(const HardwareBuffer& dst, uint3
     copy->bufferOffset = bufferOffset;
     return HardwareExecutor::Command(std::move(copy));
 }
+
+// Ownership barriers travel with the commands accessing the buffer. The selected
+// queue is only known when the executor records the submission.
+struct HardwareExecutor::Command::Impl::ExternalBufferTransfer final : HardwareExecutor::Command::Impl, CommandRecordVulkan
+{
+    HardwareBuffer buffer;
+    bool acquire;
+    ExternalBufferTransfer(const HardwareBuffer& buffer, bool acquire) : buffer(buffer), acquire(acquire)
+    {
+        const auto* resource = ResourceManager::get(buffer);
+        if (!resource || !resource->externalSharing)
+            throw std::invalid_argument("Ownership transfer requires an imported Vulkan buffer");
+    }
+    Entry queueEntry(std::shared_ptr<Impl> owner) override { return RecordedCommand(*this, std::move(owner)); }
+    ExecutorType getExecutorType() override { return ExecutorType::Transfer; }
+    void resolveResourceUses(ResourceAccessList&) override {}
+    void commitCommand(HardwareExecutorVulkan& executor) override
+    {
+        auto& resource = *ResourceManager::get(buffer);
+        const auto& queue = *executor.currentRecordQueue;
+        const uint32_t local = *resource.externalSharing == VK_SHARING_MODE_CONCURRENT
+            ? VK_QUEUE_FAMILY_IGNORED : queue.queueFamilyIndex;
+        VkBufferMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        barrier.srcQueueFamilyIndex = acquire ? VK_QUEUE_FAMILY_EXTERNAL : local;
+        barrier.dstQueueFamilyIndex = acquire ? local : VK_QUEUE_FAMILY_EXTERNAL;
+        barrier.srcStageMask = acquire ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        barrier.dstStageMask = acquire ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_2_NONE;
+        constexpr auto access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        barrier.srcAccessMask = acquire ? 0 : access;
+        barrier.dstAccessMask = acquire ? access : 0;
+        barrier.buffer = resource.bufferHandle;
+        barrier.size = VK_WHOLE_SIZE;
+        VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.bufferMemoryBarrierCount = 1;
+        dependency.pBufferMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(queue.commandBuffer, &dependency);
+    }
+};
+
+HardwareExecutor::Command HardwareBuffer::acquireFromExternal() const
+{
+    return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::ExternalBufferTransfer>(*this, true));
+}
+HardwareExecutor::Command HardwareBuffer::releaseToExternal() const
+{
+    return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::ExternalBufferTransfer>(*this, false));
+}
