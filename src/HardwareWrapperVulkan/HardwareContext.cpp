@@ -1,4 +1,4 @@
-﻿#include "HardwareContext.h"
+#include "HardwareContext.h"
 
 #include <algorithm>
 
@@ -107,8 +107,7 @@ void HardwareContext::prepareFeaturesChain()
 #if _WIN32 || _WIN64
         extensions.insert(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
 #elif __APPLE__
-        extensions.insert(VK_MVK_MOLTENVK_EXTENSION_NAME);
-        extensions.insert(VK_MVK_MACOS_SURFACE_EXTENSION_NAME);
+        extensions.insert(VK_EXT_METAL_SURFACE_EXTENSION_NAME);
 #elif __linux__
         // Keep Xlib macros out of the backend headers. This only needs the extension name.
         extensions.insert("VK_KHR_xlib_surface");
@@ -144,6 +143,8 @@ void HardwareContext::prepareFeaturesChain()
 
     hardwareCreateInfos.requiredDeviceFeatures = [](const VkInstance &, const VkPhysicalDevice &) {
         VkPhysicalDeviceFeatures features{};
+        features.multiDrawIndirect = VK_TRUE;
+        features.drawIndirectFirstInstance = VK_TRUE;
         features.samplerAnisotropy = VK_TRUE;
         features.shaderInt16 = VK_TRUE;
         features.wideLines = VK_TRUE;
@@ -152,6 +153,8 @@ void HardwareContext::prepareFeaturesChain()
         VkPhysicalDeviceVulkan11Features features11{};
         features11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         features11.multiview = VK_TRUE;
+        // Slang's SV_VertexID lowering uses the DrawParameters capability.
+        features11.shaderDrawParameters = VK_TRUE;
 
         VkPhysicalDeviceVulkan12Features features12{};
         features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -171,6 +174,7 @@ void HardwareContext::prepareFeaturesChain()
         features12.timelineSemaphore = VK_TRUE;
 
         VkPhysicalDeviceVulkan13Features features13{};
+        features13.shaderDemoteToHelperInvocation = VK_TRUE;
         features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         features13.synchronization2 = VK_TRUE;
 
@@ -241,6 +245,12 @@ void HardwareContext::createVkInstance(const CreateCallback &initInfo)
     createInfo.enabledLayerCount = static_cast<uint32_t>(requiredLayers.size());
     createInfo.ppEnabledLayerNames = requiredLayers.data();
     createInfo.pNext = nullptr;
+
+#if defined(__APPLE__)
+    // MoltenVK 是 portability 驱动。loader 只有在实例显式请求枚举 portability
+    // 设备时才会加载它，否则 vkCreateInstance 以 VK_ERROR_INCOMPATIBLE_DRIVER 失败。
+    createInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
 
 #ifdef CABBAGE_ENGINE_DEBUG
     VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo{};
