@@ -1,6 +1,8 @@
 #include "DisplayManager.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 
 #include "HardwareWrapperVulkan/HardwareVulkan/ResourceAccess.h"
@@ -356,7 +358,22 @@ void DisplayManager::createSwapChain()
     }
 
     // 选择 Present Mode
+    //
+    // FIFO (vsync) is the default: the engine presents from its own tick loop, and
+    // MAILBOX -- the previous default -- lets a present land while the compositor is
+    // reading the previous image, which shows up on X11 as a horizontal tear band
+    // that wanders up and down. CORONA_VK_PRESENT_MODE=mailbox|immediate|fifo keeps
+    // the old modes reachable for experiments.
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    VkPresentModeKHR preferredMode = presentMode;
+    if (const char *requested = std::getenv("CORONA_VK_PRESENT_MODE"))
+    {
+        if (std::strcmp(requested, "mailbox") == 0)
+            preferredMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        else if (std::strcmp(requested, "immediate") == 0)
+            preferredMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    }
+
     uint32_t presentModeCount;
     vkGetPhysicalDeviceSurfacePresentModesKHR(displayDevice->deviceManager.getPhysicalDevice(),
                                               vkSurface, &presentModeCount, nullptr);
@@ -369,7 +386,7 @@ void DisplayManager::createSwapChain()
 
         for (const auto &mode : presentModes)
         {
-            if (mode == VK_PRESENT_MODE_MAILBOX_KHR)
+            if (mode == preferredMode)
             {
                 presentMode = mode;
                 break;
