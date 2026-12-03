@@ -1,4 +1,4 @@
-﻿#include "DisplayManager.h"
+#include "DisplayManager.h"
 
 #include <algorithm>
 #include <optional>
@@ -270,8 +270,28 @@ void DisplayManager::createVkSurface(void *surface)
                                                 nullptr,
                                                 &vkSurface));
 #elif __linux__
-    // TODO: Linux surface creation
-    throw std::runtime_error("Linux surface creation not implemented");
+    // The engine passes the X11 window id as the opaque surface handle. The WSI
+    // only needs the id, so this opens its own display connection and leaves
+    // SDL's connection private to the window owner.
+    static Display *x11Display = XOpenDisplay(nullptr);
+    if (x11Display == nullptr)
+    {
+        throw std::runtime_error("Cannot open an X display for the presentation surface");
+    }
+
+    VkXlibSurfaceCreateInfoKHR createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+    createInfo.dpy = x11Display;
+    createInfo.window = static_cast<Window>(reinterpret_cast<uintptr_t>(surface));
+
+    auto instance = getHardwareContext().getVulkanInstance();
+    auto createSurface = reinterpret_cast<PFN_vkCreateXlibSurfaceKHR>(
+        vkGetInstanceProcAddr(instance, "vkCreateXlibSurfaceKHR"));
+    if (!createSurface) throw std::runtime_error("VK_KHR_xlib_surface is unavailable");
+    coronaHardwareCheck(createSurface(instance,
+                                                &createInfo,
+                                                nullptr,
+                                                &vkSurface));
 #endif
 }
 
