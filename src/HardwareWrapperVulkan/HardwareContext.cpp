@@ -8,8 +8,10 @@
 
 HardwareContext &getHardwareContext()
 {
-    static HardwareContext context;
-    return context;
+    // 进程级 GPU 上下文：故意不析构。DLL 卸载阶段 Vulkan loader 已拆除，静态析构会在
+    // vkEnumerateInstanceLayerProperties 里访问已释放状态（实测 0xC0000005）。
+    static HardwareContext* context = new HardwareContext();
+    return *context;
 }
 
 HardwareContext::HardwareContext()
