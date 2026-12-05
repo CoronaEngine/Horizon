@@ -201,6 +201,12 @@ void Function::correct_used_structures() noexcept {
     for (const Variable &arg : appended_arguments_) {
         add_used_structure(arg.type());
     }
+    for (const Variable &arg : uniform_vars_) {
+        add_used_structure(arg.type());
+    }
+    for (const Variable &arg : output_vars_) {
+        add_used_structure(arg.type());
+    }
     for (const CapturedResource &resource : captured_resources_) {
         add_used_structure(resource.type());
     }
@@ -232,8 +238,10 @@ uint Function::_next_variable_uid() noexcept {
     return ret;
 }
 
-Variable Function::create_variable(const Type *type, Variable::Tag tag, std::string name, std::string suffix) noexcept {
-    Variable ret{this, resolve_ast_type(type), tag, _next_variable_uid(), ocarina::move(name), ocarina::move(suffix)};
+Variable Function::create_variable(const Type *type, Variable::Tag tag, std::string name,
+                                   std::string suffix, VarClass var_class) noexcept {
+    Variable ret{this, resolve_ast_type(type), tag, _next_variable_uid(),
+                 ocarina::move(name), ocarina::move(suffix), var_class};
     return ret;
 }
 
@@ -262,10 +270,33 @@ const Variable::Data &Function::variable_data(ocarina::uint uid) const noexcept 
 }
 
 void Function::return_(const Expression *expression) noexcept {
+    if (is_raster()) {
+        expression = set_output(expression);
+    }
     if (expression) {
         ret_ = resolve_ast_type(expression->type());
     }
     create_statement<ReturnStmt>(expression);
+}
+
+const Expression *Function::set_output(const Expression *expression) noexcept {
+    OC_ERROR_IF(!expression, "Raster kernel must return a value");
+    const auto *ref = dynamic_cast<const RefExpr *>(expression);
+    if (ref) {
+        const VarClass cls = ref->variable().var_class();
+        if (cls == VarClass::LOCAL || cls == VarClass::OUTPUT) {
+            Variable &var = const_cast<Variable &>(ref->variable());
+            var.set_name("output");
+            var.set_var_class(VarClass::OUTPUT);
+            output_vars_ = {var};
+            return expression;
+        }
+    }
+    const RefExpr *out = local(expression->type(), VarClass::OUTPUT, std::source_location::current());
+    const_cast<Variable &>(out->variable()).set_name("output");
+    assign(out, expression);
+    output_vars_ = {out->variable()};
+    return out;
 }
 
 Function::Function(Function::Tag tag) noexcept
@@ -332,6 +363,10 @@ const RefExpr *Function::dispatch_idx() noexcept {
 }
 
 const RefExpr *Function::argument(const Type *type) noexcept {
+    return argument(type, VarClass::LOCAL);
+}
+
+const RefExpr *Function::argument(const Type *type, VarClass var_class) noexcept {
     Variable::Tag tag;
     switch (type->tag()) {
         case Type::Tag::BUFFER:
@@ -353,7 +388,7 @@ const RefExpr *Function::argument(const Type *type) noexcept {
             tag = Variable::Tag::LOCAL;
             break;
     }
-    Variable variable = create_variable(type, tag);
+    Variable variable = create_variable(type, tag, "", "", var_class);
     arguments_.push_back(variable);
     return _ref(variable);
 }
@@ -365,9 +400,21 @@ const RefExpr *Function::reference_argument(const Type *type) noexcept {
 }
 
 const RefExpr *Function::local(const Type *type, std::source_location location) noexcept {
-    auto ret = create_expression<RefExpr>(create_variable(type, Variable::Tag::LOCAL));
+    return local(type, VarClass::LOCAL, location);
+}
+
+const RefExpr *Function::local(const Type *type, VarClass var_class,
+                               std::source_location location) noexcept {
+    auto ret = create_expression<RefExpr>(create_variable(type, Variable::Tag::LOCAL, "", "", var_class));
     ret->variable().set_src_location(location);
     current_scope()->add_var(ret->variable());
+    return ret;
+}
+
+const RefExpr *Function::uniform(const Type *type, string name) noexcept {
+    const RefExpr *ret = _ref(create_variable(type, Variable::Tag::UNIFORM, ocarina::move(name),
+                                               "", VarClass::UNIFORM));
+    uniform_vars_.push_back(ret->variable());
     return ret;
 }
 
@@ -583,6 +630,16 @@ ocarina::span<const Variable> Function::builtin_vars() const noexcept {
     return builtin_vars_;
 }
 
+vector<Variable> Function::input_vars() const noexcept {
+    vector<Variable> ret;
+    for (const Variable &arg : arguments_) {
+        if (arg.var_class() == VarClass::INPUT) {
+            ret.push_back(arg);
+        }
+    }
+    return ret;
+}
+
 ocarina::string Function::func_name(uint64_t ext_hash, string ext_name) const noexcept {
     uint64_t final_hash = ext_hash == 0 ? hash() : hash64(hash(), ext_hash);
     if (is_kernel()) {
@@ -618,6 +675,9 @@ uint64_t Function::compute_hash() const noexcept {
                  static_cast<uint>(storage_policy_.policy),
                  static_cast<uint>(storage_policy_.allow_real_in_storage));
     ret = hash64(tag(), ret);
+    if (is_raster()) {
+        ret = hash64(ret, static_cast<uint64_t>(Stage::RASTER));
+    }
     // Preserve every pre-existing shader identity when the requirement is off.
     if (requires_ray_query_compute_workgroups()) {
         ret = hash64(ret, string_view{"ray_query_compute_workgroups"});
@@ -626,6 +686,12 @@ uint64_t Function::compute_hash() const noexcept {
         ret = hash64(ret, v.hash());
     }
     for (const Variable &v : appended_arguments_) {
+        ret = hash64(ret, v.hash());
+    }
+    for (const Variable &v : uniform_vars_) {
+        ret = hash64(ret, v.hash());
+    }
+    for (const Variable &v : output_vars_) {
         ret = hash64(ret, v.hash());
     }
     for (const Variable &v : builtin_vars_) {

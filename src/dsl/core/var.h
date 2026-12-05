@@ -16,6 +16,7 @@ namespace ocarina {
 
 namespace detail {
 struct ArgumentCreation {};
+struct InputArgumentCreation {};
 struct ReferenceArgumentCreation {};
 }// namespace detail
 
@@ -23,6 +24,16 @@ using detail::Ref;
 
 template<typename T>
 struct Var : public Ref<T> {
+private:
+    VarClass var_class_{VarClass::LOCAL};
+    void sync_var_class() noexcept {
+        if (Ref<T>::expression() != nullptr) {
+            if (auto *variable_expr = dynamic_cast<const VariableExpr *>(Ref<T>::expression())) {
+                var_class_ = variable_expr->variable().var_class();
+            }
+        }
+    }
+
 public:
     using org_type = T;
     using Super = Ref<T>;
@@ -30,7 +41,9 @@ public:
     using dsl_type = Var<T>;
     friend class MemberAccessor;
     explicit Var(const ocarina::Expression *expression) noexcept
-        : ocarina::detail::Ref<org_type>(expression) {}
+        : ocarina::detail::Ref<org_type>(expression) {
+        sync_var_class();
+    }
     Var(OC_APPEND_SRC_LOCATION) noexcept
         : Var(ocarina::Function::current()->local(ocarina::Type::of<org_type>(), OC_SRC_LOCATION)) {
         static_assert(!is_param_struct_v<T>);
@@ -39,12 +52,28 @@ public:
         }
     }
     Var(Var &&another) noexcept
-        : Ref<T>(ocarina::move(another)) {}
+        : Ref<T>(ocarina::move(another)), var_class_(another.var_class_) {}
 
     Var<T> &set_symbol(const string &name) {
         auto variable_expr = static_cast<const VariableExpr *>(Super::expression());
         const_cast<VariableExpr *>(variable_expr)->variable().set_suffix(name);
         return *this;
+    }
+
+    void set_name(string name) {
+        if (auto *variable_expr = dynamic_cast<const VariableExpr *>(Super::expression())) {
+            const_cast<Variable &>(variable_expr->variable()).set_name(ocarina::move(name));
+        }
+    }
+
+    [[nodiscard]] VarClass var_class() const noexcept { return var_class_; }
+    void set_var_class(VarClass var_class) noexcept {
+        var_class_ = var_class;
+        if (Super::expression() != nullptr) {
+            if (auto *variable_expr = dynamic_cast<const VariableExpr *>(Super::expression())) {
+                const_cast<Variable &>(variable_expr->variable()).set_var_class(var_class);
+            }
+        }
     }
 
     Var(const Var &another) noexcept
@@ -58,6 +87,9 @@ public:
     explicit Var(ocarina::detail::ArgumentCreation,
                  OC_APPEND_SRC_LOCATION) noexcept
         : Var(ocarina::Function::current()->argument(ocarina::Type::of<org_type>())) {}
+    explicit Var(ocarina::detail::InputArgumentCreation,
+                 OC_APPEND_SRC_LOCATION) noexcept
+        : Var(ocarina::Function::current()->argument(ocarina::Type::of<org_type>(), VarClass::INPUT)) {}
     explicit Var(ocarina::detail::ReferenceArgumentCreation, OC_APPEND_SRC_LOCATION) noexcept
         : Var(ocarina::Function::current()->reference_argument(ocarina::Type::of<org_type>())) {}
     template<typename Arg>
