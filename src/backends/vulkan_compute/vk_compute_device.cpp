@@ -929,6 +929,9 @@ handle_ty VulkanComputeDevice::create_shader(const Function &function, ShaderCom
 
 handle_ty VulkanComputeDevice::create_shader(const Function &function, ShaderCompileOptions options,
                                             const string &description) noexcept {
+    OC_ERROR_IF(function.is_raster(),
+                "Raster shader '", description,
+                "' requires a raster pipeline; the Vulkan compute backend cannot compile it");
     switch (options.float32_fma_mode) {
         case Float32FmaMode::Auto:
         case Float32FmaMode::Software: break;
