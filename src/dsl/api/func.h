@@ -136,6 +136,25 @@ auto create(Func &&func, ocarina::index_sequence<i...>) {
     auto args = create_argument_definition<var_tuple, tag_tuple>();
     return func(std::forward<detail::prototype_to_var_t<Args>>(ocarina::get<i>(args))...);
 }
+
+template<typename T>
+struct input_argument_tag {
+    using type = InputArgumentCreation;
+};
+
+template<typename... Args, typename Func, size_t... i>
+auto create_inputs(Func &&func, ocarina::index_sequence<i...>) {
+    static_assert(std::is_invocable_v<Func, detail::prototype_to_var_t<Args>...>);
+    using var_tuple = ocarina::tuple<Var<std::remove_cvref_t<Args>>...>;
+    using tag_tuple = ocarina::tuple<typename input_argument_tag<Args>::type...>;
+    auto args = create_argument_definition<var_tuple, tag_tuple>();
+    auto name_inputs = [&]<size_t... j>(ocarina::index_sequence<j...>) noexcept {
+        ((ocarina::get<j>(args).set_name(j == 0u ? string{"input"}
+                                                  : string{"input"} + std::to_string(j))), ...);
+    };
+    name_inputs(ocarina::index_sequence_for<Args...>{});
+    return func(std::forward<detail::prototype_to_var_t<Args>>(ocarina::get<i>(args))...);
+}
 }// namespace detail
 
 class FuncWrapper {
@@ -345,5 +364,37 @@ public:
 
 template<typename T>
 Kernel(T &&) -> Kernel<detail::dsl_function_t<std::remove_cvref_t<T>>>;
+
+// A non-void Kernel is a raster entry point: its parameters are shader inputs
+// and its returned value is the shader output.  The AST/codegen implementation
+// is staged for the future raster backend; compute kernels keep the void
+// specialization above.
+template<typename Ret, typename... Args>
+requires(!std::is_same_v<Ret, void>)
+class Kernel<Ret(Args...)> : public FuncWrapper {
+private:
+    using signature = canonical_signature_t<Ret(Args...)>;
+
+public:
+    Kernel() = default;
+    template<typename Func>
+    Kernel(Func &&func) noexcept
+        : FuncWrapper(std::move(Function::define_raster_kernel([&] {
+              decltype(auto) ret = detail::create_inputs<Args...>(
+                  OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
+              static_assert(is_var_v<decltype(ret)>,
+                            "A non-void Ocarina Kernel must return a Var<T> "
+                            "(for example Float4 or Var<Vector<float, 4>>).");
+              ret.set_var_class(VarClass::OUTPUT);
+              Function::current()->return_(ret.expression());
+              clear_global_vars();
+          }))) {}
+
+    template<typename... A>
+    requires std::is_invocable_v<signature, expr_value_t<A>...>
+    auto operator()(A &&...args) const noexcept {
+        OC_ERROR("Kernel invoke error");
+    }
+};
 
 }// namespace ocarina

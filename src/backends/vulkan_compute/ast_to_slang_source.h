@@ -50,6 +50,10 @@ protected:
     void _emit_array_operation(const Type *result, const list<const Expression *> &arguments,
                                string_view operation, bool infix = false, bool prefix = false) noexcept;
     void _emit_function_body(const Function &f) noexcept;
+    // Raster entry-point interface: UBO, input struct and output struct.
+    void _emit_raster_interfaces(const Function &f) noexcept;
+    // Local aliases for input/uniform structs and the output aggregate.
+    void _emit_raster_locals(const Function &f) noexcept;
     void _emit_storage_functions(const Type *type) noexcept;
     void _emit_storage_fields(const Type *type, size_t offset, const string &value, bool load,
                               size_t root_alignment = 1u) noexcept;
@@ -75,6 +79,7 @@ protected:
     void visit(const AssignStmt *stmt) noexcept override;
     void visit(const IfStmt *stmt) noexcept override;
     void visit(const LoopStmt *stmt) noexcept override;
+    void visit(const ReturnStmt *stmt) noexcept override;
     void visit(const CallExpr *expr) noexcept override;
     void visit(const CastExpr *expr) noexcept override;
     void visit(const LiteralExpr *expr) noexcept override;
