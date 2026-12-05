@@ -1140,6 +1140,21 @@ void AstToSlangSource::visit(const AssignStmt *stmt) noexcept {
     emit_rhs();
 }
 
+void AstToSlangSource::visit(const ReturnStmt *stmt) noexcept {
+    if (!current_function().is_raster()) {
+        AstToCppSource::visit(stmt);
+        return;
+    }
+    const Variable *output = current_function().output_var();
+    OC_ERROR_IF(output == nullptr || stmt->expression() == nullptr,
+                "Raster kernel return requires an OUTPUT expression");
+    current_scratch() << "oc_output.";
+    _emit_variable_name(*output);
+    current_scratch() << " = ";
+    stmt->expression()->accept(*this);
+    current_scratch() << "; return oc_output;";
+}
+
 void AstToSlangSource::_emit_storage_fields(const Type *type, size_t offset,
                                            const string &value, bool load,
                                            size_t root_alignment) noexcept {
@@ -1641,6 +1656,17 @@ void AstToSlangSource::_emit_function_body(const Function &f) noexcept {
         AstToCppSource::_emit_function(f);
         return;
     }
+    if (f.is_raster()) {
+        _emit_raster_interfaces(f);
+        current_scratch() << "[shader(\"fragment\")]";
+        _emit_newline();
+        current_scratch() << "OcarinaFragmentOutput main";
+        _emit_arguments(f);
+        _emit_body(f);
+        add_generated(&f);
+        _emit_newline();
+        return;
+    }
     _emit_kernel_params(f);
     for (const auto &var : f.shared_vars()) {
         current_scratch() << "groupshared ";
@@ -1668,7 +1694,11 @@ void AstToSlangSource::_emit_function_body(const Function &f) noexcept {
 
 void AstToSlangSource::_emit_arguments(const Function &f) noexcept {
     current_scratch() << "(";
-    if (f.is_kernel() && !native_pipeline()) {
+    if (f.is_raster()) {
+        if (!f.input_vars().empty()) {
+            current_scratch() << "OcarinaFragmentInput oc_input";
+        }
+    } else if (f.is_kernel() && !native_pipeline()) {
         // Kernel arguments come from the push-constant blob, not entry parameters.
         current_scratch() << "uint3 oc_dispatch_thread_id : SV_DispatchThreadID, "
                              "uint3 oc_group_id_in : SV_GroupID, "
@@ -1684,7 +1714,102 @@ void AstToSlangSource::_emit_arguments(const Function &f) noexcept {
     current_scratch() << ")";
 }
 
+void AstToSlangSource::_emit_raster_interfaces(const Function &f) noexcept {
+    const auto inputs = f.input_vars();
+    const auto uniforms = f.uniform_vars();
+    const Variable *output = f.output_var();
+    OC_ERROR_IF(output == nullptr, "Raster kernel has no OUTPUT variable");
+    auto require_value_type = [](const Variable &var, string_view role) {
+        OC_ERROR_IF(!var.type()->is_basic(),
+                    "Raster ", role, " '", var.final_name(),
+                    "' must be a scalar/vector/matrix value");
+    };
+
+    if (!uniforms.empty()) {
+        current_scratch() << "struct OcarinaUniforms {";
+        _emit_newline();
+        indent_inc();
+        for (const Variable &var : uniforms) {
+            require_value_type(var, "uniform");
+            _emit_indent();
+            _emit_type_name(var.type());
+            _emit_space();
+            _emit_variable_name(var);
+            current_scratch() << ";";
+            _emit_newline();
+        }
+        indent_dec();
+        current_scratch() << "};";
+        _emit_newline();
+        current_scratch() << "[[vk::binding(0, 0)]] ConstantBuffer<OcarinaUniforms> oc_uniforms;";
+        _emit_newline();
+    }
+
+    if (!inputs.empty()) {
+        current_scratch() << "struct OcarinaFragmentInput {";
+        _emit_newline();
+        indent_inc();
+        uint semantic = 0u;
+        for (const Variable &var : inputs) {
+            require_value_type(var, "input");
+            _emit_indent();
+            _emit_type_name(var.type());
+            _emit_space();
+            _emit_variable_name(var);
+            current_scratch() << " : TEXCOORD" << static_cast<int>(semantic++) << ";";
+            _emit_newline();
+        }
+        indent_dec();
+        current_scratch() << "};";
+        _emit_newline();
+    }
+
+    require_value_type(*output, "output");
+    current_scratch() << "struct OcarinaFragmentOutput {";
+    _emit_newline();
+    indent_inc();
+    _emit_indent();
+    _emit_type_name(output->type());
+    _emit_space();
+    _emit_variable_name(*output);
+    current_scratch() << " : SV_Target0;";
+    _emit_newline();
+    indent_dec();
+    current_scratch() << "};";
+    _emit_newline();
+}
+
+void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
+    for (const Variable &var : f.input_vars()) {
+        _emit_indent();
+        _emit_type_name(var.type());
+        _emit_space();
+        _emit_variable_name(var);
+        current_scratch() << " = oc_input.";
+        _emit_variable_name(var);
+        current_scratch() << ";";
+        _emit_newline();
+    }
+    for (const Variable &var : f.uniform_vars()) {
+        _emit_indent();
+        _emit_type_name(var.type());
+        _emit_space();
+        _emit_variable_name(var);
+        current_scratch() << " = oc_uniforms.";
+        _emit_variable_name(var);
+        current_scratch() << ";";
+        _emit_newline();
+    }
+    _emit_indent();
+    current_scratch() << "OcarinaFragmentOutput oc_output;";
+    _emit_newline();
+}
+
 void AstToSlangSource::_emit_builtin_vars_define(const Function &f) noexcept {
+    if (f.is_raster()) {
+        _emit_raster_locals(f);
+        return;
+    }
     if (f.is_kernel() && !native_pipeline()) {
         _emit_indent();
         current_scratch() << "uint3 oc_group_base = uint3(oc_push.group_base_x, oc_push.group_base_y, oc_push.group_base_z);";
