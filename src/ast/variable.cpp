@@ -12,9 +12,11 @@ Variable::Variable(const Function *context,
                    const Type *type,
                    Variable::Tag tag,
                    uint uid, std::string name,
-                   std::string suffix) noexcept
+                   std::string suffix,
+                   VarClass var_class) noexcept
     : context_(context), type_(type), uid_(uid) {
     set_tag(tag);
+    set_var_class(var_class);
     set_suffix(std::move(suffix));
     set_name(std::move(name));
 }
@@ -23,6 +25,9 @@ uint64_t Variable::compute_hash() const noexcept {
     auto u0 = static_cast<uint64_t>(uid_);
     auto u1 = static_cast<uint64_t>(tag());
     uint64_t ret = hash64(u0 | (u1 << 32u), type()->hash());
+    if (var_class() != VarClass::LOCAL) {
+        ret = hash64(ret, static_cast<uint64_t>(var_class()));
+    }
     if (!name().empty()) {
         ret = hash64(ret, name());
     }
@@ -66,6 +71,14 @@ Usage Variable::usage() const noexcept {
 
 Variable::Tag Variable::tag() const noexcept {
     return context_->variable_data(uid_).tag;
+}
+
+VarClass Variable::var_class() const noexcept {
+    return context_->variable_data(uid_).var_class;
+}
+
+void Variable::set_var_class(VarClass var_class) noexcept {
+    const_cast<Function *>(context_)->variable_data(uid_).var_class = var_class;
 }
 
 void Variable::set_tag(ocarina::Variable::Tag tag) noexcept {

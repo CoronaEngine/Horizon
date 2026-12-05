@@ -125,6 +125,11 @@ ocarina_add_test(test-slang-conversions GPU CATEGORY codegen SOURCES codegen/tes
 target_link_libraries(test-codegen-slang-conversions PRIVATE slang::slang)
 ocarina_add_test(test-slang-alias-diagnostics GPU CATEGORY codegen SOURCES codegen/test_slang_alias_diagnostics.cpp)
 target_link_libraries(test-codegen-slang-alias-diagnostics PRIVATE slang::slang)
+ocarina_add_test(test-raster-dsl CATEGORY codegen SOURCES
+    codegen/test_raster_dsl.cpp
+    ../backends/vulkan_compute/ast_to_slang_source.cpp)
+target_link_libraries(test-codegen-raster-dsl PRIVATE ocarina-generator
+    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
 if(TEST ocarina.test-codegen-slang-alias-diagnostics.vulkan-compute)
     # Exercise backend and Slang builtin discovery from outside the executable directory.
     set_tests_properties(ocarina.test-codegen-slang-alias-diagnostics.vulkan-compute PROPERTIES

@@ -14,6 +14,7 @@
 #include "api/syntax.h"
 #include "api/operators.h"
 #include "api/func.h"
+#include "api/uniform.h"
 #include "tensor/tensor.h"
 #include "types/soa.h"
 #include "types/struct.h"

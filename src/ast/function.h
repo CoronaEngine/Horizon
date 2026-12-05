@@ -56,6 +56,13 @@ public:
         CALLABLE,
     };
 
+    // Compute and raster entry points share the KERNEL tag and the AST node
+    // types, but differ in their entry ABI and code generation.
+    enum class Stage : uint8_t {
+        COMPUTE,
+        RASTER,
+    };
+
     struct StructureSet {
         ocarina::map<uint64_t, const Type *> struct_map;
         vector<const Type *> struct_lst;
@@ -85,6 +92,8 @@ private:
     ocarina::map<const Expression *, const RefExpr *> outer_to_local_;
 
     ocarina::vector<Variable> arguments_;
+    ocarina::vector<Variable> uniform_vars_;
+    ocarina::vector<Variable> output_vars_;
 
     /// use for splitting parameter structure start
     ocarina::map<string, Variable> argument_map_;
@@ -102,6 +111,7 @@ private:
     ocarina::vector<TempObject> temp_memory_;
     ScopeStmt body_{true};
     Tag tag_{Tag::CALLABLE};
+    Stage stage_{Stage::COMPUTE};
     ocarina::vector<SP<const Function>> used_custom_func_;
     StructureSet used_struct_;
     bool allow_dsl_capture_{false};
@@ -124,8 +134,9 @@ private:
     [[nodiscard]] uint _next_variable_uid() noexcept;
     void mark_variable_usage(uint uid, Usage usage) noexcept;
     template<typename Func>
-    static shared_ptr<Function> _define(Function::Tag tag, Func &&func) noexcept {
+    static shared_ptr<Function> _define(Function::Tag tag, Function::Stage stage, Func &&func) noexcept {
         shared_ptr<Function> ret = ocarina::make_shared<Function>(tag);
+        ret->stage_ = stage;
         push(ret);
         ret->with(ret->body(), std::forward<Func>(func));
         pop(ret);
@@ -219,7 +230,8 @@ public:
     }
 
     [[nodiscard]] Variable create_variable(const Type *type, Variable::Tag tag,
-                                           string name = "", string suffix = "") noexcept;
+                                           string name = "", string suffix = "",
+                                           VarClass var_class = VarClass::LOCAL) noexcept;
 
     template<typename Visitor>
     void for_each_structure(Visitor &&visitor) const noexcept {
@@ -253,7 +265,7 @@ public:
     [[nodiscard]] static Function *current() noexcept;
     template<typename Func>
     static auto define_callable(Func &&func) noexcept {
-        return _define(Tag::CALLABLE, std::forward<Func>(func));
+        return _define(Tag::CALLABLE, Stage::COMPUTE, std::forward<Func>(func));
     }
     [[nodiscard]] const ScopeStmt *current_scope() const noexcept;
     [[nodiscard]] ScopeStmt *current_scope() noexcept;
@@ -265,7 +277,14 @@ public:
     template<typename Func>
     static shared_ptr<Function> define_kernel(Func &&func) noexcept {
         switch_profile::Scope profile{"Function::define_kernel", "dsl"};
-        shared_ptr<Function> function = _define(Tag::KERNEL, std::forward<Func>(func));
+        shared_ptr<Function> function = _define(Tag::KERNEL, Stage::COMPUTE, std::forward<Func>(func));
+        function->correct();
+        return function;
+    }
+    template<typename Func>
+    static shared_ptr<Function> define_raster_kernel(Func &&func) noexcept {
+        switch_profile::Scope profile{"Function::define_raster_kernel", "dsl"};
+        shared_ptr<Function> function = _define(Tag::KERNEL, Stage::RASTER, std::forward<Func>(func));
         function->correct();
         return function;
     }
@@ -299,6 +318,9 @@ public:
     [[nodiscard]] ocarina::string func_name(uint64_t ext_hash = 0u, string ext_name = "") const noexcept;
     void assign(const Expression *lhs, const Expression *rhs) noexcept;
     void return_(const Expression *expression) noexcept;
+    // Marks the returned expression's variable as OUTPUT. A non-reference
+    // return expression is materialized into a fresh OUTPUT local first.
+    [[nodiscard]] const Expression *set_output(const Expression *expression) noexcept;
     [[nodiscard]] const RefExpr *block_idx() noexcept;
     [[nodiscard]] const RefExpr *thread_idx() noexcept;
     [[nodiscard]] const RefExpr *thread_id() noexcept;
@@ -306,8 +328,11 @@ public:
     [[nodiscard]] const RefExpr *dispatch_id() noexcept;
     [[nodiscard]] const RefExpr *dispatch_dim() noexcept;
     [[nodiscard]] const RefExpr *argument(const Type *type) noexcept;
+    [[nodiscard]] const RefExpr *argument(const Type *type, VarClass var_class) noexcept;
     [[nodiscard]] const RefExpr *reference_argument(const Type *type) noexcept;
     [[nodiscard]] const RefExpr *local(const Type *type, OC_APPEND_SRC_LOCATION) noexcept;
+    [[nodiscard]] const RefExpr *local(const Type *type, VarClass var_class, OC_APPEND_SRC_LOCATION) noexcept;
+    [[nodiscard]] const RefExpr *uniform(const Type *type, string name) noexcept;
     [[nodiscard]] const RefExpr *shared(const Type *type, OC_APPEND_SRC_LOCATION) noexcept;
     void require_ray_query_compute_workgroups() noexcept;
     [[nodiscard]] bool requires_ray_query_compute_workgroups() const noexcept {
@@ -345,11 +370,21 @@ public:
     [[nodiscard]] ocarina::span<const Variable> appended_arguments() const noexcept;
     [[nodiscard]] ocarina::span<const Variable> builtin_vars() const noexcept;
     [[nodiscard]] ocarina::span<const Variable> shared_vars() const noexcept { return shared_vars_; }
+    [[nodiscard]] ocarina::span<const Variable> uniform_vars() const noexcept { return uniform_vars_; }
+    [[nodiscard]] ocarina::span<const Variable> output_vars() const noexcept { return output_vars_; }
+    [[nodiscard]] const Variable *output_var() const noexcept {
+        return output_vars_.empty() ? nullptr : &output_vars_.front();
+    }
+    [[nodiscard]] vector<Variable> input_vars() const noexcept;
     [[nodiscard]] constexpr Tag tag() const noexcept { return tag_; }
+    [[nodiscard]] constexpr Stage stage() const noexcept { return stage_; }
     [[nodiscard]] constexpr bool is_callable() const noexcept { return tag_ == Tag::CALLABLE; }
     [[nodiscard]] constexpr bool is_kernel() const noexcept { return tag_ == Tag::KERNEL; }
+    [[nodiscard]] constexpr bool is_raster() const noexcept { return stage_ == Stage::RASTER; }
     [[nodiscard]] constexpr bool is_raytracing_kernel() const noexcept { return is_raytracing() && is_kernel(); }
-    [[nodiscard]] constexpr bool is_general_kernel() const noexcept { return !is_raytracing() && is_kernel(); }
+    [[nodiscard]] constexpr bool is_general_kernel() const noexcept {
+        return !is_raytracing() && is_kernel() && !is_raster();
+    }
     [[nodiscard]] constexpr bool is_raytracing() const noexcept { return raytracing_; }
     [[nodiscard]] constexpr const Type *return_type() const noexcept { return ret_; }
     constexpr void set_raytracing(bool val) const noexcept { raytracing_ = val; }
