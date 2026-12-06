@@ -36,16 +36,18 @@ int main(int argc, char **argv) {
     Float4 vertex_tint;
     Float4 fragment_tint;
 
-    // Vertex stage: POSITION0 -> SV_Position (plus one TEXCOORD varying).
-    Kernel vertex = [&](Float3 position) -> Float4 {
-        Float4 clip = make_float4(position.x, position.y, position.z, 1.f);
-        return clip * vertex_tint;
+    // Vertex stage: position() writes SV_Position; the return value is the
+    // non-SV varying passed to the fragment stage.
+    VertexShader vertex = [&](Float3 pos) -> Float2 {
+        position() = make_float4(pos.x, pos.y, pos.z, 1.f) * vertex_tint;
+        return make_float2(pos.x, pos.y);
     };
 
-    // Fragment stage: TEXCOORD0 -> SV_Target0.
-    Kernel fragment = [&](Float4 varying) -> Float4 {
-        Float4 output = varying * fragment_tint;
-        return output;
+    // Fragment stage: target() writes SV_Target0, target(1) writes SV_Target1.
+    FragmentShader fragment = [&](Float2 uv) {
+        Float4 color = make_float4(uv.x, uv.y, 1.f, 1.f) * fragment_tint;
+        target() = color;
+        target(1) = make_float4(1.f - color.x, 1.f - color.y, 1.f - color.z, 1.f);
     };
 
     const ShaderCompilationContext context{{}, ShaderExecutionMode::Compute,

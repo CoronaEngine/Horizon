@@ -57,6 +57,10 @@ template<typename T>
             return "t_id";
         case Tag::BLOCK_IDX:
             return "b_idx";
+        case Tag::RASTER_POSITION:
+            return "position";
+        case Tag::RASTER_TARGET:
+            return "target";
         case Tag::BUFFER:
             return "b";
         case Tag::BYTE_BUFFER:

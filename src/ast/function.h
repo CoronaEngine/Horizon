@@ -61,6 +61,8 @@ public:
     enum class Stage : uint8_t {
         COMPUTE,
         RASTER,
+        VERTEX,
+        FRAGMENT,
     };
 
     struct StructureSet {
@@ -94,6 +96,7 @@ private:
     ocarina::vector<Variable> arguments_;
     ocarina::vector<Variable> uniform_vars_;
     ocarina::vector<Variable> output_vars_;
+    ocarina::vector<Variable> semantic_outputs_;
     ocarina::map<uint, const RefExpr *> uniform_imports_;
 
     /// use for splitting parameter structure start
@@ -298,6 +301,20 @@ public:
         function->correct();
         return function;
     }
+    template<typename Func>
+    static shared_ptr<Function> define_vertex_shader(Func &&func) noexcept {
+        switch_profile::Scope profile{"Function::define_vertex_shader", "dsl"};
+        shared_ptr<Function> function = _define(Tag::KERNEL, Stage::VERTEX, std::forward<Func>(func));
+        function->correct();
+        return function;
+    }
+    template<typename Func>
+    static shared_ptr<Function> define_fragment_shader(Func &&func) noexcept {
+        switch_profile::Scope profile{"Function::define_fragment_shader", "dsl"};
+        shared_ptr<Function> function = _define(Tag::KERNEL, Stage::FRAGMENT, std::forward<Func>(func));
+        function->correct();
+        return function;
+    }
     explicit Function(Tag tag) noexcept;
     ~Function() noexcept;
 
@@ -384,15 +401,21 @@ public:
     [[nodiscard]] ocarina::span<const Variable> shared_vars() const noexcept { return shared_vars_; }
     [[nodiscard]] ocarina::span<const Variable> uniform_vars() const noexcept { return uniform_vars_; }
     [[nodiscard]] ocarina::span<const Variable> output_vars() const noexcept { return output_vars_; }
+    [[nodiscard]] ocarina::span<const Variable> semantic_outputs() const noexcept { return semantic_outputs_; }
     [[nodiscard]] const Variable *output_var() const noexcept {
         return output_vars_.empty() ? nullptr : &output_vars_.front();
     }
+    [[nodiscard]] const RefExpr *semantic_output(Variable::Tag tag, uint32_t index, const Type *type) noexcept;
     [[nodiscard]] vector<Variable> input_vars() const noexcept;
     [[nodiscard]] constexpr Tag tag() const noexcept { return tag_; }
     [[nodiscard]] constexpr Stage stage() const noexcept { return stage_; }
     [[nodiscard]] constexpr bool is_callable() const noexcept { return tag_ == Tag::CALLABLE; }
     [[nodiscard]] constexpr bool is_kernel() const noexcept { return tag_ == Tag::KERNEL; }
-    [[nodiscard]] constexpr bool is_raster() const noexcept { return stage_ == Stage::RASTER; }
+    [[nodiscard]] constexpr bool is_raster() const noexcept {
+        return stage_ == Stage::RASTER || stage_ == Stage::VERTEX || stage_ == Stage::FRAGMENT;
+    }
+    [[nodiscard]] constexpr bool is_vertex_stage() const noexcept { return stage_ == Stage::VERTEX; }
+    [[nodiscard]] constexpr bool is_fragment_stage() const noexcept { return stage_ == Stage::FRAGMENT; }
     [[nodiscard]] constexpr bool is_raytracing_kernel() const noexcept { return is_raytracing() && is_kernel(); }
     [[nodiscard]] constexpr bool is_general_kernel() const noexcept {
         return !is_raytracing() && is_kernel() && !is_raster();

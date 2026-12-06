@@ -63,7 +63,11 @@ public:
         THREAD_ID,
         DISPATCH_IDX,
         DISPATCH_ID,
-        DISPATCH_DIM
+        DISPATCH_DIM,
+
+        // raster SV outputs
+        RASTER_POSITION,
+        RASTER_TARGET
     };
 
     struct Data {
@@ -71,6 +75,7 @@ public:
         Usage usage;
         Variable::Tag tag{};
         VarClass var_class{VarClass::LOCAL};
+        uint32_t output_index{0u};
         string name{};
         string suffix{};
         bool used{false};
@@ -109,6 +114,8 @@ public:
     [[nodiscard]] Tag tag() const noexcept;
     [[nodiscard]] VarClass var_class() const noexcept;
     void set_var_class(VarClass var_class) noexcept;
+    [[nodiscard]] uint32_t output_index() const noexcept;
+    void set_output_index(uint32_t index) noexcept;
     [[nodiscard]] constexpr uint uid() const noexcept { return uid_; }
     [[nodiscard]] constexpr bool operator==(const Variable &rhs) const noexcept { return uid_ == rhs.uid_; }
     [[nodiscard]] string final_name() const noexcept;

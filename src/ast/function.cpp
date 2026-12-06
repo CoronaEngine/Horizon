@@ -219,6 +219,9 @@ void Function::correct_used_structures() noexcept {
     for (const Variable &arg : output_vars_) {
         add_used_structure(arg.type());
     }
+    for (const Variable &arg : semantic_outputs_) {
+        add_used_structure(arg.type());
+    }
     for (const CapturedResource &resource : captured_resources_) {
         add_used_structure(resource.type());
     }
@@ -282,7 +285,7 @@ const Variable::Data &Function::variable_data(ocarina::uint uid) const noexcept 
 }
 
 void Function::return_(const Expression *expression) noexcept {
-    if (is_raster()) {
+    if (is_raster() && expression != nullptr) {
         expression = set_output(expression);
     }
     if (expression) {
@@ -309,6 +312,22 @@ const Expression *Function::set_output(const Expression *expression) noexcept {
     assign(out, expression);
     output_vars_ = {out->variable()};
     return out;
+}
+
+const RefExpr *Function::semantic_output(Variable::Tag tag, uint32_t index, const Type *type) noexcept {
+    OC_ERROR_IF(tag != Variable::Tag::RASTER_POSITION && tag != Variable::Tag::RASTER_TARGET,
+                "Only raster position/target can be semantic outputs");
+    for (const Variable &var : semantic_outputs_) {
+        if (var.tag() == tag && var.output_index() == index) {
+            return _ref(var);
+        }
+    }
+    string name = tag == Variable::Tag::RASTER_POSITION ? string{"position"}
+                                                        : ocarina::format("target{}", index);
+    Variable var = create_variable(type, tag, ocarina::move(name), "", VarClass::OUTPUT);
+    var.set_output_index(index);
+    semantic_outputs_.push_back(var);
+    return _ref(var);
 }
 
 const RefExpr *Function::import_uniform(const Variable &source) noexcept {
@@ -740,7 +759,7 @@ uint64_t Function::compute_hash() const noexcept {
                  static_cast<uint>(storage_policy_.allow_real_in_storage));
     ret = hash64(tag(), ret);
     if (is_raster()) {
-        ret = hash64(ret, static_cast<uint64_t>(Stage::RASTER));
+        ret = hash64(ret, static_cast<uint64_t>(stage()));
     }
     // Preserve every pre-existing shader identity when the requirement is off.
     if (requires_ray_query_compute_workgroups()) {
@@ -756,6 +775,9 @@ uint64_t Function::compute_hash() const noexcept {
         ret = hash64(ret, v.hash());
     }
     for (const Variable &v : output_vars_) {
+        ret = hash64(ret, v.hash());
+    }
+    for (const Variable &v : semantic_outputs_) {
         ret = hash64(ret, v.hash());
     }
     for (const Variable &v : builtin_vars_) {

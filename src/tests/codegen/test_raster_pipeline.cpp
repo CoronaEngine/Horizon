@@ -26,13 +26,14 @@ int main() {
     Float4 vertex_uniform;
     Float4 fragment_uniform;
 
-    Kernel vertex = [&](Float3 position) -> Float4 {
-        Float4 clip = make_float4(position.x, position.y, position.z, 1.f);
-        return clip * vertex_uniform;
+    VertexShader vertex = [&](Float3 pos) -> Float2 {
+        position() = make_float4(pos.x, pos.y, pos.z, 1.f) * vertex_uniform;
+        return make_float2(pos.x, pos.y);
     };
-    Kernel fragment = [&](Float4 varying) -> Float4 {
-        Float4 output = varying * fragment_uniform;
-        return output;
+    FragmentShader fragment = [&](Float2 uv) {
+        Float4 color = make_float4(uv.x, uv.y, 1.f, 1.f) * fragment_uniform;
+        target() = color;
+        target(1) = make_float4(1.f - color.x, 1.f - color.y, 1.f - color.z, 1.f);
     };
 
     const ShaderCompilationContext context{{}, ShaderExecutionMode::Compute, "raster-pipeline-test"};
@@ -53,15 +54,20 @@ int main() {
     check(contains(emitted.vertex.source, "[shader(\"vertex\")]"), "missing vertex entry point");
     check(contains(emitted.vertex.source, "float3 input : POSITION0;"), "missing vertex position input");
     check(contains(emitted.vertex.source, "float4 position : SV_Position;"), "missing clip-position output");
-    check(contains(emitted.vertex.source, "float4 varying : TEXCOORD0;"), "missing vertex varying");
+    check(contains(emitted.vertex.source, "float2 varying : TEXCOORD0;"), "missing vertex varying");
+    check(contains(emitted.vertex.source, "oc_output.position"), "missing position() assignment");
+    check(contains(emitted.vertex.source, "oc_output.varying"), "missing varying return assignment");
     check(contains(emitted.vertex.source, "oc_uniforms.uniform0"),
           "vertex shader does not read its own uniform");
     check(!contains(emitted.vertex.source, "oc_uniforms.uniform1"),
           "vertex shader reads the fragment uniform");
 
     check(contains(emitted.fragment.source, "[shader(\"fragment\")]"), "missing fragment entry point");
-    check(contains(emitted.fragment.source, "float4 input : TEXCOORD0;"), "missing fragment varying input");
-    check(contains(emitted.fragment.source, "float4 output : SV_Target0;"), "missing fragment target");
+    check(contains(emitted.fragment.source, "float2 input : TEXCOORD0;"), "missing fragment varying input");
+    check(contains(emitted.fragment.source, "float4 target0 : SV_Target0;"), "missing target0");
+    check(contains(emitted.fragment.source, "float4 target1 : SV_Target1;"), "missing target1 (MRT)");
+    check(contains(emitted.fragment.source, "oc_output.target0"), "missing target(0) assignment");
+    check(contains(emitted.fragment.source, "oc_output.target1"), "missing target(1) assignment");
     check(contains(emitted.fragment.source, "oc_uniforms.uniform1"),
           "fragment shader does not read its own uniform");
     check(!contains(emitted.fragment.source, "oc_uniforms.uniform0"),
