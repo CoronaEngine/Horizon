@@ -1,8 +1,8 @@
 //
 // Ocarina rasterization code-generation example.
 //
-// This example only builds the DSL/AST and emits Slang source.  It does not
-// create a raster pipeline or render anything.
+// This example builds a vertex/fragment raster pipeline in the DSL and emits
+// both Slang stages. It does not create a pipeline or render anything.
 //
 
 #include "backends/vulkan_compute/ast_to_slang_source.h"
@@ -13,39 +13,60 @@
 #include <iostream>
 #include <string>
 
+namespace {
+
+bool write_source(const std::filesystem::path &path, const ocarina::string &source) {
+    std::ofstream file{path};
+    if (!file) {
+        std::cerr << "Ocarina rasterization example: cannot write " << path << '\n';
+        return false;
+    }
+    file << source;
+    std::cout << "Wrote " << std::filesystem::absolute(path) << '\n';
+    return true;
+}
+
+}// namespace
+
 int main(int argc, char **argv) {
     using namespace ocarina;
 
-    // A Var declared outside the kernel is a uniform in the generated shader.
-    // Its shader-visible name is generated automatically (uniform0, uniform1...).
-    Float4 tint;
+    // These are declared outside the kernels, so they become uniforms.
+    // The names are generated automatically (uniform0, uniform1, ...).
+    Float4 vertex_tint;
+    Float4 fragment_tint;
 
-    // Non-void Kernel => raster entry point:
-    //   parameter -> TEXCOORD input
-    //   return value -> SV_Target output
-    Kernel fragment = [&](Float4 input) -> Float4 {
-        Float4 output = input * tint;
+    // Vertex stage: POSITION0 -> SV_Position (plus one TEXCOORD varying).
+    Kernel vertex = [&](Float3 position) -> Float4 {
+        Float4 clip = make_float4(position.x, position.y, position.z, 1.f);
+        return clip * vertex_tint;
+    };
+
+    // Fragment stage: TEXCOORD0 -> SV_Target0.
+    Kernel fragment = [&](Float4 varying) -> Float4 {
+        Float4 output = varying * fragment_tint;
         return output;
     };
 
     const ShaderCompilationContext context{{}, ShaderExecutionMode::Compute,
                                            "ocarina-rasterization-example"};
-    const auto emitted = AstToSlangSource::generate(*fragment.function(), context, false, false);
-    if (emitted.source.empty()) {
+    const auto emitted = AstToSlangSource::generate_raster_pipeline(
+        *vertex.function(), *fragment.function(), context, false, false);
+    if (emitted.vertex.source.empty() || emitted.fragment.source.empty()) {
         std::cerr << "Ocarina rasterization example: code generation returned no source\n";
         return 1;
     }
 
-    std::cout << emitted.source << '\n';
+    std::cout << "===== Vertex Shader =====\n" << emitted.vertex.source << '\n';
+    std::cout << "===== Fragment Shader =====\n" << emitted.fragment.source << '\n';
 
-    const std::filesystem::path output =
-        argc > 1 ? std::filesystem::path{argv[1]} : std::filesystem::path{"ocarina_rasterization.slang"};
-    std::ofstream file{output};
-    if (!file) {
-        std::cerr << "Ocarina rasterization example: cannot write " << output << '\n';
+    const std::filesystem::path base =
+        argc > 1 ? std::filesystem::path{argv[1]} : std::filesystem::path{"ocarina_rasterization"};
+    const std::filesystem::path vertex_path = base.string() + ".vert.slang";
+    const std::filesystem::path fragment_path = base.string() + ".frag.slang";
+    if (!write_source(vertex_path, emitted.vertex.source)
+        || !write_source(fragment_path, emitted.fragment.source)) {
         return 1;
     }
-    file << emitted.source;
-    std::cout << "Wrote rasterization Slang to " << std::filesystem::absolute(output) << '\n';
     return 0;
 }
