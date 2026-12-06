@@ -87,6 +87,81 @@ function(horizon_find_base_python OUT_VAR)
         "-DHORIZON_PYTHON=<path to python>.")
 endfunction()
 
+# horizon_find_slang_sdk(<out_var>)
+# Finds an already downloaded Slang SDK before Conan is asked to build the
+# slang package. This keeps an offline/reconfigured build from re-downloading
+# the SDK just because Conan created a new recipe revision.
+function(horizon_find_slang_sdk OUT_VAR)
+    set(${OUT_VAR} "" PARENT_SCOPE)
+
+    set(_roots)
+    if(DEFINED ENV{HORIZON_SLANG_SDK_DIR} AND NOT "$ENV{HORIZON_SLANG_SDK_DIR}" STREQUAL "")
+        list(APPEND _roots "$ENV{HORIZON_SLANG_SDK_DIR}")
+    endif()
+    if(DEFINED ENV{HORIZON_SLANG_CACHE_DIR} AND NOT "$ENV{HORIZON_SLANG_CACHE_DIR}" STREQUAL "")
+        set(_cache_root "$ENV{HORIZON_SLANG_CACHE_DIR}")
+    elseif(WIN32)
+        if(DEFINED ENV{LOCALAPPDATA})
+            set(_cache_root "$ENV{LOCALAPPDATA}/horizon/slang")
+        endif()
+    else()
+        if(DEFINED ENV{XDG_CACHE_HOME})
+            set(_cache_root "$ENV{XDG_CACHE_HOME}/horizon/slang")
+        elseif(DEFINED ENV{HOME})
+            set(_cache_root "$ENV{HOME}/.cache/horizon/slang")
+        endif()
+    endif()
+    if(DEFINED _cache_root AND NOT _cache_root STREQUAL "")
+        list(APPEND _roots "${_cache_root}")
+    endif()
+
+    foreach(_root IN LISTS _roots)
+        if(EXISTS "${_root}")
+            file(GLOB _sdk_headers
+                "${_root}/include/slang.h"
+                "${_root}/sdk/include/slang.h"
+                "${_root}/*/include/slang.h"
+                "${_root}/*/sdk/include/slang.h")
+            foreach(_header IN LISTS _sdk_headers)
+                get_filename_component(_sdk "${_header}" DIRECTORY)
+                get_filename_component(_sdk "${_sdk}" DIRECTORY)
+                if(EXISTS "${_sdk}/include/slang.h"
+                   AND IS_DIRECTORY "${_sdk}/lib"
+                   AND IS_DIRECTORY "${_sdk}/bin")
+                    set(${OUT_VAR} "${_sdk}" PARENT_SCOPE)
+                    return()
+                endif()
+            endforeach()
+        endif()
+    endforeach()
+
+    # A previous Conan package may be the only local copy of the SDK.
+    if(DEFINED ENV{CONAN_HOME} AND NOT "$ENV{CONAN_HOME}" STREQUAL "")
+        set(_conan_home "$ENV{CONAN_HOME}")
+    elseif(WIN32)
+        if(DEFINED ENV{USERPROFILE})
+            set(_conan_home "$ENV{USERPROFILE}/.conan2")
+        endif()
+    elseif(DEFINED ENV{HOME})
+        set(_conan_home "$ENV{HOME}/.conan2")
+    endif()
+    if(DEFINED _conan_home AND EXISTS "${_conan_home}")
+        file(GLOB _sdk_headers
+            "${_conan_home}/p/*/*/p/include/slang.h"
+            "${_conan_home}/p/*/*/b/sdk/include/slang.h")
+        foreach(_header IN LISTS _sdk_headers)
+            get_filename_component(_sdk "${_header}" DIRECTORY)
+            get_filename_component(_sdk "${_sdk}" DIRECTORY)
+            if(EXISTS "${_sdk}/include/slang.h"
+               AND IS_DIRECTORY "${_sdk}/lib"
+               AND IS_DIRECTORY "${_sdk}/bin")
+                set(${OUT_VAR} "${_sdk}" PARENT_SCOPE)
+                return()
+            endif()
+        endforeach()
+    endif()
+endfunction()
+
 function(horizon_dev_bootstrap)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${HORIZON_BUILD_TOOLS_DIR}/git_tool.py"
@@ -136,6 +211,13 @@ function(horizon_dev_bootstrap)
     endif()
     if(HORIZON_BUILD_TESTS)
         list(APPEND _horizon_bootstrap_options --with-tests)
+    endif()
+
+    set(_horizon_bootstrap_env)
+    horizon_find_slang_sdk(_horizon_slang_sdk)
+    if(NOT _horizon_slang_sdk STREQUAL "")
+        message(STATUS "[Horizon] Reusing cached Slang SDK: ${_horizon_slang_sdk}")
+        list(APPEND _horizon_bootstrap_env "HORIZON_SLANG_SDK_DIR=${_horizon_slang_sdk}")
     endif()
 
     # The toolchain lives in a project virtual environment. HORIZON_VENV moves it
@@ -234,6 +316,7 @@ function(horizon_dev_bootstrap)
         execute_process(
             COMMAND "${CMAKE_COMMAND}" -E env
                     --modify "PATH=path_list_prepend:${_horizon_scripts}"
+                    ${_horizon_bootstrap_env}
                     "${_horizon_python}" "${HORIZON_BUILD_TOOLS_DIR}/dev.py" _bootstrap
                     --configuration "${HORIZON_DEV_CONFIGURATION}"
                     --target-family "${HORIZON_DEV_TARGET_FAMILY}"
