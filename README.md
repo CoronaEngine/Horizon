@@ -41,6 +41,12 @@ cmake --version
 
 第一次创建环境和配置会下载或编译 Conan 依赖，耗时较长是正常现象。
 
+Slang SDK 下载后会缓存在用户缓存目录（Windows 为 `%LOCALAPPDATA%\horizon\slang`，
+Linux/macOS 为 `~/.cache/horizon/slang`）。重新 Configure 时会优先复用已有 Conan
+package 或本地 SDK，不会因为 Conan recipe revision 变化而重复下载。也可以用
+`HORIZON_SLANG_SDK_DIR` 指向已经解压好的 SDK，或用 `HORIZON_SLANG_CACHE_DIR`
+更换缓存目录。
+
 Git 是系统前置要求：只复用 PATH 中可用的程序，缺失时给出安装指引，不会自动安装。
 Ninja 优先复用构建目录缓存、PATH 或项目环境中的程序，缺失时执行 `python -m pip install ninja` 装入当前环境。
 安装只更新当前进程和子进程的 PATH，不修改系统或用户环境变量。两个工具在 Conan 编译依赖前准备好；
