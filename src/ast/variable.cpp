@@ -28,6 +28,9 @@ uint64_t Variable::compute_hash() const noexcept {
     if (var_class() != VarClass::LOCAL) {
         ret = hash64(ret, static_cast<uint64_t>(var_class()));
     }
+    if (tag() == Variable::Tag::RASTER_POSITION || tag() == Variable::Tag::RASTER_TARGET) {
+        ret = hash64(ret, static_cast<uint64_t>(output_index()));
+    }
     if (!name().empty()) {
         ret = hash64(ret, name());
     }
@@ -79,6 +82,14 @@ VarClass Variable::var_class() const noexcept {
 
 void Variable::set_var_class(VarClass var_class) noexcept {
     const_cast<Function *>(context_)->variable_data(uid_).var_class = var_class;
+}
+
+uint32_t Variable::output_index() const noexcept {
+    return context_->variable_data(uid_).output_index;
+}
+
+void Variable::set_output_index(uint32_t index) noexcept {
+    const_cast<Function *>(context_)->variable_data(uid_).output_index = index;
 }
 
 void Variable::set_tag(ocarina::Variable::Tag tag) noexcept {

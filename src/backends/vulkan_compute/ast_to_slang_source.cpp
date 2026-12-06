@@ -220,6 +220,8 @@ constexpr std::array<SlangScalarName, 12> slang_scalar_names{{
 
 EmittedSlangSource AstToSlangSource::generate(const Function &function, const ShaderCompilationContext &context,
                                               bool obfuscation, bool supports_warp32) noexcept {
+    OC_ERROR_IF(function.is_vertex_stage() || function.is_fragment_stage(),
+                "Use generate_raster_pipeline() for vertex/fragment shader pairs");
     // AST and type hashes are memoized lazily. Different compiler/device
     // instances can share the same function graph and interned types.
     static std::mutex emission_mutex;
@@ -239,24 +241,54 @@ EmittedSlangSource AstToSlangSource::generate(const Function &function, const Sh
 EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
     bool obfuscation, bool supports_warp32) noexcept {
-    OC_ERROR_IF(!vertex.is_raster() || !fragment.is_raster(),
-                "A raster pipeline requires two non-void Ocarina Kernels");
+    OC_ERROR_IF(!vertex.is_vertex_stage() || !fragment.is_fragment_stage(),
+                "A raster pipeline requires a VertexShader followed by a FragmentShader");
     const auto fragment_inputs = fragment.input_vars();
-    const Variable *vertex_output = vertex.output_var();
-    const Variable *fragment_output = fragment.output_var();
-    OC_ERROR_IF(vertex_output == nullptr || fragment_output == nullptr,
-                "Both raster stages must return an OUTPUT value");
-    const Type *vertex_type = vertex_output->type();
-    OC_ERROR_IF(!vertex_type->is_vector() || vertex_type->dimension() != 4u
-                    || (vertex_type->element()->tag() != Type::Tag::FLOAT
-                        && vertex_type->element()->tag() != Type::Tag::REAL),
-                "The vertex shader must return a float4 clip position");
+    const Variable *vertex_position = nullptr;
+    for (const Variable &output : vertex.semantic_outputs()) {
+        if (output.tag() == Variable::Tag::RASTER_POSITION) {
+            vertex_position = &output;
+        } else {
+            OC_ERROR_IF(output.tag() == Variable::Tag::RASTER_TARGET,
+                        "target() is only valid in the fragment stage");
+        }
+    }
+    OC_ERROR_IF(vertex_position == nullptr,
+                "The vertex stage must write position()");
+    const Type *vertex_position_type = vertex_position->type();
+    OC_ERROR_IF(!vertex_position_type->is_vector() || vertex_position_type->dimension() != 4u
+                    || (vertex_position_type->element()->tag() != Type::Tag::FLOAT
+                        && vertex_position_type->element()->tag() != Type::Tag::REAL),
+                "position() must use a float4 clip position");
+
+    const Variable *vertex_varying = vertex.output_var();
+    if (vertex_varying != nullptr) {
+        OC_ERROR_IF(!vertex_varying->type()->is_scalar() && !vertex_varying->type()->is_vector(),
+                    "A vertex varying return value must be a scalar or vector");
+    }
     OC_ERROR_IF(fragment_inputs.size() > 1u,
                 "The generated raster pipeline supports at most one fragment varying");
-    if (!fragment_inputs.empty()) {
-        OC_ERROR_IF(fragment_inputs.front().type()->hash() != vertex_output->type()->hash(),
-                    "The fragment varying type must match the vertex clip-position type");
+    if (fragment_inputs.empty()) {
+        // No varying input: the vertex varying is allowed to be absent.
+    } else {
+        OC_ERROR_IF(vertex_varying == nullptr,
+                    "The fragment stage has a varying input but the vertex stage has no return value");
+        OC_ERROR_IF(fragment_inputs.front().type()->hash() != vertex_varying->type()->hash(),
+                    "The fragment varying type must match the vertex varying type");
     }
+
+    bool has_fragment_target = !fragment.semantic_outputs().empty();
+    for (const Variable &output : fragment.semantic_outputs()) {
+        OC_ERROR_IF(output.tag() != Variable::Tag::RASTER_TARGET,
+                    "position() is only valid in the vertex stage");
+    }
+    if (fragment.output_var() != nullptr) {
+        OC_ERROR_IF(has_fragment_target,
+                    "A fragment shader must use either target() or a return value, not both");
+        has_fragment_target = true;
+    }
+    OC_ERROR_IF(!has_fragment_target,
+                "The fragment stage must write at least one target() output");
 
     vector<Variable> uniforms;
     auto merge_uniforms = [&](const Function &function) {
@@ -974,6 +1006,15 @@ void AstToSlangSource::visit(const MemberExpr *expr) noexcept {
 }
 
 void AstToSlangSource::visit(const RefExpr *expr) noexcept {
+    const Variable &var = expr->variable();
+    if (var.tag() == Variable::Tag::RASTER_POSITION) {
+        current_scratch() << "oc_output.position";
+        return;
+    }
+    if (var.tag() == Variable::Tag::RASTER_TARGET) {
+        current_scratch() << "oc_output.target" << static_cast<int>(var.output_index());
+        return;
+    }
     if (_is_storage_reference(expr)) _emit_storage_load(expr);
     else AstToCppSource::visit(expr);
 }
@@ -1202,24 +1243,27 @@ void AstToSlangSource::visit(const ReturnStmt *stmt) noexcept {
         return;
     }
     const Variable *output = current_function().output_var();
-    OC_ERROR_IF(output == nullptr || stmt->expression() == nullptr,
-                "Raster kernel return requires an OUTPUT expression");
     if (is_pipeline_vertex()) {
-        _emit_type_name(output->type());
-        current_scratch() << " oc_raster_result = ";
-        stmt->expression()->accept(*this);
-        current_scratch() << ";";
-        _emit_newline();
-        _emit_indent();
-        current_scratch() << "oc_output.position = oc_raster_result;";
-        _emit_newline();
-        _emit_indent();
-        current_scratch() << "oc_output.varying = oc_raster_result;";
-        _emit_newline();
-        _emit_indent();
+        if (stmt->expression() != nullptr) {
+            OC_ERROR_IF(output == nullptr, "Vertex shader varying has no OUTPUT variable");
+            _emit_type_name(output->type());
+            current_scratch() << " oc_raster_result = ";
+            stmt->expression()->accept(*this);
+            current_scratch() << ";";
+            _emit_newline();
+            _emit_indent();
+            current_scratch() << "oc_output.varying = oc_raster_result;";
+            _emit_newline();
+            _emit_indent();
+        }
         current_scratch() << "return oc_output;";
         return;
     }
+    if (stmt->expression() == nullptr) {
+        current_scratch() << "return oc_output;";
+        return;
+    }
+    OC_ERROR_IF(output == nullptr, "Raster kernel return requires an OUTPUT expression");
     current_scratch() << "oc_output.";
     _emit_variable_name(*output);
     current_scratch() << " = ";
@@ -1897,8 +1941,6 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
     }
 
     const auto inputs = f.input_vars();
-    const Variable *output = f.output_var();
-    OC_ERROR_IF(output == nullptr, "Raster kernel has no OUTPUT variable");
     if (is_pipeline_vertex()) {
         if (!inputs.empty()) {
             current_scratch() << "struct OcarinaVertexInput {";
@@ -1924,18 +1966,28 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
             _emit_newline();
         }
 
-        require_value_type(*output, "vertex output");
+        const Variable *position_var = nullptr;
+        for (const Variable &var : f.semantic_outputs()) {
+            if (var.tag() == Variable::Tag::RASTER_POSITION) {
+                position_var = &var;
+                break;
+            }
+        }
+        OC_ERROR_IF(position_var == nullptr, "Vertex shader has no position() output");
         current_scratch() << "struct OcarinaVertexOutput {";
         _emit_newline();
         indent_inc();
         _emit_indent();
-        _emit_type_name(output->type());
+        _emit_type_name(position_var->type());
         current_scratch() << " position : SV_Position;";
         _emit_newline();
-        _emit_indent();
-        _emit_type_name(output->type());
-        current_scratch() << " varying : TEXCOORD0;";
-        _emit_newline();
+        if (const Variable *varying = f.output_var()) {
+            require_value_type(*varying, "varying");
+            _emit_indent();
+            _emit_type_name(varying->type());
+            current_scratch() << " varying : TEXCOORD0;";
+            _emit_newline();
+        }
         indent_dec();
         current_scratch() << "};";
         _emit_newline();
@@ -1961,16 +2013,40 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
         _emit_newline();
     }
 
-    require_value_type(*output, "fragment output");
     current_scratch() << "struct OcarinaFragmentOutput {";
     _emit_newline();
     indent_inc();
-    _emit_indent();
-    _emit_type_name(output->type());
-    _emit_space();
-    _emit_variable_name(*output);
-    current_scratch() << " : SV_Target0;";
-    _emit_newline();
+    if (!f.semantic_outputs().empty()) {
+        vector<Variable> targets;
+        for (const Variable &var : f.semantic_outputs()) {
+            if (var.tag() == Variable::Tag::RASTER_TARGET) {
+                targets.push_back(var);
+            }
+        }
+        std::sort(targets.begin(), targets.end(), [](const Variable &a, const Variable &b) {
+            return a.output_index() < b.output_index();
+        });
+        OC_ERROR_IF(targets.empty(), "Fragment shader has no target() output");
+        for (const Variable &target : targets) {
+            require_value_type(target, "fragment target");
+            _emit_indent();
+            _emit_type_name(target.type());
+            _emit_space();
+            current_scratch() << "target" << static_cast<int>(target.output_index());
+            current_scratch() << " : SV_Target" << static_cast<int>(target.output_index()) << ";";
+            _emit_newline();
+        }
+    } else {
+        const Variable *output = f.output_var();
+        OC_ERROR_IF(output == nullptr, "Fragment shader has no output");
+        require_value_type(*output, "fragment output");
+        _emit_indent();
+        _emit_type_name(output->type());
+        _emit_space();
+        _emit_variable_name(*output);
+        current_scratch() << " : SV_Target0;";
+        _emit_newline();
+    }
     indent_dec();
     current_scratch() << "};";
     _emit_newline();
