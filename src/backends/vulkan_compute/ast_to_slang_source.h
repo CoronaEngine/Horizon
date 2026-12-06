@@ -17,12 +17,31 @@ struct EmittedSlangSource {
     bool requires_half_rte;
 };
 
+struct EmittedSlangPipeline {
+    EmittedSlangSource vertex;
+    EmittedSlangSource fragment;
+};
+
 class AstToSlangSource : public AstToCppSource {
 private:
+    enum class RasterPipelineStage {
+        NONE,
+        VERTEX,
+        FRAGMENT,
+    };
+
     const ShaderCompilationContext &context_;
     unordered_set<const Function *> reachable_functions_;
+    RasterPipelineStage raster_pipeline_stage_{RasterPipelineStage::NONE};
+    const vector<Variable> *raster_pipeline_uniforms_{nullptr};
     [[nodiscard]] bool native_pipeline() const noexcept {
         return context_.execution_mode == ShaderExecutionMode::RayTracingPipeline;
+    }
+    [[nodiscard]] bool is_pipeline_vertex() const noexcept {
+        return raster_pipeline_stage_ == RasterPipelineStage::VERTEX;
+    }
+    [[nodiscard]] bool is_pipeline_fragment() const noexcept {
+        return raster_pipeline_stage_ == RasterPipelineStage::FRAGMENT;
     }
 protected:
     // Set once an emitted function uses THREAD_ID; the oc_thread_id helper is
@@ -52,8 +71,12 @@ protected:
     void _emit_function_body(const Function &f) noexcept;
     // Raster entry-point interface: UBO, input struct and output struct.
     void _emit_raster_interfaces(const Function &f) noexcept;
+    // Two-stage raster interface: shared UBO, VS input/clip output, or FS
+    // varying input/target output.
+    void _emit_raster_pipeline_interfaces(const Function &f) noexcept;
     // Local aliases for input/uniform structs and the output aggregate.
     void _emit_raster_locals(const Function &f) noexcept;
+    void _emit_raster_pipeline_locals(const Function &f) noexcept;
     void _emit_storage_functions(const Type *type) noexcept;
     void _emit_storage_fields(const Type *type, size_t offset, const string &value, bool load,
                               size_t root_alignment = 1u) noexcept;
@@ -103,6 +126,11 @@ private:
 public:
     [[nodiscard]] static EmittedSlangSource generate(const Function &function, const ShaderCompilationContext &context,
                                                      bool obfuscation, bool supports_warp32) noexcept;
+    // Emit a matching vertex/fragment pair. Both shaders share one uniform
+    // block containing the union of the uniforms used by either stage.
+    [[nodiscard]] static EmittedSlangPipeline generate_raster_pipeline(
+        const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
+        bool obfuscation, bool supports_warp32) noexcept;
 };
 
 }// namespace ocarina

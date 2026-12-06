@@ -99,4 +99,4 @@ dumps/
 imgui.ini
 
 # Ocarina codegen example output
-ocarina_rasterization.slang
+ocarina_rasterization*.slang
