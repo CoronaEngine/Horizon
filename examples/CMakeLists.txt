@@ -45,6 +45,23 @@ target_include_directories(HorizonExamples PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(HorizonExamples PRIVATE
     Horizon ocarina-native horizon::ktm horizon::glm horizon::glfw horizon::stb horizon::tinyobjloader)
 helicon_install_runtime_deps(HorizonExamples)
+
+if(HORIZON_BUILD_OCARINA)
+    # Code-generation-only rasterization example.  It links the Slang emitter
+    # directly because no raster pipeline is needed yet.
+    add_executable(OcarinaRasterizationExample
+        OcarinaRasterization/example_ocarina_rasterization.cpp
+        ${PROJECT_SOURCE_DIR}/src/backends/vulkan_compute/ast_to_slang_source.cpp)
+    target_include_directories(OcarinaRasterizationExample PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(OcarinaRasterizationExample PRIVATE
+        ocarina-native
+        horizon::vulkan_headers
+        vulkan-memory-allocator::vulkan-memory-allocator)
+    set_target_properties(OcarinaRasterizationExample PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    helicon_install_runtime_deps(OcarinaRasterizationExample)
+endif()
+
 helicon_compile_shaders(HorizonExamples
     RASTER_PAIRS
     Baseline/Slang/baseline.pipeline.hpp Baseline/Slang/baseline_vert.slang Baseline/Slang/baseline_frag.slang
