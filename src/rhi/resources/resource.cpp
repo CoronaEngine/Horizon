@@ -22,6 +22,7 @@ void RHIResource::_destroy() {
         case Tag::MESH: device_->destroy_mesh(handle_); break;
         case Tag::ACCEL: device_->destroy_accel(handle_); break;
         case Tag::BINDLESS_ARRAY: device_->destroy_bindless_array(handle_); break;
+        case Tag::RASTER_PIPELINE: device_->destroy_raster_pipeline(handle_); break;
     }
     handle_ = 0;
 }

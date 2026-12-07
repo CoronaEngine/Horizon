@@ -47,14 +47,15 @@ target_link_libraries(HorizonExamples PRIVATE
 helicon_install_runtime_deps(HorizonExamples)
 
 if(HORIZON_BUILD_OCARINA)
-    # Code-generation-only rasterization example.  It links the Slang emitter
-    # directly because no raster pipeline is needed yet.
+    # Renders through the Ocarina RHI (src/rhi) and presents the result the same
+    # way the Baseline Ocarina example does.
     add_executable(OcarinaRasterizationExample
-        OcarinaRasterization/example_ocarina_rasterization.cpp
-        ${PROJECT_SOURCE_DIR}/src/backends/vulkan_compute/ast_to_slang_source.cpp)
+        OcarinaRasterization/example_ocarina_rasterization.cpp)
     target_include_directories(OcarinaRasterizationExample PRIVATE "${PROJECT_SOURCE_DIR}/src")
     target_link_libraries(OcarinaRasterizationExample PRIVATE
+        Horizon
         ocarina-native
+        horizon::glfw
         horizon::vulkan_headers
         vulkan-memory-allocator::vulkan-memory-allocator)
     set_target_properties(OcarinaRasterizationExample PROPERTIES

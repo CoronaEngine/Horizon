@@ -9,6 +9,7 @@
 #include "vk_compute_device.h"
 #include "vk_stream.h"
 #include "vk_texture.h"
+#include "vk_raster_pipeline.h"
 #include "vk_shader.h"
 #include "trace_requirements.h"
 #include "ast/function_requirements.h"
@@ -112,13 +113,24 @@ void VulkanComputeDevice::init_physical_device() noexcept {
     vector<VkQueueFamilyProperties> qfp(qfc);
     vkGetPhysicalDeviceQueueFamilyProperties(phys_device_, &qfc, qfp.data());
     compute_queue_family_ = UINT32_MAX;
+    uint32_t compute_only_family = UINT32_MAX;
     for (uint32_t i = 0; i < qfc; ++i) {
         if (!qfp[i].queueCount) continue;
         shared_queue_families_.push_back(i);
-        if (compute_queue_family_ == UINT32_MAX && (qfp[i].queueFlags & VK_QUEUE_COMPUTE_BIT))
+        const bool compute = (qfp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+        const bool graphics = (qfp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+        // Raster draws need a graphics queue; most devices expose one family
+        // that supports both, so prefer it and keep compute-only as a fallback.
+        if (compute && graphics && compute_queue_family_ == UINT32_MAX) {
             compute_queue_family_ = i;
+        }
+        if (compute && compute_only_family == UINT32_MAX) {
+            compute_only_family = i;
+        }
     }
+    if (compute_queue_family_ == UINT32_MAX) compute_queue_family_ = compute_only_family;
     OC_ERROR_IF(compute_queue_family_ == UINT32_MAX, "No compute queue family");
+    supports_graphics_ = (qfp[compute_queue_family_].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
 }
 
 // ── init_logical_device ───────────────────────────────────────────────────────
@@ -695,7 +707,8 @@ VkBuffer VulkanComputeDevice::get_vk_buffer(handle_ty addr, VkDeviceSize *offset
 VkImageAllocation VulkanComputeDevice::allocate_image(uint3 extent, VkFormat fmt,
                                                        uint32_t levels,
                                                        VkImageUsageFlags usage,
-                                                       const string &name, bool is_3d) noexcept {
+                                                       const string &name, bool is_3d,
+                                                       VkImageAspectFlags aspect) noexcept {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType   = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     ici.format      = fmt;
@@ -728,7 +741,7 @@ VkImageAllocation VulkanComputeDevice::allocate_image(uint3 extent, VkFormat fmt
         OC_ERROR_IF(!has_image_view_swizzle_, "Sampled texture format requires imageViewFormatSwizzle on this portability device");
         vci.components.a = VK_COMPONENT_SWIZZLE_ZERO;
     }
-    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+    vci.subresourceRange = {aspect, 0, levels, 0, 1};
     OC_VK_CHECK(vkCreateImageView(device_, &vci, nullptr, &result.view));
     immediate_submit([&](VkCommandBuffer cb) {
         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -736,7 +749,7 @@ VkImageAllocation VulkanComputeDevice::allocate_image(uint3 extent, VkFormat fmt
         barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+        barrier.subresourceRange = {aspect, 0, levels, 0, 1};
         barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             0, 0, nullptr, 0, nullptr, 1, &barrier);
@@ -857,9 +870,12 @@ void VulkanComputeDevice::run_commit_callback(const std::function<void(void *)> 
 handle_ty VulkanComputeDevice::create_buffer(size_t size, const string &desc,
                                               bool exported) noexcept {
     if (size == 0) return 0;
+    // Raster draws bind these allocations as vertex and index buffers; the extra
+    // usage bits cost nothing for compute-only workloads.
     auto alloc = allocate_buffer(size,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, desc, 1, false, exported);
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT, false, desc, 1, false, exported);
     return alloc.address;
 }
 
@@ -886,6 +902,14 @@ handle_ty VulkanComputeDevice::create_texture2d(uint2 res, PixelStorage ps,
                                                  uint level_num,
                                                  const string &desc) noexcept {
     auto *tex = new VkTexture2D(this, make_uint3(res.x, res.y, 1u), ps, level_num);
+    return reinterpret_cast<handle_ty>(tex);
+}
+
+handle_ty VulkanComputeDevice::create_texture2d(uint2 res, PixelStorage ps,
+                                                 uint level_num,
+                                                 const string &desc,
+                                                 TextureUsageFlags usage) noexcept {
+    auto *tex = new VkTexture2D(this, make_uint3(res.x, res.y, 1u), ps, level_num, usage);
     return reinterpret_cast<handle_ty>(tex);
 }
 
@@ -980,6 +1004,21 @@ handle_ty VulkanComputeDevice::create_shader(const Function &function, ShaderCom
     if (program.modules.empty()) return InvalidUI64;
     auto *shader = VkShaderFactory::create(this, program, function, description, wg);
     return reinterpret_cast<handle_ty>(shader);
+}
+
+handle_ty VulkanComputeDevice::create_raster_pipeline(const Function &vertex, const Function &fragment,
+                                                       const RasterPipelineDesc &desc,
+                                                       const string &description) noexcept {
+    OC_ERROR_IF(!supports_graphics_,
+                "The selected Vulkan queue family cannot rasterize; a graphics queue is required");
+    auto *pipeline = new VkRasterPipeline(this, vertex, fragment, desc, description);
+    return reinterpret_cast<handle_ty>(pipeline);
+}
+
+void VulkanComputeDevice::destroy_raster_pipeline(handle_ty handle) noexcept {
+    if (!handle) return;
+    synchronize_streams();
+    delete reinterpret_cast<VkRasterPipeline *>(handle);
 }
 
 void VulkanComputeDevice::destroy_shader(handle_ty handle) noexcept {
