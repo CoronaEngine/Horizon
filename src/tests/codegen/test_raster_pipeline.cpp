@@ -26,15 +26,25 @@ int main() {
     Float4 vertex_uniform;
     Float4 fragment_uniform;
 
-    VertexShader vertex = [&](Float3 pos) -> Float2 {
+    // Both stages are the same Kernel type; the pipeline generator picks the
+    // stage for each position.
+    Kernel vertex = [&](Float3 pos) -> Float2 {
         position() = make_float4(pos.x, pos.y, pos.z, 1.f) * vertex_uniform;
         return make_float2(pos.x, pos.y);
     };
-    FragmentShader fragment = [&](Float2 uv) {
+    Kernel fragment = [&](Float2 uv) {
         Float4 color = make_float4(uv.x, uv.y, 1.f, 1.f) * fragment_uniform;
         target() = color;
         target(1) = make_float4(1.f - color.x, 1.f - color.y, 1.f - color.z, 1.f);
     };
+
+    // Neither body records a stage: both are the same Kernel type and the
+    // pipeline generator decides which side each one plays. Only the AST shape
+    // is validated here.
+    check(vertex.function()->has_position_output(), "the vertex body must write position()");
+    check(!fragment.function()->has_position_output(), "the fragment body must not write position()");
+    check(vertex.function()->has_raster_interface() && fragment.function()->has_raster_interface(),
+          "both pipeline stages must expose a raster interface");
 
     const ShaderCompilationContext context{{}, ShaderExecutionMode::Compute, "raster-pipeline-test"};
     const auto emitted = AstToSlangSource::generate_raster_pipeline(

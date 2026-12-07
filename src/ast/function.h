@@ -56,15 +56,6 @@ public:
         CALLABLE,
     };
 
-    // Compute and raster entry points share the KERNEL tag and the AST node
-    // types, but differ in their entry ABI and code generation.
-    enum class Stage : uint8_t {
-        COMPUTE,
-        RASTER,
-        VERTEX,
-        FRAGMENT,
-    };
-
     struct StructureSet {
         ocarina::map<uint64_t, const Type *> struct_map;
         vector<const Type *> struct_lst;
@@ -115,7 +106,6 @@ private:
     ocarina::vector<TempObject> temp_memory_;
     ScopeStmt body_{true};
     Tag tag_{Tag::CALLABLE};
-    Stage stage_{Stage::COMPUTE};
     ocarina::vector<SP<const Function>> used_custom_func_;
     StructureSet used_struct_;
     bool allow_dsl_capture_{false};
@@ -138,9 +128,8 @@ private:
     [[nodiscard]] uint _next_variable_uid() noexcept;
     void mark_variable_usage(uint uid, Usage usage) noexcept;
     template<typename Func>
-    static shared_ptr<Function> _define(Function::Tag tag, Function::Stage stage, Func &&func) noexcept {
+    static shared_ptr<Function> _define(Function::Tag tag, Func &&func) noexcept {
         shared_ptr<Function> ret = ocarina::make_shared<Function>(tag);
-        ret->stage_ = stage;
         push(ret);
         AstBuildScope ast_build_scope;
         ret->with(ret->body(), std::forward<Func>(func));
@@ -278,7 +267,7 @@ public:
     [[nodiscard]] static shared_ptr<Function> uniform_context() noexcept;
     template<typename Func>
     static auto define_callable(Func &&func) noexcept {
-        return _define(Tag::CALLABLE, Stage::COMPUTE, std::forward<Func>(func));
+        return _define(Tag::CALLABLE, std::forward<Func>(func));
     }
     [[nodiscard]] const ScopeStmt *current_scope() const noexcept;
     [[nodiscard]] ScopeStmt *current_scope() noexcept;
@@ -287,31 +276,15 @@ public:
         ScopeGuard guard(scope_stack_, scope);
         return func();
     }
+    // Every Ocarina entry point -- compute kernel, unified raster kernel or one
+    // stage of a vertex/fragment pair -- is defined through this one factory.
+    // The AST records only the body, its parameters and its returned output;
+    // the Slang stage is chosen by the code generator, which is the only place
+    // that has to know it.
     template<typename Func>
     static shared_ptr<Function> define_kernel(Func &&func) noexcept {
         switch_profile::Scope profile{"Function::define_kernel", "dsl"};
-        shared_ptr<Function> function = _define(Tag::KERNEL, Stage::COMPUTE, std::forward<Func>(func));
-        function->correct();
-        return function;
-    }
-    template<typename Func>
-    static shared_ptr<Function> define_raster_kernel(Func &&func) noexcept {
-        switch_profile::Scope profile{"Function::define_raster_kernel", "dsl"};
-        shared_ptr<Function> function = _define(Tag::KERNEL, Stage::RASTER, std::forward<Func>(func));
-        function->correct();
-        return function;
-    }
-    template<typename Func>
-    static shared_ptr<Function> define_vertex_shader(Func &&func) noexcept {
-        switch_profile::Scope profile{"Function::define_vertex_shader", "dsl"};
-        shared_ptr<Function> function = _define(Tag::KERNEL, Stage::VERTEX, std::forward<Func>(func));
-        function->correct();
-        return function;
-    }
-    template<typename Func>
-    static shared_ptr<Function> define_fragment_shader(Func &&func) noexcept {
-        switch_profile::Scope profile{"Function::define_fragment_shader", "dsl"};
-        shared_ptr<Function> function = _define(Tag::KERNEL, Stage::FRAGMENT, std::forward<Func>(func));
+        shared_ptr<Function> function = _define(Tag::KERNEL, std::forward<Func>(func));
         function->correct();
         return function;
     }
@@ -408,17 +381,28 @@ public:
     [[nodiscard]] const RefExpr *semantic_output(Variable::Tag tag, uint32_t index, const Type *type) noexcept;
     [[nodiscard]] vector<Variable> input_vars() const noexcept;
     [[nodiscard]] constexpr Tag tag() const noexcept { return tag_; }
-    [[nodiscard]] constexpr Stage stage() const noexcept { return stage_; }
     [[nodiscard]] constexpr bool is_callable() const noexcept { return tag_ == Tag::CALLABLE; }
     [[nodiscard]] constexpr bool is_kernel() const noexcept { return tag_ == Tag::KERNEL; }
-    [[nodiscard]] constexpr bool is_raster() const noexcept {
-        return stage_ == Stage::RASTER || stage_ == Stage::VERTEX || stage_ == Stage::FRAGMENT;
+    // A kernel exposes a raster shader interface when it marks a returned
+    // OUTPUT value or writes an SV semantic (position()/target()). Compute and
+    // raytracing kernels have neither: their parameters travel through the
+    // push-constant blob and they return nothing. The code generator uses this
+    // shape to pick the entry ABI, so no stage has to be recorded while the
+    // AST is built.
+    [[nodiscard]] bool has_raster_interface() const noexcept {
+        return output_var() != nullptr || !semantic_outputs_.empty();
     }
-    [[nodiscard]] constexpr bool is_vertex_stage() const noexcept { return stage_ == Stage::VERTEX; }
-    [[nodiscard]] constexpr bool is_fragment_stage() const noexcept { return stage_ == Stage::FRAGMENT; }
+    [[nodiscard]] bool has_position_output() const noexcept {
+        for (const Variable &var : semantic_outputs_) {
+            if (var.tag() == Variable::Tag::RASTER_POSITION) {
+                return true;
+            }
+        }
+        return false;
+    }
     [[nodiscard]] constexpr bool is_raytracing_kernel() const noexcept { return is_raytracing() && is_kernel(); }
     [[nodiscard]] constexpr bool is_general_kernel() const noexcept {
-        return !is_raytracing() && is_kernel() && !is_raster();
+        return !is_raytracing() && is_kernel();
     }
     [[nodiscard]] constexpr bool is_raytracing() const noexcept { return raytracing_; }
     [[nodiscard]] constexpr const Type *return_type() const noexcept { return ret_; }

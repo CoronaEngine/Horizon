@@ -40,7 +40,8 @@ int main() {
     const auto emitted = AstToSlangSource::generate(*shader.function(), context, false, false);
     std::cout << emitted.source << std::endl;
 
-    check(shader.function()->is_raster(), "non-void Kernel must be a raster kernel");
+    check(shader.function()->has_raster_interface(),
+          "a Kernel that returns an output must expose a raster interface");
     check(shader.function()->input_vars().size() == 1u, "input parameter was not marked INPUT");
     check(shader.function()->input_vars().front().var_class() == VarClass::INPUT,
           "input parameter has the wrong VarClass");

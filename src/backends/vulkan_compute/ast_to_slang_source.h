@@ -24,24 +24,33 @@ struct EmittedSlangPipeline {
 
 class AstToSlangSource : public AstToCppSource {
 private:
-    enum class RasterPipelineStage {
-        NONE,
-        VERTEX,
-        FRAGMENT,
+    // Entry ABI the emitter uses for the function it is currently generating.
+    // The AST carries no stage: generate() emits one entry, and
+    // generate_raster_pipeline() chooses a side for each of its two functions.
+    enum class EntryKind {
+        COMPUTE,
+        RASTER_SINGLE,
+        RASTER_VERTEX,
+        RASTER_FRAGMENT,
     };
 
     const ShaderCompilationContext &context_;
     unordered_set<const Function *> reachable_functions_;
-    RasterPipelineStage raster_pipeline_stage_{RasterPipelineStage::NONE};
+    EntryKind entry_kind_{EntryKind::COMPUTE};
+    const Function *entry_function_{nullptr};
     const vector<Variable> *raster_pipeline_uniforms_{nullptr};
     [[nodiscard]] bool native_pipeline() const noexcept {
         return context_.execution_mode == ShaderExecutionMode::RayTracingPipeline;
     }
+    // True only while emitting the entry point that owns the raster ABI.
+    [[nodiscard]] bool is_raster_entry(const Function &f) const noexcept {
+        return entry_kind_ != EntryKind::COMPUTE && &f == entry_function_;
+    }
     [[nodiscard]] bool is_pipeline_vertex() const noexcept {
-        return raster_pipeline_stage_ == RasterPipelineStage::VERTEX;
+        return entry_kind_ == EntryKind::RASTER_VERTEX;
     }
     [[nodiscard]] bool is_pipeline_fragment() const noexcept {
-        return raster_pipeline_stage_ == RasterPipelineStage::FRAGMENT;
+        return entry_kind_ == EntryKind::RASTER_FRAGMENT;
     }
 protected:
     // Set once an emitted function uses THREAD_ID; the oc_thread_id helper is
@@ -76,7 +85,6 @@ protected:
     void _emit_raster_pipeline_interfaces(const Function &f) noexcept;
     // Local aliases for input/uniform structs and the output aggregate.
     void _emit_raster_locals(const Function &f) noexcept;
-    void _emit_raster_pipeline_locals(const Function &f) noexcept;
     void _emit_storage_functions(const Type *type) noexcept;
     void _emit_storage_fields(const Type *type, size_t offset, const string &value, bool load,
                               size_t root_alignment = 1u) noexcept;

@@ -432,7 +432,7 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode) c
 
 VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, uint3 workgroup_size,
                                                       const ShaderCompilationContext &context) const noexcept {
-    OC_ERROR_IF(function.is_raster(),
+    OC_ERROR_IF(function.has_raster_interface(),
                 "Raster shader compilation requires a raster pipeline, not the Vulkan compute compiler");
     switch_profile::Scope profile{"SlangShaderCompiler::compile_program", "slang"};
     std::lock_guard lock(compile_mutex_);

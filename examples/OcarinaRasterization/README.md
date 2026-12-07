@@ -7,11 +7,17 @@ render a frame.
 
 ## Shaders
 
+Both stages use the same `Kernel` entry point. The body only describes the
+computation: `position()`, `target()` and the return value build their AST nodes
+directly, so no stage is recorded while the AST is built. The stage is chosen
+when Slang is generated — `generate_raster_pipeline()` treats its first argument
+as the vertex stage and its second argument as the fragment stage.
+
 ```cpp
 Float4 vertex_tint;   // uniform0, used by the vertex stage
 Float4 fragment_tint; // uniform1, used by the fragment stage
 
-VertexShader vertex = [&](Float3 pos) -> Float2
+Kernel vertex = [&](Float3 pos) -> Float2
 {
     // SV_Position is written through the semantic output function.
     position() = make_float4(pos.x, pos.y, pos.z, 1.f) * vertex_tint;
@@ -20,7 +26,7 @@ VertexShader vertex = [&](Float3 pos) -> Float2
     return make_float2(pos.x, pos.y);
 };
 
-FragmentShader fragment = [&](Float2 uv)
+Kernel fragment = [&](Float2 uv)
 {
     Float4 color = make_float4(uv.x, uv.y, 1.f, 1.f) * fragment_tint;
 

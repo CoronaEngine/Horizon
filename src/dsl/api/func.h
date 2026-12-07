@@ -142,6 +142,13 @@ struct input_argument_tag {
     using type = InputArgumentCreation;
 };
 
+// Reference parameters keep the storage-reference ABI: they are addresses, not
+// values, so they are not part of the value parameter list.
+template<typename T>
+struct input_argument_tag<T &> {
+    using type = ReferenceArgumentCreation;
+};
+
 template<typename... Args, typename Func, size_t... i>
 auto create_inputs(Func &&func, ocarina::index_sequence<i...>) {
     static_assert(std::is_invocable_v<Func, detail::prototype_to_var_t<Args>...>);
@@ -340,37 +347,14 @@ struct is_kernel<Kernel<T>> : std::true_type {};
 
 OC_DSL_API void clear_global_vars() noexcept; // implement in env.cpp
 
-template<typename... Args>
-class Kernel<void(Args...)> : public FuncWrapper {
-private:
-    using signature = canonical_signature_t<void(Args...)>;
-
-public:
-    Kernel() = default;
-    template<typename Func>
-    Kernel(Func &&func) noexcept
-        : FuncWrapper(std::move(Function::define_kernel([&] {
-              detail::create<Args...>(OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
-              clear_global_vars();
-          }))) {}
-
-    template<typename... A>
-    requires std::is_invocable_v<signature, expr_value_t<A>...>
-    auto
-    operator()(A &&...args) const noexcept {
-        OC_ERROR("Kernel invoke error");
-    }
-};
-
-template<typename T>
-Kernel(T &&) -> Kernel<detail::dsl_function_t<std::remove_cvref_t<T>>>;
-
-// A non-void Kernel is a raster entry point: its parameters are shader inputs
-// and its returned value is the shader output.  The AST/codegen implementation
-// is staged for the future raster backend; compute kernels keep the void
-// specialization above.
+// The single Ocarina entry-point kind. A Kernel describes one shader body: its
+// parameters are the entry inputs, and a non-void return value is the entry
+// output. Which Slang stage the body becomes -- compute, raytracing, a unified
+// raster pass, or one side of a vertex/fragment pair -- is a code-generation
+// decision (AstToSlangSource::generate / generate_raster_pipeline). Building the
+// AST never needs it: position(), target() and shared() create their nodes
+// directly, and the emitter validates that the chosen stage accepts them.
 template<typename Ret, typename... Args>
-requires(!std::is_same_v<Ret, void>)
 class Kernel<Ret(Args...)> : public FuncWrapper {
 private:
     using signature = canonical_signature_t<Ret(Args...)>;
@@ -379,14 +363,18 @@ public:
     Kernel() = default;
     template<typename Func>
     Kernel(Func &&func) noexcept
-        : FuncWrapper(std::move(Function::define_raster_kernel([&] {
-              decltype(auto) ret = detail::create_inputs<Args...>(
-                  OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
-              static_assert(is_var_v<decltype(ret)>,
-                            "A non-void Ocarina Kernel must return a Var<T> "
-                            "(for example Float4 or Var<Vector<float, 4>>).");
-              ret.set_var_class(VarClass::OUTPUT);
-              Function::current()->return_(ret.expression());
+        : FuncWrapper(std::move(Function::define_kernel([&] {
+              if constexpr (std::is_void_v<Ret>) {
+                  detail::create_inputs<Args...>(OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
+                  Function::current()->return_(nullptr);
+              } else {
+                  decltype(auto) ret = detail::create_inputs<Args...>(
+                      OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
+                  static_assert(is_var_v<decltype(ret)>,
+                                "A non-void Ocarina Kernel must return a Var<T> "
+                                "(for example Float4 or Var<Vector<float, 4>>).");
+                  Function::current()->return_(ret.expression());
+              }
               clear_global_vars();
           }))) {}
 
@@ -397,84 +385,7 @@ public:
     }
 };
 
-template<typename Sig>
-class VertexShader {
-    static_assert(always_false_v<Sig>, "VertexShader requires a function signature");
-};
-
-// Vertex shader entry point. SV_Position is written with position() = ...;
-// a non-void return value is the non-SV varying passed to the fragment stage.
-template<typename Ret, typename... Args>
-class VertexShader<Ret(Args...)> : public FuncWrapper {
-private:
-    using signature = canonical_signature_t<Ret(Args...)>;
-
-public:
-    VertexShader() = default;
-    template<typename Func>
-    VertexShader(Func &&func) noexcept
-        : FuncWrapper(std::move(Function::define_vertex_shader([&] {
-              if constexpr (std::is_void_v<Ret>) {
-                  detail::create_inputs<Args...>(OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
-                  Function::current()->return_(nullptr);
-              } else {
-                  decltype(auto) ret = detail::create_inputs<Args...>(
-                      OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
-                  static_assert(is_var_v<decltype(ret)>,
-                                "A VertexShader return value must be a Var<T> varying");
-                  Function::current()->return_(ret.expression());
-              }
-              clear_global_vars();
-          }))) {}
-
-    template<typename... A>
-    requires std::is_invocable_v<signature, expr_value_t<A>...>
-    auto operator()(A &&...args) const noexcept {
-        OC_ERROR("VertexShader invoke error");
-    }
-};
-
 template<typename T>
-VertexShader(T &&) -> VertexShader<detail::dsl_function_t<std::remove_cvref_t<T>>>;
-
-template<typename Sig>
-class FragmentShader {
-    static_assert(always_false_v<Sig>, "FragmentShader requires a function signature");
-};
-
-// Fragment shader entry point. SV_Target writes use target()/target(index).
-// A non-void return value is treated as legacy SV_Target0.
-template<typename Ret, typename... Args>
-class FragmentShader<Ret(Args...)> : public FuncWrapper {
-private:
-    using signature = canonical_signature_t<Ret(Args...)>;
-
-public:
-    FragmentShader() = default;
-    template<typename Func>
-    FragmentShader(Func &&func) noexcept
-        : FuncWrapper(std::move(Function::define_fragment_shader([&] {
-              if constexpr (std::is_void_v<Ret>) {
-                  detail::create_inputs<Args...>(OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
-                  Function::current()->return_(nullptr);
-              } else {
-                  decltype(auto) ret = detail::create_inputs<Args...>(
-                      OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
-                  static_assert(is_var_v<decltype(ret)>,
-                                "A FragmentShader return value must be a Var<T> color");
-                  Function::current()->return_(ret.expression());
-              }
-              clear_global_vars();
-          }))) {}
-
-    template<typename... A>
-    requires std::is_invocable_v<signature, expr_value_t<A>...>
-    auto operator()(A &&...args) const noexcept {
-        OC_ERROR("FragmentShader invoke error");
-    }
-};
-
-template<typename T>
-FragmentShader(T &&) -> FragmentShader<detail::dsl_function_t<std::remove_cvref_t<T>>>;
+Kernel(T &&) -> Kernel<detail::dsl_function_t<std::remove_cvref_t<T>>>;
 
 }// namespace ocarina

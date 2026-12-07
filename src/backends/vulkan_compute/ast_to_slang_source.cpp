@@ -220,13 +220,17 @@ constexpr std::array<SlangScalarName, 12> slang_scalar_names{{
 
 EmittedSlangSource AstToSlangSource::generate(const Function &function, const ShaderCompilationContext &context,
                                               bool obfuscation, bool supports_warp32) noexcept {
-    OC_ERROR_IF(function.is_vertex_stage() || function.is_fragment_stage(),
+    // A body that writes position() is the vertex side of a pair; only
+    // generate_raster_pipeline() knows how to emit it.
+    OC_ERROR_IF(function.has_position_output(),
                 "Use generate_raster_pipeline() for vertex/fragment shader pairs");
     // AST and type hashes are memoized lazily. Different compiler/device
     // instances can share the same function graph and interned types.
     static std::mutex emission_mutex;
     std::lock_guard lock(emission_mutex);
     AstToSlangSource emitter{context, obfuscation, supports_warp32};
+    emitter.entry_function_ = &function;
+    emitter.entry_kind_ = function.has_raster_interface() ? EntryKind::RASTER_SINGLE : EntryKind::COMPUTE;
     auto requirements = analyze_function_requirements(function);
     OC_ERROR_IF(requirements.uses_trace && context.execution_mode == ShaderExecutionMode::Compute,
                 "Slang compute program contains trace operations");
@@ -241,8 +245,8 @@ EmittedSlangSource AstToSlangSource::generate(const Function &function, const Sh
 EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
     bool obfuscation, bool supports_warp32) noexcept {
-    OC_ERROR_IF(!vertex.is_vertex_stage() || !fragment.is_fragment_stage(),
-                "A raster pipeline requires a VertexShader followed by a FragmentShader");
+    // The caller chooses which body is the vertex stage and which is the
+    // fragment stage; the AST only has to satisfy the stage's interface.
     const auto fragment_inputs = fragment.input_vars();
     const Variable *vertex_position = nullptr;
     for (const Variable &output : vertex.semantic_outputs()) {
@@ -309,19 +313,24 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
 
     static std::mutex emission_mutex;
     std::lock_guard lock(emission_mutex);
-    auto emit_stage = [&](const Function &function, RasterPipelineStage stage) {
+    // Stage is no longer part of the AST hash, so give each side of the pair its
+    // own extension hash to keep the two shader identities distinct.
+    constexpr uint64_t vertex_stage_hash = 0x1ull;
+    constexpr uint64_t fragment_stage_hash = 0x2ull;
+    auto emit_stage = [&](const Function &function, EntryKind kind, uint64_t stage_hash) {
         AstToSlangSource emitter{context, obfuscation, supports_warp32};
-        emitter.raster_pipeline_stage_ = stage;
+        emitter.entry_kind_ = kind;
+        emitter.entry_function_ = &function;
         emitter.raster_pipeline_uniforms_ = &uniforms;
         auto requirements = analyze_function_requirements(function);
         OC_ERROR_IF(requirements.uses_trace, "Raster pipeline shaders cannot use trace operations");
         emitter.reachable_functions_ = std::move(requirements.reachable_functions);
         emitter.emit(function);
-        return EmittedSlangSource{string(emitter.scratch().view()), function.func_name(),
+        return EmittedSlangSource{string(emitter.scratch().view()), function.func_name(stage_hash),
                                   emitter.requires_half_rte_};
     };
-    return {emit_stage(vertex, RasterPipelineStage::VERTEX),
-            emit_stage(fragment, RasterPipelineStage::FRAGMENT)};
+    return {emit_stage(vertex, EntryKind::RASTER_VERTEX, vertex_stage_hash),
+            emit_stage(fragment, EntryKind::RASTER_FRAGMENT, fragment_stage_hash)};
 }
 
 void AstToSlangSource::emit(const Function &function) noexcept {
@@ -744,6 +753,14 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
 void AstToSlangSource::_emit_statements(span<const Statement *const> statements) noexcept {
     for (const Statement *stmt : statements) {
         if (!_should_emit_statement(stmt)) continue;
+        // Every void entry point ends with an explicit `return;` node. A raster
+        // entry turns it into `return oc_output;`; a compute entry needs no
+        // statement at all, so drop it here.
+        if (stmt->tag() == Statement::Tag::RETURN &&
+            static_cast<const ReturnStmt *>(stmt)->expression() == nullptr &&
+            !is_raster_entry(current_function())) {
+            continue;
+        }
         const Expression *expr = nullptr;
         switch (stmt->tag()) {
             case Statement::Tag::EXPR: expr = static_cast<const ExprStmt *>(stmt)->expression(); break;
@@ -1238,7 +1255,7 @@ void AstToSlangSource::visit(const AssignStmt *stmt) noexcept {
 }
 
 void AstToSlangSource::visit(const ReturnStmt *stmt) noexcept {
-    if (!current_function().is_raster()) {
+    if (!is_raster_entry(current_function())) {
         AstToCppSource::visit(stmt);
         return;
     }
@@ -1772,7 +1789,8 @@ void AstToSlangSource::_emit_function_body(const Function &f) noexcept {
         AstToCppSource::_emit_function(f);
         return;
     }
-    if (f.is_raster()) {
+    if (is_raster_entry(f)) {
+        OC_ERROR_IF(!f.shared_vars().empty(), "Raster entry points cannot use shared()");
         if (is_pipeline_vertex() || is_pipeline_fragment()) {
             _emit_raster_pipeline_interfaces(f);
             current_scratch() << (is_pipeline_vertex() ? "[shader(\"vertex\")]" : "[shader(\"fragment\")]");
@@ -1795,6 +1813,10 @@ void AstToSlangSource::_emit_function_body(const Function &f) noexcept {
         _emit_newline();
         return;
     }
+    // Compute and raytracing entries have no uniform block in their ABI.
+    OC_ERROR_IF(!f.uniform_vars().empty(),
+                "Compute entry point reads a variable declared outside the kernel; only raster "
+                "entry points bind those as uniforms, so pass the value as a kernel argument");
     _emit_kernel_params(f);
     for (const auto &var : f.shared_vars()) {
         current_scratch() << "groupshared ";
@@ -1822,7 +1844,7 @@ void AstToSlangSource::_emit_function_body(const Function &f) noexcept {
 
 void AstToSlangSource::_emit_arguments(const Function &f) noexcept {
     current_scratch() << "(";
-    if (f.is_raster()) {
+    if (is_raster_entry(f)) {
         if (is_pipeline_vertex()) {
             if (!f.input_vars().empty()) current_scratch() << "OcarinaVertexInput oc_input";
         } else if (is_pipeline_fragment()) {
@@ -2081,7 +2103,7 @@ void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
 }
 
 void AstToSlangSource::_emit_builtin_vars_define(const Function &f) noexcept {
-    if (f.is_raster()) {
+    if (is_raster_entry(f)) {
         _emit_raster_locals(f);
         return;
     }
