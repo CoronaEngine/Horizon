@@ -551,6 +551,11 @@ const MemberExpr *Function::member(const Type *type, const Expression *obj, int 
 const CallExpr *Function::call(const Type *type, SP<const Function> func,
                                ocarina::list<const Expression *> args) noexcept {
     const Function *ptr = add_used_function(func);
+    // Callables may call into external shader libraries; the entry point that
+    // links them is the one that must include those files.
+    for (const string &header : ptr->headers_) {
+        add_header(header);
+    }
     const Type *resolved = ptr->return_type() != nullptr ? ptr->return_type() : resolve_ast_type(type);
     return create_expression<CallExpr>(resolved, ptr, std::move(args));
 }
@@ -663,7 +668,18 @@ ScopeStmt *Function::scope() noexcept {
 }
 
 void Function::add_header(std::string_view fn) noexcept {
-    headers_.push_back(fn);
+    const auto existing = std::find_if(headers_.begin(), headers_.end(),
+                                       [&](const string &header) { return header == fn; });
+    if (existing == headers_.end()) {
+        headers_.emplace_back(fn);
+    }
+}
+
+const RefExpr *Function::external(const Type *type, string_view name) noexcept {
+    // The definition lives in the included file, so the emitter only prints the
+    // name: the variable never joins a scope and is never declared here.
+    Variable var = create_variable(type, Variable::Tag::LOCAL, string(name), "", VarClass::LOCAL);
+    return _ref(var);
 }
 
 IfStmt *Function::if_(const Expression *expr) noexcept {

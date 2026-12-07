@@ -1,0 +1,105 @@
+//
+// External shader libraries: a kernel calls functions and reads a variable that
+// live in separate GLSL/HLSL/Slang files. The stage must include each library
+// exactly once and emit the calls/names verbatim.
+//
+
+#include "ast/function.h"
+#include "backends/vulkan_compute/ast_to_slang_source.h"
+#include "dsl/dsl.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+using namespace ocarina;
+
+namespace {
+
+void check(bool condition, const char *message) {
+    if (!condition) {
+        std::cerr << "external shader: " << message << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+[[nodiscard]] bool contains(const string &source, const string &needle) {
+    return source.find(needle) != string::npos;
+}
+
+[[nodiscard]] size_t count(const string &source, const string &needle) {
+    size_t occurrences = 0u;
+    for (auto pos = source.find(needle); pos != string::npos; pos = source.find(needle, pos + needle.size())) {
+        ++occurrences;
+    }
+    return occurrences;
+}
+
+void write_file(const std::filesystem::path &path, const std::string &text) {
+    std::ofstream file{path};
+    check(static_cast<bool>(file), "cannot create the temporary shader file");
+    file << text;
+}
+
+}// namespace
+
+int main() {
+    // Temporary libraries next to each other so the test is self-contained.
+    const auto directory = std::filesystem::temp_directory_path() / "ocarina_external_shader_test";
+    std::filesystem::create_directories(directory);
+    const auto hlsl_path = (directory / "lighting.hlsl").generic_string();
+    const auto glsl_path = (directory / "tint.glsl").generic_string();
+    write_file(hlsl_path, R"(
+static const float3 gGain = float3(0.5f, 0.75f, 1.0f);
+float3 shadeAlbedo(float3 albedo, float3 normal) {
+    return albedo * saturate(dot(normal, float3(0.0f, 0.0f, 1.0f)));
+}
+)");
+    write_file(glsl_path, R"(
+#version 450
+vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
+)");
+
+    ExternalShader lighting{hlsl_path};
+    ExternalShader tinting{glsl_path};
+    check(lighting.path() == hlsl_path, "the include path must be the resolved absolute file");
+    check(tinting.path() == glsl_path, "the GLSL library path was not resolved");
+
+    auto shade = lighting.function<Float3(Float3, Float3)>("shadeAlbedo");
+    auto tint_function = tinting.function<Float3(Float2)>("tint");
+    auto gain = lighting.variable<Float3>("gGain");
+
+    Kernel kernel = [&](Float2 uv) -> Float4 {
+        // The same library is used twice: the stage must include it once.
+        Float3 albedo = tint_function(uv) * tint_function(uv);
+        Float3 lit = shade(albedo, make_float3(0.f, 0.f, 1.f)) * gain.get();
+        return make_float4(lit, 1.f);
+    };
+
+    const ShaderCompilationContext context{{}, ShaderExecutionMode::Compute, "external-shader-test"};
+    // Native shader sources cannot be validated by the AST checks, so the
+    // backend only accepts them on devices with a known warp32 contract.
+    const auto emitted = AstToSlangSource::generate(*kernel.function(), context, false, true);
+    check(!emitted.source.empty(), "code generation returned no source");
+
+    const string hlsl_include = "#include \"" + hlsl_path + "\"";
+    const string glsl_include = "#include \"" + glsl_path + "\"";
+    check(contains(emitted.source, hlsl_include), "the HLSL library is missing from the stage");
+    check(contains(emitted.source, glsl_include), "the GLSL library is missing from the stage");
+    check(count(emitted.source, hlsl_include) == 1u, "the HLSL library was included more than once");
+    check(count(emitted.source, glsl_include) == 1u, "the GLSL library was included more than once");
+
+    check(contains(emitted.source, "shadeAlbedo("), "the external function call is missing");
+    check(contains(emitted.source, "tint("), "the GLSL function call is missing");
+    check(contains(emitted.source, "gGain"), "the external variable reference is missing");
+    check(!contains(emitted.source, "float3 gGain"), "the external variable must not be declared by the stage");
+
+    // Library validation happens when the library is created and reports through
+    // OC_ERROR, which terminates the process, so it is not exercised here.
+
+    std::filesystem::remove_all(directory);
+    std::cout << emitted.source << std::endl;
+    return EXIT_SUCCESS;
+}
