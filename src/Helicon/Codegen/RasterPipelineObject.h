@@ -23,10 +23,6 @@ namespace EmbeddedShader
         static_assert(Stage == ShaderStage::VertexShader || Stage == ShaderStage::FragmentShader);
         const ShaderCodeModule* const module{};
 
-        // Accept a module compiled at run time, for example from Ocarina-
-        // generated Slang source instead of a generated stage header.
-        explicit RasterEntry(const ShaderCodeModule& shaderModule) : module(&shaderModule) {}
-
         template<class Tag> requires requires {
             requires Tag::shaderStage == Stage;
             { Tag::shaderModule } -> std::same_as<const ShaderCodeModule&>;
