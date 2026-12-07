@@ -23,6 +23,7 @@ public:
         SHADER,
         MESH,
         ACCEL,
+        RASTER_PIPELINE,
     };
 
 protected:

@@ -49,6 +49,7 @@ public:
     void visit(const TLASUpdateCommand *cmd)         noexcept override;
     void visit(const SynchronizeCommand *cmd)        noexcept override;
     void visit(const ShaderDispatchCommand *cmd)     noexcept override;
+    void visit(const RasterDrawCommand *cmd)         noexcept override;
     void visit(const HostFunctionCommand *cmd)       noexcept override;
     void visit(const NativeCallbackCommand *cmd)     noexcept override;
 };

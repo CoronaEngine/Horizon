@@ -531,4 +531,58 @@ VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, u
     return program;
 }
 
+VkShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vertex,
+                                                            const Function &fragment,
+                                                            const ShaderCompilationContext &context) const noexcept {
+    switch_profile::Scope profile{"SlangShaderCompiler::compile_raster_program", "slang"};
+    std::lock_guard lock(compile_mutex_);
+    auto *session = session_for(ShaderExecutionMode::Compute);
+    auto emitted = AstToSlangSource::generate_raster_pipeline(
+        vertex, fragment, context, Env::code_obfuscation(), device_->supports_warp32());
+    OC_ERROR_IF(emitted.vertex.source.empty() || emitted.fragment.source.empty(),
+                "Raster Slang source generation failed for ", context.description);
+
+    constexpr Stage raster_stages[] = {
+        {VK_SHADER_STAGE_VERTEX_BIT, "vertex", "main"},
+        {VK_SHADER_STAGE_FRAGMENT_BIT, "fragment", "main"},
+    };
+    const string *bodies[] = {&emitted.vertex.source, &emitted.fragment.source};
+
+    const auto cache_dir = device_->context()->cache_directory() / "slang_cache";
+    fs::create_directories(cache_dir);
+    VkShaderProgram program{ShaderExecutionMode::Compute, {}};
+    Slang::ComPtr<slang::IModule> module;
+    for (size_t index = 0u; index < 2u; ++index) {
+        // The emitted body expects the device builtins, exactly like compute.
+        // Raster stages never trace, so the dispatch feature macros stay off.
+        const string source = "#define OC_RAY_QUERY 0\n#define OC_RAY_PIPELINE 0\n"
+                              "#define OC_PRIMITIVE_CULLING 0\n"
+                              "#include \"slang_device_resource.slang\"\n"
+                              "#include \"slang_device_math.slang\"\n" +
+                              *bodies[index];
+        const string name = ocarina::format(
+            "ocarina_raster_{}_{}_{:x}", context.description,
+            index == 0u ? "vert" : "frag",
+            hash64(source, string_view(global_session_->getBuildTagString())));
+        const auto path = cache_dir / (name + ".spv");
+        const auto diagnostic = cache_dir / (name + ".slang");
+        if (!fs::exists(diagnostic)) write_cache_file(diagnostic, source.data(), source.size());
+        auto spirv = read_spirv(path);
+        if (spirv.empty()) {
+            OC_INFO_FORMAT("raster shader SPIR-V cache miss: {}.spv", name);
+            Slang::ComPtr<slang::IBlob> diagnostics;
+            module.attach(session->loadModuleFromSourceString(name.c_str(), nullptr, source.c_str(),
+                                                             diagnostics.writeRef()));
+            report_diagnostics(diagnostics.get());
+            OC_ERROR_IF(!module, "Slang raster source failed for ", diagnostic.string());
+            spirv = compile_entry(session, module.get(), raster_stages[index]);
+            write_cache_file(path, spirv.data(), spirv.size() * sizeof(uint32_t));
+        } else {
+            OC_INFO_FORMAT("raster shader SPIR-V cache hit: {}.spv", name);
+        }
+        program.modules.push_back({raster_stages[index].stage, raster_stages[index].entry, std::move(spirv)});
+    }
+    return program;
+}
+
 }// namespace ocarina

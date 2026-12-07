@@ -1,77 +1,230 @@
 //
-// Ocarina rasterization code-generation example.
+// Ocarina rasterization example.
 //
-// This example builds a vertex/fragment raster pipeline in the DSL and emits
-// both Slang stages. It does not create a pipeline or render anything.
+// Builds a vertex/fragment raster pipeline in the Ocarina C++ DSL, renders a
+// rotating cube through the Ocarina RHI (src/rhi) and presents the result with
+// the same plumbing as the Baseline Ocarina example: the frame is read back from
+// the RHI render target and handed to HardwareDisplayer.
+//
+// The Ocarina RHI is compute-first, so the raster backend lives next to it
+// (rhi/raster_pipeline.h + backends/vulkan_compute/vk_raster_pipeline.cpp):
+// a raster pipeline owns a graphics pipeline and a render pass, and a draw
+// command renders into a Texture2D created as a render target.
 //
 
-#include "backends/vulkan_compute/ast_to_slang_source.h"
+#include "Horizon.h"
+#include "core/image/image.h"
 #include "dsl/dsl.h"
+#include "rhi/context.h"
+#include "rhi/raster_pipeline.h"
 
+#include <GLFW/glfw3.h>
+#if defined(_WIN32)
+#define GLFW_EXPOSE_NATIVE_WIN32
+#endif
+#include <GLFW/glfw3native.h>
+
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <format>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
-bool write_source(const std::filesystem::path &path, const ocarina::string &source) {
-    std::ofstream file{path};
-    if (!file) {
-        std::cerr << "Ocarina rasterization example: cannot write " << path << '\n';
-        return false;
+constexpr int kWidth = 800;
+constexpr int kHeight = 600;
+constexpr uint32_t kIndexCount = 36u;
+
+// Vertex record consumed by the generated vertex stage, in declaration order:
+// float3 position, then float2 uv. The stride must match RasterPipelineDesc.
+struct Vertex {
+    float position[3];
+    float uv[2];
+};
+
+constexpr std::array<std::array<float, 3>, 8> kCubeCorners{{
+    {{-1.f, -1.f, -1.f}}, {{1.f, -1.f, -1.f}}, {{1.f, 1.f, -1.f}}, {{-1.f, 1.f, -1.f}},
+    {{-1.f, -1.f, 1.f}},  {{1.f, -1.f, 1.f}},  {{1.f, 1.f, 1.f}},  {{-1.f, 1.f, 1.f}},
+}};
+
+// Four corners per face; uv.x carries the face index so the fragment stage can
+// tint every face differently.
+constexpr std::array<std::array<int, 4>, 6> kCubeFaces{{
+    {{0, 3, 2, 1}}, // -z
+    {{4, 5, 6, 7}}, // +z
+    {{0, 1, 5, 4}}, // -y
+    {{3, 7, 6, 2}}, // +y
+    {{0, 4, 7, 3}}, // -x
+    {{5, 1, 2, 6}}, // +x
+}};
+
+std::array<Vertex, 24> cube_vertices() {
+    std::array<Vertex, 24> vertices{};
+    size_t cursor = 0u;
+    for (size_t face = 0u; face < kCubeFaces.size(); ++face) {
+        const float tint = static_cast<float>(face) * 0.18f;
+        const std::array<float, 4> corner_v{0.f, 0.f, 1.f, 1.f};
+        for (size_t corner = 0u; corner < 4u; ++corner) {
+            const auto &position = kCubeCorners[kCubeFaces[face][corner]];
+            vertices[cursor++] = Vertex{{position[0], position[1], position[2]},
+                                        {tint, corner_v[corner]}};
+        }
     }
-    file << source;
-    std::cout << "Wrote " << std::filesystem::absolute(path) << '\n';
-    return true;
+    return vertices;
 }
 
-}// namespace
+std::array<uint32_t, 36> cube_indices() {
+    std::array<uint32_t, 36> indices{};
+    size_t cursor = 0u;
+    for (size_t face = 0u; face < kCubeFaces.size(); ++face) {
+        const auto base = static_cast<uint32_t>(face * 4u);
+        for (const uint32_t offset : {0u, 1u, 2u, 0u, 2u, 3u}) {
+            indices[cursor++] = base + offset;
+        }
+    }
+    return indices;
+}
+
+// Rotate about y then x so the cube visibly tumbles. Scaling here keeps the
+// rotated corners inside the clip volume: the vertex stage maps the unit range
+// straight onto clip space because this example carries no per-frame uniforms.
+std::array<Vertex, 24> rotate_cube(const std::array<Vertex, 24> &source, float seconds) {
+    constexpr float scale = 0.4f;
+    const float yaw = seconds * 0.9f;
+    const float pitch = seconds * 0.55f;
+    const float cy = std::cos(yaw), sy = std::sin(yaw);
+    const float cx = std::cos(pitch), sx = std::sin(pitch);
+    std::array<Vertex, 24> rotated = source;
+    for (Vertex &vertex : rotated) {
+        const float x = vertex.position[0];
+        const float y = vertex.position[1];
+        const float z = vertex.position[2];
+        const float yawed_x = cy * x + sy * z;
+        const float yawed_z = -sy * x + cy * z;
+        vertex.position[0] = scale * yawed_x;
+        vertex.position[1] = scale * (cx * y - sx * yawed_z);
+        vertex.position[2] = scale * (sx * y + cx * yawed_z);
+    }
+    return rotated;
+}
+
+} // namespace
 
 int main(int argc, char **argv) {
     using namespace ocarina;
 
-    // These are declared outside the kernels, so they become uniforms.
-    // The names are generated automatically (uniform0, uniform1, ...).
-    Float4 vertex_tint;
-    Float4 fragment_tint;
-
-    // Both stages are plain Kernels: the body only describes the computation.
-    // Which stage it becomes is decided by generate_raster_pipeline() below.
-    //
-    // Vertex stage: position() writes SV_Position; the return value is the
-    // non-SV varying passed to the fragment stage.
-    Kernel vertex = [&](Float3 pos) -> Float2 {
-        position() = make_float4(pos.x, pos.y, pos.z, 1.f) * vertex_tint;
-        return make_float2(pos.x, pos.y);
-    };
-
-    // Fragment stage: target() writes SV_Target0, target(1) writes SV_Target1.
-    Kernel fragment = [&](Float2 uv) {
-        Float4 color = make_float4(uv.x, uv.y, 1.f, 1.f) * fragment_tint;
-        target() = color;
-        target(1) = make_float4(1.f - color.x, 1.f - color.y, 1.f - color.z, 1.f);
-    };
-
-    const ShaderCompilationContext context{{}, ShaderExecutionMode::Compute,
-                                           "ocarina-rasterization-example"};
-    const auto emitted = AstToSlangSource::generate_raster_pipeline(
-        *vertex.function(), *fragment.function(), context, false, false);
-    if (emitted.vertex.source.empty() || emitted.fragment.source.empty()) {
-        std::cerr << "Ocarina rasterization example: code generation returned no source\n";
+    if (!glfwInit()) {
+        std::cerr << "Ocarina rasterization example: GLFW initialization failed\n";
+        return 1;
+    }
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    GLFWwindow *window = glfwCreateWindow(kWidth, kHeight, "ocarina_rasterization", nullptr, nullptr);
+    if (window == nullptr) {
+        std::cerr << "Ocarina rasterization example: cannot create a window\n";
+        glfwTerminate();
         return 1;
     }
 
-    std::cout << "===== Vertex Shader =====\n" << emitted.vertex.source << '\n';
-    std::cout << "===== Fragment Shader =====\n" << emitted.fragment.source << '\n';
+    // Presentation, exactly like Baseline Ocarina: an sRGB image fed from the
+    // frame the RHI rendered, presented through HardwareDisplayer.
+    HardwareDisplayer display(glfwGetWin32Window(window));
+    HardwareImage frame_image{kWidth, kHeight, HardwareImage::Format::RGBA8_SRGB};
+    HardwareExecutor executor;
+    std::vector<uint8_t> pixels(static_cast<size_t>(kWidth) * kHeight * 4u);
 
-    const std::filesystem::path base =
-        argc > 1 ? std::filesystem::path{argv[1]} : std::filesystem::path{"ocarina_rasterization"};
-    const std::filesystem::path vertex_path = base.string() + ".vert.slang";
-    const std::filesystem::path fragment_path = base.string() + ".frag.slang";
-    if (!write_source(vertex_path, emitted.vertex.source)
-        || !write_source(fragment_path, emitted.fragment.source)) {
+    try {
+        Device device = RHIContext::instance().create_device();
+        Stream stream = device.create_stream();
+
+        // Both stages are plain Kernels. position() writes SV_Position and the
+        // returned value is the varying handed to the fragment stage.
+        Kernel vertex = [&](Float3 pos, Float2 uv) -> Float2 {
+            // The CPU already rotated and scaled the cube. Vulkan clip space
+            // keeps 0 <= z <= w, so remap the unit depth range instead of
+            // passing it on.
+            position() = make_float4(pos.x, pos.y, pos.z * 0.5f + 0.5f, 1.f);
+            return uv;
+        };
+        Kernel fragment = [&](Float2 uv) {
+            target() = make_float4(uv.x, uv.y, 1.f - uv.x, 1.f);
+        };
+
+        ocarina::RasterPipelineDesc desc;
+        desc.vertex_stride = sizeof(Vertex);
+        desc.vertex_attributes = {
+            {0u, static_cast<uint32_t>(offsetof(Vertex, position)), ocarina::VertexFormat::FLOAT3},
+            {1u, static_cast<uint32_t>(offsetof(Vertex, uv)), ocarina::VertexFormat::FLOAT2},
+        };
+        ocarina::RasterPipeline pipeline =
+            ocarina::create_raster_pipeline(device, vertex, fragment, desc, "ocarina_rasterization");
+
+        Texture2D color = device.create_render_target(make_uint2(kWidth, kHeight), PixelStorage::BYTE4,
+                                                      TextureUsageFlags::RenderTarget, "raster_color");
+        Texture2D depth = device.create_render_target(make_uint2(kWidth, kHeight), PixelStorage::D32F,
+                                                      TextureUsageFlags::DepthStencil, "raster_depth");
+
+        const auto source_vertices = cube_vertices();
+        const auto indices = cube_indices();
+        Buffer<Vertex> vertex_buffer = device.create_buffer<Vertex>(source_vertices.size(), "cube_vertices");
+        Buffer<uint32_t> index_buffer = device.create_buffer<uint32_t>(indices.size(), "cube_indices");
+        stream << vertex_buffer.upload(source_vertices.data())
+               << index_buffer.upload(indices.data())
+               << commit();
+
+        // OCARINA_RASTER_SNAPSHOT=<file.png> renders a few frames, saves the
+        // colour target and exits, which makes the example verifiable without
+        // an interactive desktop.
+        const char *snapshot_env = std::getenv("OCARINA_RASTER_SNAPSHOT");
+        const std::string snapshot_path = snapshot_env != nullptr ? snapshot_env : std::string{};
+        uint32_t frames = 0u;
+
+        double previous = glfwGetTime();
+        while (!glfwWindowShouldClose(window)) {
+            glfwPollEvents();
+
+            const double now = glfwGetTime();
+            const double elapsed = now - previous;
+            previous = now;
+            const auto title = std::format("ocarina_rasterization | {:.1f} FPS | {:.2f} ms",
+                                           1.0 / elapsed, elapsed * 1000.0);
+            glfwSetWindowTitle(window, title.c_str());
+
+            // Snapshots use a fixed pose so two runs are comparable.
+            const float animation_time = snapshot_path.empty() ? static_cast<float>(now) : 1.f;
+            const auto vertices = rotate_cube(source_vertices, animation_time);
+
+            // Draw, then read the colour target back for presentation.
+            stream << vertex_buffer.upload(vertices.data())
+                   << pipeline.draw(color, depth, vertex_buffer.handle(), index_buffer.handle(), kIndexCount)
+                   << color.download_sync(pixels.data())
+                   << commit();
+
+            executor << frame_image.copyFrom(pixels.data()) << display(frame_image);
+            executor.commit();
+
+            if (!snapshot_path.empty() && ++frames >= 5u) {
+                Image::save_image(snapshot_path, PixelStorage::BYTE4,
+                                  make_uint2(kWidth, kHeight), pixels.data());
+                std::cout << "Wrote " << snapshot_path << '\n';
+                break;
+            }
+        }
+        stream << commit();
+    } catch (const std::exception &error) {
+        std::cerr << "Ocarina rasterization example: " << error.what() << '\n';
+        glfwDestroyWindow(window);
+        glfwTerminate();
         return 1;
     }
+
+    glfwDestroyWindow(window);
+    glfwTerminate();
     return 0;
 }

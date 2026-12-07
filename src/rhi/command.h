@@ -31,7 +31,8 @@ namespace ocarina {
         BLASBuildCommand,         \
         TLASBuildCommand,         \
         TLASUpdateCommand,        \
-        ShaderDispatchCommand
+        ShaderDispatchCommand,    \
+        RasterDrawCommand
 
 /// forward declare
 #define OC_MAKE_CMD_FWD_DECL(CMD) class CMD;
@@ -414,8 +415,44 @@ public:
     OC_MAKE_CMD_COMMON_FUNC(ShaderDispatchCommand)
 };
 
-class OC_RHI_API HostFunctionCommand : public Command {
+// One indexed raster draw into a colour target (and optional depth target).
+// Handles are RHI implementation handles: the pipeline is a RasterPipeline
+// handle, the targets are Texture2D handles, and the geometry buffers are their
+// device addresses (Buffer::handle()).
+class OC_RHI_API RasterDrawCommand final : public Command {
 private:
+    handle_ty pipeline_{};
+    handle_ty color_{};
+    handle_ty depth_{};
+    handle_ty vertices_{};
+    handle_ty indices_{};
+    uint32_t index_count_{};
+    bool index_32bit_{};
+    bool clear_{};
+
+public:
+    RasterDrawCommand(handle_ty pipeline, handle_ty color, handle_ty depth,
+                      handle_ty vertices, handle_ty indices, uint32_t index_count,
+                      bool index_32bit, bool clear, bool async = true)
+        : Command(async),
+          pipeline_(pipeline), color_(color), depth_(depth),
+          vertices_(vertices), indices_(indices),
+          index_count_(index_count), index_32bit_(index_32bit), clear_(clear) {}
+
+    [[nodiscard]] handle_ty pipeline() const noexcept { return pipeline_; }
+    [[nodiscard]] handle_ty color() const noexcept { return color_; }
+    [[nodiscard]] handle_ty depth() const noexcept { return depth_; }
+    [[nodiscard]] handle_ty vertices() const noexcept { return vertices_; }
+    [[nodiscard]] handle_ty indices() const noexcept { return indices_; }
+    [[nodiscard]] uint32_t index_count() const noexcept { return index_count_; }
+    [[nodiscard]] bool index_32bit() const noexcept { return index_32bit_; }
+    // Clear the targets at the start of this draw, otherwise load their
+    // current contents.
+    [[nodiscard]] bool clear() const noexcept { return clear_; }
+    OC_MAKE_CMD_COMMON_FUNC(RasterDrawCommand)
+};
+
+class OC_RHI_API HostFunctionCommand : public Command {private:
     std::function<void()> function_;
     bool lifetime_hold_{};
 

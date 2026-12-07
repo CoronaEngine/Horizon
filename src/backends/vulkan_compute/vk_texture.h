@@ -31,6 +31,8 @@ protected:
     uint32_t sample_slot_{0u};
     uint32_t storage_slot_{0u};
     bool is_3d_{};
+    // Attachments that cannot be sampled (depth) skip descriptor registration.
+    bool registered_{true};
 
     explicit VkTexture(VulkanComputeDevice *device) : device_(device) {}
     VkTexture(VulkanComputeDevice *device, uint3 res, PixelStorage ps, uint level_num);
@@ -59,6 +61,9 @@ public:
 class VkTexture2D final : public VkTexture {
 public:
     VkTexture2D(VulkanComputeDevice *device, uint3 res, PixelStorage ps, uint level_num);
+    // Render-target variant: adds the attachment usage bits of `usage`.
+    VkTexture2D(VulkanComputeDevice *device, uint3 res, PixelStorage ps, uint level_num,
+                TextureUsageFlags usage);
     VkTexture2D(VulkanComputeDevice *device, uint external_handle); // interop
 };
 

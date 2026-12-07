@@ -123,6 +123,14 @@ public:
                                                          uint level_num, const string &desc) noexcept = 0;
         [[nodiscard]] virtual handle_ty create_texture2d(uint2 res, PixelStorage pixel_storage,
                                                          uint level_num, const string &desc) noexcept = 0;
+        // Render-target creation keeps the storage format but adds the backend
+        // usage flags the attachment needs (colour or depth/stencil).
+        [[nodiscard]] virtual handle_ty create_texture2d(uint2 res, PixelStorage pixel_storage,
+                                                         uint level_num, const string &desc,
+                                                         TextureUsageFlags usage) noexcept {
+            (void)usage;
+            return create_texture2d(res, pixel_storage, level_num, desc);
+        }
         [[nodiscard]] virtual handle_ty create_texture2d_from_external(uint handle, const string &desc) noexcept = 0;
         [[nodiscard]] virtual handle_ty create_texture3d(Image *image, const TextureViewCreation &texture_view) noexcept = 0;
         [[nodiscard]] virtual handle_ty create_texture2d(Image *image, const TextureViewCreation &texture_view) noexcept = 0;
@@ -143,6 +151,16 @@ public:
         }
         [[nodiscard]] virtual handle_ty create_shader_from_file(const std::string &file_name, ShaderType shader_type, const std::set<string> &options) noexcept = 0;
         virtual void destroy_shader(handle_ty handle) noexcept = 0;
+        // Raster pipeline: one vertex and one fragment entry point. Backends
+        // that cannot rasterize report that through this default.
+        [[nodiscard]] virtual handle_ty create_raster_pipeline(const Function &vertex, const Function &fragment,
+                                                               const RasterPipelineDesc &desc,
+                                                               const string &description) noexcept {
+            (void)vertex; (void)fragment; (void)desc; (void)description;
+            OC_NOT_IMPLEMENT_ERROR(create_raster_pipeline);
+            return InvalidUI64;
+        }
+        virtual void destroy_raster_pipeline(handle_ty) noexcept {}
         [[nodiscard]] virtual handle_ty create_accel(AccelUsageTag usage_tag) noexcept = 0;
         virtual void destroy_accel(handle_ty handle) noexcept = 0;
         [[nodiscard]] virtual handle_ty create_stream() noexcept = 0;
@@ -295,6 +313,11 @@ public:
     [[nodiscard]] Texture3D create_texture3d(uint3 res, PixelStorage storage, const string &desc = "") const noexcept;
     [[nodiscard]] Texture3D create_texture3d(uint2 res, PixelStorage storage, const string &desc = "") const noexcept;
     [[nodiscard]] Texture2D create_texture2d(uint2 res, PixelStorage storage, const string &desc = "") const noexcept;
+    // Texture usable as a raster attachment. `usage` adds RenderTarget or
+    // DepthStencil to the backend image usage flags.
+    [[nodiscard]] Texture2D create_render_target(uint2 res, PixelStorage storage,
+                                                 TextureUsageFlags usage,
+                                                 const string &desc = "") const noexcept;
     [[nodiscard]] Texture2D create_texture2d_from_external(uint external_handle, const string &desc = "") const noexcept;
     [[nodiscard]] Texture3D create_texture(Image *image_resource, const TextureViewCreation &texture_view) const noexcept;
     [[nodiscard]] Texture3D create_texture(Image *image_resource, const TextureViewCreation &texture_view, const string &desc = "") const noexcept;
