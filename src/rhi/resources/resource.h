@@ -24,6 +24,7 @@ public:
         MESH,
         ACCEL,
         RASTER_PIPELINE,
+        SWAPCHAIN,
     };
 
 protected:
