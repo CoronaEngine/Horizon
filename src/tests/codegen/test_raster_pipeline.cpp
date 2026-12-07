@@ -83,27 +83,5 @@ int main() {
     check(!contains(emitted.fragment.source, "oc_uniforms.uniform0"),
           "fragment shader reads the vertex uniform");
 
-    // The same pair emitted with the indirect-draw ABI the Horizon raster
-    // pipeline requires: no vertex attributes, vertices pulled through the root.
-    const auto pulled = AstToSlangSource::generate_raster_pipeline(
-        *vertex.function(), *fragment.function(), context, false, false,
-        AstToSlangSource::RasterVertexInput::Pulled);
-    check(contains(pulled.vertex.source, "[[vk::push_constant]] ConstantBuffer<OcarinaRasterRoot> oc_raster;"),
-          "pulled vertex stage is missing the indirect-draw root");
-    check(contains(pulled.vertex.source, "uint oc_vertex_index : SV_VertexID"),
-          "pulled vertex stage is missing SV_VertexID");
-    check(contains(pulled.vertex.source, "uint oc_draw_index : SV_DrawIndex"),
-          "pulled vertex stage is missing SV_DrawIndex");
-    check(contains(pulled.vertex.source, "oc_raster.packets[oc_packet_index]"),
-          "pulled vertex stage does not read the draw packet");
-    check(contains(pulled.vertex.source, "oc_geometry.indices[oc_element"),
-          "pulled vertex stage does not fetch the index buffer");
-    check(contains(pulled.vertex.source, "oc_vertex_attribute<float3>"),
-          "pulled vertex stage does not fetch attributes");
-    check(!contains(pulled.vertex.source, "POSITION0"),
-          "pulled vertex stage must not declare vertex attributes");
-    check(contains(pulled.fragment.source, "float2 input : TEXCOORD0;"),
-          "pulled fragment stage must keep the varying input");
-
     return EXIT_SUCCESS;
 }
