@@ -817,6 +817,12 @@ template<class VS, class FS>
 RasterPipeline<VS, FS>& RasterPipeline<VS, FS>::operator=(RasterPipeline&&) noexcept = default;
 
 template<class VS, class FS>
+void RasterPipeline<VS, FS>::setRenderTarget(uint32_t location, const HardwareImage& image)
+{
+    Impl::checked(impl_).backend->setRenderTarget(location, image);
+}
+
+template<class VS, class FS>
 HardwareExecutor::Command RasterPipeline<VS, FS>::operator()(
     const HardwareBuffer& vertices, const HardwareBuffer& indices, const HardwareBuffer& packets, uint32_t count,
     const HardwareBuffer& parameters, const HardwareImage& depth, std::optional<ScissorRect> scissor,
