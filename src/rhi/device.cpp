@@ -58,6 +58,11 @@ Texture2D Device::create_texture2d(ocarina::uint2 res, ocarina::PixelStorage sto
     return create<Texture2D>(res, storage, 1, desc);
 }
 
+Texture2D Device::create_render_target(ocarina::uint2 res, ocarina::PixelStorage storage,
+                                       TextureUsageFlags usage, const std::string &desc) const noexcept {
+    return create<Texture2D>(res, storage, 1, usage, desc);
+}
+
 Texture2D Device::create_texture2d_from_external(ocarina::uint external_handle,
     const string &desc) const noexcept {
     return create<Texture2D>(external_handle, desc);

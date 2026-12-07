@@ -48,7 +48,9 @@ enum struct PixelStorage : uint {
     SNORM4,
     // GPU sampled-only block formats. Existing enum values are storage ABI.
     BC7_UNORM,
-    BC7_SRGB
+    BC7_SRGB,
+    // Depth attachment storage. Never sampled by compute kernels.
+    D32F
 };
 
 enum struct ImageWrap : uint8_t {
@@ -112,6 +114,7 @@ OC_NDSC_INLINE size_t pixel_size(PixelStorage pixel_storage) noexcept {
         case PixelStorage::UNKNOWN:
         case PixelStorage::BC7_UNORM:
         case PixelStorage::BC7_SRGB: break;
+        case PixelStorage::D32F: return sizeof(float);
     }
     OC_ASSERT(0);
     return 0;

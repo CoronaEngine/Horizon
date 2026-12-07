@@ -28,6 +28,7 @@ VkFormat pixel_storage_to_vk_format(PixelStorage ps) noexcept {
         case PixelStorage::SNORM4:  return VK_FORMAT_R8G8B8A8_SNORM;
         case PixelStorage::BC7_UNORM: return VK_FORMAT_BC7_UNORM_BLOCK;
         case PixelStorage::BC7_SRGB:  return VK_FORMAT_BC7_SRGB_BLOCK;
+        case PixelStorage::D32F:      return VK_FORMAT_D32_SFLOAT;
         default:                    return VK_FORMAT_R8G8B8A8_UNORM;
     }
 }
@@ -52,6 +53,7 @@ uint32_t pixel_storage_bytes(PixelStorage ps) noexcept {
         case PixelStorage::SNORM4: return 4;
         case PixelStorage::BC7_UNORM:
         case PixelStorage::BC7_SRGB: return 16; // One 4x4 texel block.
+        case PixelStorage::D32F: return 4;
         default:                   return 4;
     }
 }
@@ -140,7 +142,7 @@ void VkTexture::register_descriptors(bool is_3d) noexcept {
 }
 
 VkTexture::~VkTexture() {
-    device_->release_texture_slot(sample_slot_, is_3d_);
+    if (registered_) device_->release_texture_slot(sample_slot_, is_3d_);
     if (uint_storage_view_ != VK_NULL_HANDLE)
         vkDestroyImageView(device_->logical_device(), uint_storage_view_, nullptr);
     device_->free_image(image_);
@@ -150,14 +152,31 @@ VkTexture::~VkTexture() {
 
 VkTexture2D::VkTexture2D(VulkanComputeDevice *device, uint3 res,
                          PixelStorage ps, uint level_num)
+    : VkTexture2D(device, res, ps, level_num, TextureUsageFlags::None) {
+}
+
+VkTexture2D::VkTexture2D(VulkanComputeDevice *device, uint3 res,
+                         PixelStorage ps, uint level_num,
+                         TextureUsageFlags usage_flags)
     : VkTexture(device, res, ps, level_num) {
+    const bool depth = (static_cast<uint32_t>(usage_flags) & static_cast<uint32_t>(TextureUsageFlags::DepthStencil)) != 0u;
     VkFormat fmt = pixel_storage_to_vk_format(ps);
     VkImageUsageFlags usage =
         VK_IMAGE_USAGE_SAMPLED_BIT |
         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (!is_block_compressed(ps)) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-    image_ = device_->allocate_image({res.x, res.y, 1u}, fmt, level_num, usage, "tex2d");
-    register_descriptors(false);
+    if (!is_block_compressed(ps) && !depth) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (static_cast<uint32_t>(usage_flags) & static_cast<uint32_t>(TextureUsageFlags::RenderTarget))
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (depth) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    image_ = device_->allocate_image({res.x, res.y, 1u}, fmt, level_num, usage, "tex2d", false,
+                                     depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+    if (depth) {
+        // Depth attachments cannot be sampled or written through the bindless
+        // tables, so they do not consume a descriptor slot.
+        registered_ = false;
+    } else {
+        register_descriptors(false);
+    }
 }
 
 VkTexture2D::VkTexture2D(VulkanComputeDevice *device, uint external_handle)
