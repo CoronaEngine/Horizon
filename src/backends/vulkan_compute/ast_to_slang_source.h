@@ -23,6 +23,19 @@ struct EmittedSlangPipeline {
 };
 
 class AstToSlangSource : public AstToCppSource {
+public:
+    // How the vertex stage obtains its inputs.
+    //   Attributes -- inputs arrive as vertex attributes (POSITION0, TEXCOORDn).
+    //   Pulled     -- inputs are read through the indirect-draw root push
+    //                 constants, which is what the Horizon raster pipeline
+    //                 requires: it issues vkCmdDrawIndirect with no vertex
+    //                 input bindings and hands the shader the draw packet,
+    //                 geometry table and vertex addresses.
+    enum class RasterVertexInput {
+        Attributes,
+        Pulled,
+    };
+
 private:
     // Entry ABI the emitter uses for the function it is currently generating.
     // The AST carries no stage: generate() emits one entry, and
@@ -38,9 +51,14 @@ private:
     unordered_set<const Function *> reachable_functions_;
     EntryKind entry_kind_{EntryKind::COMPUTE};
     const Function *entry_function_{nullptr};
+    RasterVertexInput vertex_input_{RasterVertexInput::Attributes};
     const vector<Variable> *raster_pipeline_uniforms_{nullptr};
     [[nodiscard]] bool native_pipeline() const noexcept {
         return context_.execution_mode == ShaderExecutionMode::RayTracingPipeline;
+    }
+    // True while emitting a vertex stage that pulls its own vertex data.
+    [[nodiscard]] bool pulls_vertices() const noexcept {
+        return is_pipeline_vertex() && vertex_input_ == RasterVertexInput::Pulled;
     }
     // True only while emitting the entry point that owns the raster ABI.
     [[nodiscard]] bool is_raster_entry(const Function &f) const noexcept {
@@ -138,7 +156,8 @@ public:
     // block containing the union of the uniforms used by either stage.
     [[nodiscard]] static EmittedSlangPipeline generate_raster_pipeline(
         const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
-        bool obfuscation, bool supports_warp32) noexcept;
+        bool obfuscation, bool supports_warp32,
+        RasterVertexInput vertex_input = RasterVertexInput::Attributes) noexcept;
 };
 
 }// namespace ocarina

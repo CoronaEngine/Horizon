@@ -1,9 +1,10 @@
 # Ocarina Rasterization Example
 
-This is a code-generation-only rasterization example. It builds a vertex and a
-fragment shader with the Ocarina C++ DSL, generates both Slang stages, and
-prints the sources. It does not create a raster pipeline, compile a shader, or
-render a frame.
+Builds a vertex/fragment raster pipeline in the Ocarina C++ DSL, emits both
+Slang stages, compiles them at run time and renders the result through the
+Horizon raster pipeline. Presentation uses the same RHI plumbing as the
+Baseline Ocarina example (`HardwareDisplayer`, `HardwareImage`,
+`HardwareExecutor`).
 
 ## Shaders
 
@@ -14,57 +15,78 @@ when Slang is generated — `generate_raster_pipeline()` treats its first argume
 as the vertex stage and its second argument as the fragment stage.
 
 ```cpp
-Float4 vertex_tint;   // uniform0, used by the vertex stage
-Float4 fragment_tint; // uniform1, used by the fragment stage
-
-Kernel vertex = [&](Float3 pos) -> Float2
+// Vertex stage: pulls pos/uv from the indirect-draw root, writes SV_Position
+// through position(), and returns the varying consumed by the fragment stage.
+Kernel vertex = [&](Float3 pos, Float2 uv) -> Float2
 {
-    // SV_Position is written through the semantic output function.
-    position() = make_float4(pos.x, pos.y, pos.z, 1.f) * vertex_tint;
-
-    // Non-SV output: this is the varying consumed by the fragment stage.
-    return make_float2(pos.x, pos.y);
+    position() = make_float4(pos.x, pos.y, pos.z * 0.5f + 0.5f, 1.f);
+    return uv;
 };
 
+// Fragment stage: target(index) writes SV_Target<index>.
 Kernel fragment = [&](Float2 uv)
 {
-    Float4 color = make_float4(uv.x, uv.y, 1.f, 1.f) * fragment_tint;
-
-    // SV_Target outputs are written through target(index).
-    target() = color;
-    target(1) = make_float4(1.f - color.x, 1.f - color.y, 1.f - color.z, 1.f);
+    target() = make_float4(uv.x, uv.y, 1.f - uv.x, 1.f);
 };
 ```
 
 The pipeline generator emits a matching pair:
 
-- Vertex input `pos` becomes `POSITION0`.
 - `position()` writes `SV_Position`.
 - The vertex return value is emitted as the non-SV `TEXCOORD0` varying.
 - The fragment parameter matches that `TEXCOORD0` input.
-- `target()` and `target(1)` become `SV_Target0` and `SV_Target1` (MRT).
-- Both shaders use the same `OcarinaUniforms` block. The block is the union of
-  the uniforms used by either stage, so it contains `uniform0` and `uniform1`
-  even though the vertex shader only reads `uniform0` and the fragment shader
-  only reads `uniform1`.
+- `target()` becomes `SV_Target0` (MRT uses `target(1)`, `target(2)`, ...).
+
+## Vertex ABI: pulled vertices
+
+`RasterPipelineVulkan` issues `vkCmdDrawIndirect` with an empty vertex input
+layout, so a vertex shader may not declare vertex attributes. Passing
+`AstToSlangSource::RasterVertexInput::Pulled` (the default is `Attributes`)
+generates the ABI the pipeline provides: the entry reads a 32-byte root push
+constant block holding the draw packet table, the geometry table and the
+per-draw parameter area, then fetches its vertex record itself.
+
+```slang
+struct OcarinaDrawPacket { uint vertexCount, instanceCount, firstVertex, firstInstance;
+                           uint geometryIndex, firstIndex; int baseVertex; uint parameterWord; };
+struct OcarinaGeometry   { uint* vertices; uint* indices;
+                           uint strideWords, indexBytes, vertexCount, reserved; };
+struct OcarinaRasterRoot { OcarinaDrawPacket* packets; OcarinaGeometry* geometries;
+                           uint* parameters; uint groupBase, drawBase; };
+[[vk::push_constant]] ConstantBuffer<OcarinaRasterRoot> oc_raster;
+
+[shader("vertex")]
+OcarinaVertexOutput main(uint oc_vertex_index : SV_VertexID, uint oc_draw_index : SV_DrawIndex)
+{
+    OcarinaDrawPacket packet = oc_raster.packets[oc_raster.groupBase + oc_draw_index];
+    OcarinaGeometry geometry = oc_raster.geometries[packet.geometryIndex];
+    // index fetch -> vertex address -> attribute fetch in declaration order
+    oc_input.pos = oc_vertex_attribute<float3>(oc_attribute_word);
+}
+```
+
+Parameters map onto the vertex record in declaration order, so a
+`Kernel(Float3 pos, Float2 uv)` reads `float3` at word 0 and `float2` at word 3.
+The CPU side only has to pass ordinary vertex and index buffers to
+`RasterPipeline::operator()`; the pipeline builds the geometry table itself.
 
 ## Build and run
 
 From the repository root, with the examples preset:
 
 ```powershell
-cmake --preset examples-relwithdebinfo -DHORIZON_BUILD_OCARINA=ON
-cmake --build --preset examples-relwithdebinfo --target OcarinaRasterizationExample
+cmake --preset examples-release
+cmake --build --preset examples-release --target OcarinaRasterizationExample
 ```
 
-Run from the repository root:
+Run the built executable:
 
 ```powershell
-.\build\conan\examples\relwithdebinfo\bin\RelWithDebInfo\OcarinaRasterizationExample.exe
+.\build\conan\examples\release\bin\Release\OcarinaRasterizationExample.exe
 ```
 
-The two sources are printed to stdout and written to
-`ocarina_rasterization.vert.slang` and
+The window shows a rotating cube. The two generated sources are printed to
+stdout and written to `ocarina_rasterization.vert.slang` and
 `ocarina_rasterization.frag.slang` in the current directory. An optional output
 basename can be passed as the first argument:
 
@@ -72,62 +94,22 @@ basename can be passed as the first argument:
 OcarinaRasterizationExample.exe .\build\my_pipeline
 ```
 
-## Expected structure
+### Headless snapshot
 
-Vertex shader:
+`OCARINA_RASTER_SNAPSHOT=<file.png>` renders a few frames, reads the colour
+target back and exits, which makes the example verifiable without an interactive
+desktop:
 
-```slang
-struct OcarinaUniforms {
-    float4 uniform0;
-    float4 uniform1;
-};
-[[vk::binding(0, 0)]] ConstantBuffer<OcarinaUniforms> oc_uniforms;
-
-struct OcarinaVertexInput {
-    float3 input : POSITION0;
-};
-struct OcarinaVertexOutput {
-    float4 position : SV_Position;
-    float2 varying : TEXCOORD0;
-};
-
-[shader("vertex")]
-OcarinaVertexOutput main(OcarinaVertexInput oc_input)
-{
-    float3 input = oc_input.input;
-    float4 uniform0 = oc_uniforms.uniform0;
-    ...
-    oc_output.position = v30;       // position()
-    oc_output.varying = oc_raster_result; // return value
-    return oc_output;
-}
+```powershell
+$env:OCARINA_RASTER_SNAPSHOT = "$PWD\snapshot.png"
+.\build\conan\examples\release\bin\Release\OcarinaRasterizationExample.exe
 ```
 
-Fragment shader:
+The snapshot always uses the same cube pose, so two runs are comparable.
 
-```slang
-struct OcarinaUniforms {
-    float4 uniform0;
-    float4 uniform1;
-};
-[[vk::binding(0, 0)]] ConstantBuffer<OcarinaUniforms> oc_uniforms;
+## Requirements
 
-struct OcarinaFragmentInput {
-    float2 input : TEXCOORD0;
-};
-struct OcarinaFragmentOutput {
-    float4 target0 : SV_Target0;
-    float4 target1 : SV_Target1;
-};
-
-[shader("fragment")]
-OcarinaFragmentOutput main(OcarinaFragmentInput oc_input)
-{
-    float2 input = oc_input.input;
-    float4 uniform1 = oc_uniforms.uniform1;
-    ...
-    oc_output.target0 = v28; // target()
-    oc_output.target1 = v47; // target(1)
-    return oc_output;
-}
-```
+- A Vulkan device with `bufferDeviceAddress` and `shaderDrawParameters`
+  (the pulled-raster ABI), which the pipeline validates on creation.
+- The Slang compiler shipped next to the executable; the stages are compiled at
+  run time with the SPIR-V target only.

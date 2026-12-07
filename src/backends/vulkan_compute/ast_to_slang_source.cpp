@@ -244,7 +244,7 @@ EmittedSlangSource AstToSlangSource::generate(const Function &function, const Sh
 
 EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
-    bool obfuscation, bool supports_warp32) noexcept {
+    bool obfuscation, bool supports_warp32, RasterVertexInput vertex_input) noexcept {
     // The caller chooses which body is the vertex stage and which is the
     // fragment stage; the AST only has to satisfy the stage's interface.
     const auto fragment_inputs = fragment.input_vars();
@@ -321,6 +321,7 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
         AstToSlangSource emitter{context, obfuscation, supports_warp32};
         emitter.entry_kind_ = kind;
         emitter.entry_function_ = &function;
+        emitter.vertex_input_ = kind == EntryKind::RASTER_VERTEX ? vertex_input : RasterVertexInput::Attributes;
         emitter.raster_pipeline_uniforms_ = &uniforms;
         auto requirements = analyze_function_requirements(function);
         OC_ERROR_IF(requirements.uses_trace, "Raster pipeline shaders cannot use trace operations");
@@ -1846,7 +1847,11 @@ void AstToSlangSource::_emit_arguments(const Function &f) noexcept {
     current_scratch() << "(";
     if (is_raster_entry(f)) {
         if (is_pipeline_vertex()) {
-            if (!f.input_vars().empty()) current_scratch() << "OcarinaVertexInput oc_input";
+            if (pulls_vertices()) {
+                current_scratch() << "uint oc_vertex_index : SV_VertexID, uint oc_draw_index : SV_DrawIndex";
+            } else if (!f.input_vars().empty()) {
+                current_scratch() << "OcarinaVertexInput oc_input";
+            }
         } else if (is_pipeline_fragment()) {
             if (!f.input_vars().empty()) current_scratch() << "OcarinaFragmentInput oc_input";
         } else if (!f.input_vars().empty()) {
@@ -1964,6 +1969,33 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
 
     const auto inputs = f.input_vars();
     if (is_pipeline_vertex()) {
+        if (pulls_vertices()) {
+            // Indirect-draw root: the same layout the Horizon raster pipeline
+            // pushes for every draw (see RasterPipelineVulkan::Root).
+            current_scratch() << R"(struct OcarinaDrawPacket {
+    uint vertexCount, instanceCount, firstVertex, firstInstance;
+    uint geometryIndex, firstIndex;
+    int baseVertex;
+    uint parameterWord;
+};
+struct OcarinaGeometry {
+    uint* vertices;
+    uint* indices;
+    uint strideWords, indexBytes, vertexCount, reserved;
+};
+struct OcarinaRasterRoot {
+    OcarinaDrawPacket* packets;
+    OcarinaGeometry* geometries;
+    uint* parameters;
+    uint groupBase;
+    uint drawBase;
+};
+[[vk::push_constant]] ConstantBuffer<OcarinaRasterRoot> oc_raster;
+static uint* oc_vertex_data;
+T oc_vertex_attribute<T>(uint word) { return *(T*)(oc_vertex_data + word); }
+)";
+            _emit_newline();
+        }
         if (!inputs.empty()) {
             current_scratch() << "struct OcarinaVertexInput {";
             _emit_newline();
@@ -1976,7 +2008,10 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
                 _emit_type_name(var.type());
                 _emit_space();
                 _emit_variable_name(var);
-                if (i == 0u) {
+                if (pulls_vertices()) {
+                    // Pulled inputs are plain vertex records, not attributes.
+                    current_scratch() << ";";
+                } else if (i == 0u) {
                     current_scratch() << " : POSITION0;";
                 } else {
                     current_scratch() << " : TEXCOORD" << static_cast<int>(texcoord++) << ";";
@@ -2077,7 +2112,51 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
 void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
     const bool vertex_stage = is_pipeline_vertex();
     const char *output_struct = vertex_stage ? "OcarinaVertexOutput" : "OcarinaFragmentOutput";
-    for (const Variable &var : f.input_vars()) {
+    const auto inputs = f.input_vars();
+    if (pulls_vertices()) {
+        // Resolve this invocation's draw packet and vertex record from the
+        // indirect-draw root, then decode the attributes in declaration order.
+        const auto line = [&](string_view text) {
+            _emit_indent();
+            current_scratch() << text;
+            _emit_newline();
+        };
+        line("uint oc_packet_index = oc_raster.groupBase + oc_draw_index;");
+        line("OcarinaDrawPacket oc_packet = oc_raster.packets[oc_packet_index];");
+        line("OcarinaGeometry oc_geometry = oc_raster.geometries[oc_packet.geometryIndex];");
+        line("uint oc_element = oc_packet.firstIndex + oc_vertex_index;");
+        line("uint oc_index;");
+        line("if (oc_geometry.indexBytes == 2) {");
+        indent_inc();
+        line("uint oc_pair = oc_geometry.indices[oc_element >> 1];");
+        line("oc_index = (oc_pair >> (16 * (oc_element & 1))) & 0xffff;");
+        indent_dec();
+        line("} else {");
+        indent_inc();
+        line("oc_index = oc_geometry.indices[oc_element];");
+        indent_dec();
+        line("}");
+        line("uint oc_logical_vertex = oc_index + uint(oc_packet.baseVertex);");
+        line("if (oc_logical_vertex >= oc_geometry.vertexCount) oc_logical_vertex = 0;");
+        line("oc_vertex_data = oc_geometry.vertices + oc_logical_vertex * oc_geometry.strideWords;");
+        if (!inputs.empty()) {
+            line("OcarinaVertexInput oc_input;");
+            line("uint oc_attribute_word = 0;");
+            for (const Variable &var : inputs) {
+                _emit_indent();
+                current_scratch() << "oc_input.";
+                _emit_variable_name(var);
+                current_scratch() << " = oc_vertex_attribute<";
+                _emit_type_name(var.type());
+                current_scratch() << ">(oc_attribute_word);";
+                current_scratch() << " oc_attribute_word += sizeof(";
+                _emit_type_name(var.type());
+                current_scratch() << ") / sizeof(uint);";
+                _emit_newline();
+            }
+        }
+    }
+    for (const Variable &var : inputs) {
         _emit_indent();
         _emit_type_name(var.type());
         _emit_space();
