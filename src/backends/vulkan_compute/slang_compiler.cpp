@@ -367,7 +367,12 @@ slang::ISession *SlangShaderCompiler::session_for(ShaderExecutionMode mode) cons
 
 slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode) const noexcept {
     if (!global_session_) {
-        auto result = slang::createGlobalSession(&global_session_);
+        // External shader libraries may be GLSL, which needs the optional
+        // front-end enabled before the global session exists.
+        // Keep the struct default member initializers: structureSize must stay valid.
+        SlangGlobalSessionDesc global_desc;
+        global_desc.enableGLSL = true;
+        auto result = slang::createGlobalSession(&global_desc, &global_session_);
         OC_ERROR_IF(SLANG_FAILED(result) || !global_session_, "Slang global session creation failed");
     }
     slang::TargetDesc target{};
@@ -423,6 +428,8 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode) c
     session_desc.searchPaths             = search_paths;
     session_desc.searchPathCount         = 1;
     session_desc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_ROW_MAJOR;
+    // '#include "*.glsl"' inside a Slang stage is parsed with the GLSL syntax.
+    session_desc.allowGLSLSyntax = true;
 
     slang::ISession *session = nullptr;
     auto result = global_session_->createSession(session_desc, &session);

@@ -157,8 +157,23 @@ int main(int argc, char **argv) {
             position() = make_float4(pos.x, pos.y, pos.z * 0.5f + 0.5f, 1.f);
             return uv;
         };
+        // External shader libraries: the fragment stage calls into GLSL, HLSL
+        // and Slang sources without the DSL redeclaring them, and reads an HLSL
+        // static global. Only the names used here are emitted.
+        const std::filesystem::path shader_dir =
+            std::filesystem::path(__FILE__).parent_path() / "shaders";
+        ExternalShader tint_library{(shader_dir / "face_tint.glsl").string()};
+        ExternalShader lighting_library{(shader_dir / "lighting.hlsl").string()};
+        ExternalShader pattern_library{(shader_dir / "pattern.slang").string()};
+        auto face_tint = tint_library.function<Float3(Float2)>("faceTint");
+        auto shade_albedo = lighting_library.function<Float3(Float3, Float3)>("shadeAlbedo");
+        auto checker_fade = pattern_library.function<Float(Float2)>("checkerFade");
+        auto ambient = lighting_library.variable<Float3>("gAmbient");
+
         Kernel fragment = [&](Float2 uv) {
-            target() = make_float4(uv.x, uv.y, 1.f - uv.x, 1.f);
+            Float3 albedo = face_tint(uv) * checker_fade(uv);
+            Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
+            target() = make_float4(shade_albedo(albedo, normal) + ambient.get(), 1.f);
         };
 
         RasterPipelineDesc desc;

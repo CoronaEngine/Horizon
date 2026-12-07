@@ -243,6 +243,19 @@ void AstToCppSource::visit(const RefExpr *expr) noexcept {
 }
 
 void AstToCppSource::visit(const CallExpr *expr) noexcept {
+    // A named call has no DSL Function behind it: it belongs to an external
+    // shader library included by the generated stage.
+    const string_view external_name = expr->function_name();
+    if (!external_name.empty()) {
+        current_scratch() << external_name << "(";
+        uint index = 0u;
+        for (const auto &arg : expr->arguments()) {
+            if (index++ != 0u) current_scratch() << ",";
+            arg->accept(*this);
+        }
+        current_scratch() << ")";
+        return;
+    }
     switch (expr->call_op()) {
         case CallOp::CUSTOM: {
             _emit_func_name(*expr->function());

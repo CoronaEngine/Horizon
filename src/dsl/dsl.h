@@ -15,6 +15,7 @@
 #include "api/operators.h"
 #include "api/func.h"
 #include "api/raster.h"
+#include "api/external.h"
 #include "tensor/tensor.h"
 #include "types/soa.h"
 #include "types/struct.h"
