@@ -1,5 +1,11 @@
 #include "device_manager.h"
 #include "execution_profile.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
 #include "horizon_profiling.h"
 
 #include <algorithm>
@@ -748,6 +754,17 @@ namespace Corona::Horizon
                 return present_result;
             }
 
+#ifdef _WIN32
+            static const bool profile_present = [] {
+                const char* path = std::getenv("HORIZON_PRESENT_PROFILE");
+                return path && *path;
+            }();
+            if (profile_present) {
+                LARGE_INTEGER now{};
+                QueryPerformanceCounter(&now);
+                present_result.entry_qpc = now.QuadPart;
+            }
+#endif
             present_result.result = vkQueuePresentKHR(queue_, &present_info);
             if (present_result.result == VK_ERROR_DEVICE_LOST)
             {

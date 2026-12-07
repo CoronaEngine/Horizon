@@ -4,6 +4,12 @@ target_compile_features(horizon-test-core-tuple PRIVATE cxx_std_20)
 add_dependencies(horizon-tests horizon-test-core-tuple)
 add_test(NAME horizon.core.tuple COMMAND horizon-test-core-tuple)
 
+add_executable(horizon-test-present-timing test_present_timing.cpp)
+target_compile_features(horizon-test-present-timing PRIVATE cxx_std_20)
+add_dependencies(horizon-tests horizon-test-present-timing)
+add_test(NAME horizon.core.present_timing COMMAND horizon-test-present-timing)
+set_tests_properties(horizon.core.present_timing PROPERTIES LABELS "horizon;cpu")
+
 add_executable(horizon-test-core-trace-mode-selection test_trace_mode_selection.cpp)
 target_include_directories(horizon-test-core-trace-mode-selection PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_compile_features(horizon-test-core-trace-mode-selection PRIVATE cxx_std_20)
