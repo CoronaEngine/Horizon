@@ -306,6 +306,18 @@ enum class TextureUsageFlags : uint32_t {
     ShaderReadOnly = (1 << 7)  /// Can bind as for read only access from all shader stages (SRV).
 };
 
+// Presentation surface of the raster backend. The Ocarina RHI has no swapchain
+// of its own, so a windowed application creates one explicitly and draws into
+// the acquired image.
+struct SwapchainDesc {
+    uint2 size = {800u, 600u};
+    // Native window handle: HWND on Windows, xcb_window_t/X11 Window elsewhere.
+    uint64_t window_handle = 0u;
+    uint32_t image_count = 3u;
+    // Vertical sync (FIFO) when true, immediate presentation otherwise.
+    bool vsync = false;
+};
+
 // ── Raster pipeline descriptions ─────────────────────────────────────────────
 
 // Vertex attribute formats understood by the raster backends.

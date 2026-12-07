@@ -145,7 +145,7 @@ VkTexture::~VkTexture() {
     if (registered_) device_->release_texture_slot(sample_slot_, is_3d_);
     if (uint_storage_view_ != VK_NULL_HANDLE)
         vkDestroyImageView(device_->logical_device(), uint_storage_view_, nullptr);
-    device_->free_image(image_);
+    if (owned_) device_->free_image(image_);
 }
 
 // ── VkTexture2D ───────────────────────────────────────────────────────────────
@@ -177,6 +177,19 @@ VkTexture2D::VkTexture2D(VulkanComputeDevice *device, uint3 res,
     } else {
         register_descriptors(false);
     }
+}
+
+VkTexture2D::VkTexture2D(VulkanComputeDevice *device, NonOwning, VkImage image,
+                         VkImageView view, uint3 res)
+    : VkTexture(device) {
+    res_ = res;
+    level_num_ = 1u;
+    owned_ = false;
+    registered_ = false;
+    presentable_ = true;
+    image_.image = image;
+    image_.view = view;
+    descriptor_.pixel_storage = PixelStorage::BYTE4;
 }
 
 VkTexture2D::VkTexture2D(VulkanComputeDevice *device, uint external_handle)

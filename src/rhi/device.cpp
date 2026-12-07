@@ -3,6 +3,7 @@
 //
 
 #include "device.h"
+#include "swapchain.h"
 #include "resources/texture.h"
 #include "resources/stream.h"
 #include "rtx/accel.h"
@@ -61,6 +62,10 @@ Texture2D Device::create_texture2d(ocarina::uint2 res, ocarina::PixelStorage sto
 Texture2D Device::create_render_target(ocarina::uint2 res, ocarina::PixelStorage storage,
                                        TextureUsageFlags usage, const std::string &desc) const noexcept {
     return create<Texture2D>(res, storage, 1, usage, desc);
+}
+
+Swapchain Device::create_swapchain(const SwapchainDesc &desc) const noexcept {
+    return Swapchain(impl_.get(), desc);
 }
 
 Texture2D Device::create_texture2d_from_external(ocarina::uint external_handle,
