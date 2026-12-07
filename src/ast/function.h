@@ -75,7 +75,7 @@ private:
 
     ocarina::map<const Expression *, uint> expr_to_argument_index_;
 
-    ocarina::vector<string_view> headers_;
+    ocarina::vector<string> headers_;
 
     /// appended argument for output
     ocarina::vector<Variable> appended_arguments_;
@@ -354,7 +354,12 @@ public:
     const CallExpr *call(const Type *type, string_view func_name, ocarina::list<const Expression *> args) noexcept;
     const CallExpr *call_builtin(const Type *type, CallOp op, ocarina::list<const Expression *> args,
                                  ocarina::list<CallExpr::Template> t_args = {}) noexcept;
+    // Record a source file the emitted stage must include. Duplicates are
+    // ignored so several uses of one external library include it once.
     void add_header(string_view fn) noexcept;
+    // Reference to a variable defined by an included external shader. The
+    // variable is never declared by the emitter, only named.
+    [[nodiscard]] const RefExpr *external(const Type *type, string_view name) noexcept;
     [[nodiscard]] ScopeStmt *scope() noexcept;
     [[nodiscard]] IfStmt *if_(const Expression *expr) noexcept;
     [[nodiscard]] SwitchStmt *switch_(const Expression *expr) noexcept;
