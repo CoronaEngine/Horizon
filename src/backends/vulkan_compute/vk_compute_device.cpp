@@ -10,6 +10,7 @@
 #include "vk_stream.h"
 #include "vk_texture.h"
 #include "vk_raster_pipeline.h"
+#include "vk_swapchain.h"
 #include "vk_shader.h"
 #include "trace_requirements.h"
 #include "ast/function_requirements.h"
@@ -60,7 +61,14 @@ void VulkanComputeDevice::init_instance() noexcept {
     app_info.apiVersion = VK_API_VERSION_1_2;
 
     vector<const char *> extensions{
-        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME};
+        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
+        VK_KHR_SURFACE_EXTENSION_NAME};
+#ifdef _WIN32
+    // Swapchain presentation to a native window.
+    extensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+#elif defined(__linux__)
+    extensions.push_back(VK_KHR_XLIB_SURFACE_EXTENSION_NAME);
+#endif
 
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 #ifdef __APPLE__
@@ -289,6 +297,8 @@ void VulkanComputeDevice::init_logical_device() noexcept {
         exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
 #ifdef _WIN32
     if (has_external_memory_) exts.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+    has_swapchain_ = supports(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (has_swapchain_) exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 #endif
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext                   = &feats2;
@@ -1013,6 +1023,18 @@ handle_ty VulkanComputeDevice::create_raster_pipeline(const Function &vertex, co
                 "The selected Vulkan queue family cannot rasterize; a graphics queue is required");
     auto *pipeline = new VkRasterPipeline(this, vertex, fragment, desc, description);
     return reinterpret_cast<handle_ty>(pipeline);
+}
+
+handle_ty VulkanComputeDevice::create_swapchain(const SwapchainDesc &desc) noexcept {
+    OC_ERROR_IF(!has_swapchain_, "VK_KHR_swapchain is unavailable on this device");
+    auto *swapchain = new VkSwapchain(this, desc);
+    return reinterpret_cast<handle_ty>(swapchain);
+}
+
+void VulkanComputeDevice::destroy_swapchain(handle_ty handle) noexcept {
+    if (!handle) return;
+    synchronize_streams();
+    delete reinterpret_cast<VkSwapchain *>(handle);
 }
 
 void VulkanComputeDevice::destroy_raster_pipeline(handle_ty handle) noexcept {

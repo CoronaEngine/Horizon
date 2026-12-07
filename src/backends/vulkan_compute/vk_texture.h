@@ -33,6 +33,9 @@ protected:
     bool is_3d_{};
     // Attachments that cannot be sampled (depth) skip descriptor registration.
     bool registered_{true};
+    // Swapchain images are owned by their swapchain, not by this wrapper.
+    bool owned_{true};
+    bool presentable_{false};
 
     explicit VkTexture(VulkanComputeDevice *device) : device_(device) {}
     VkTexture(VulkanComputeDevice *device, uint3 res, PixelStorage ps, uint level_num);
@@ -51,6 +54,9 @@ public:
     [[nodiscard]] size_t max_member_size() const noexcept override { return sizeof(handle_ty); }
     [[nodiscard]] bool is_external() const noexcept override { return false; }
 
+    // True when this texture wraps a swapchain image: the raster backend then
+    // transitions it to PRESENT_SRC_KHR instead of GENERAL.
+    [[nodiscard]] bool presentable() const noexcept { return presentable_; }
     [[nodiscard]] VkImage vk_image() const noexcept { return image_.image; }
     [[nodiscard]] VkImageView vk_view() const noexcept { return image_.view; }
     [[nodiscard]] VkImageView vk_storage_view() const noexcept { return image_.storage_view; }
@@ -60,6 +66,10 @@ public:
 
 class VkTexture2D final : public VkTexture {
 public:
+    // Wraps an existing image owned by someone else (swapchain images).
+    struct NonOwning {};
+    VkTexture2D(VulkanComputeDevice *device, NonOwning, VkImage image, VkImageView view, uint3 res);
+
     VkTexture2D(VulkanComputeDevice *device, uint3 res, PixelStorage ps, uint level_num);
     // Render-target variant: adds the attachment usage bits of `usage`.
     VkTexture2D(VulkanComputeDevice *device, uint3 res, PixelStorage ps, uint level_num,

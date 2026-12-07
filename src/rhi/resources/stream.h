@@ -32,6 +32,8 @@ public:
         virtual void barrier() noexcept = 0;
         virtual void commit(const Commit &commit) noexcept = 0;
         virtual void add_command(Command *cmd) noexcept = 0;
+        // Block until the work submitted by this stream has completed.
+        virtual void wait() noexcept = 0;
         virtual ~Impl() = default;
 
     private:
@@ -61,6 +63,8 @@ public:
     Stream &operator<<(const Commit &commit) noexcept;
     Stream &operator<<(std::function<void()> f) noexcept;
     void commit(const Commit &cmt) noexcept;
+    // Block until everything submitted through this stream has completed.
+    void wait() noexcept { impl()->wait(); }
 };
 
 }// namespace ocarina

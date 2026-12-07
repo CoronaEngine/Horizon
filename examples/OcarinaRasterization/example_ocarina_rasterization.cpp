@@ -2,14 +2,16 @@
 // Ocarina rasterization example.
 //
 // Builds a vertex/fragment raster pipeline in the Ocarina C++ DSL, renders a
-// rotating cube through the Ocarina RHI (src/rhi) and presents the result with
-// the same plumbing as the Baseline Ocarina example: the frame is read back from
-// the RHI render target and handed to HardwareDisplayer.
+// rotating cube through the Ocarina RHI (src/rhi) and presents it to the window.
 //
 // The Ocarina RHI is compute-first, so the raster backend lives next to it
-// (rhi/raster_pipeline.h + backends/vulkan_compute/vk_raster_pipeline.cpp):
-// a raster pipeline owns a graphics pipeline and a render pass, and a draw
-// command renders into a Texture2D created as a render target.
+// (rhi/raster_pipeline.h, rhi/swapchain.h and the Vulkan implementations): a
+// raster pipeline owns a graphics pipeline and a render pass, and a swapchain
+// owns the presentation images. The frame goes straight from the render target
+// into the window, with no CPU readback.
+//
+// OCARINA_RASTER_SNAPSHOT=<file.png> falls back to an offscreen target so the
+// frame can be saved without a visible window.
 //
 
 #include "Horizon.h"
@@ -17,6 +19,7 @@
 #include "dsl/dsl.h"
 #include "rhi/context.h"
 #include "rhi/raster_pipeline.h"
+#include "rhi/swapchain.h"
 
 #include <GLFW/glfw3.h>
 #if defined(_WIN32)
@@ -25,9 +28,11 @@
 #include <GLFW/glfw3native.h>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <iostream>
@@ -132,9 +137,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // Presentation, exactly like Baseline Ocarina: an sRGB image fed from the
-    // frame the RHI rendered, presented through HardwareDisplayer.
-    HardwareDisplayer display(glfwGetWin32Window(window));
+    // Offscreen fallback (snapshots): a frame image fed from the readback target.
+    const void *native_window = glfwGetWin32Window(window);
+    HardwareDisplayer display(const_cast<void *>(native_window));
     HardwareImage frame_image{kWidth, kHeight, HardwareImage::Format::RGBA8_SRGB};
     HardwareExecutor executor;
     std::vector<uint8_t> pixels(static_cast<size_t>(kWidth) * kHeight * 4u);
@@ -156,19 +161,44 @@ int main(int argc, char **argv) {
             target() = make_float4(uv.x, uv.y, 1.f - uv.x, 1.f);
         };
 
-        ocarina::RasterPipelineDesc desc;
+        RasterPipelineDesc desc;
         desc.vertex_stride = sizeof(Vertex);
         desc.vertex_attributes = {
-            {0u, static_cast<uint32_t>(offsetof(Vertex, position)), ocarina::VertexFormat::FLOAT3},
-            {1u, static_cast<uint32_t>(offsetof(Vertex, uv)), ocarina::VertexFormat::FLOAT2},
+            {0u, static_cast<uint32_t>(offsetof(Vertex, position)), VertexFormat::FLOAT3},
+            {1u, static_cast<uint32_t>(offsetof(Vertex, uv)), VertexFormat::FLOAT2},
         };
         ocarina::RasterPipeline pipeline =
             ocarina::create_raster_pipeline(device, vertex, fragment, desc, "ocarina_rasterization");
 
-        Texture2D color = device.create_render_target(make_uint2(kWidth, kHeight), PixelStorage::BYTE4,
-                                                      TextureUsageFlags::RenderTarget, "raster_color");
         Texture2D depth = device.create_render_target(make_uint2(kWidth, kHeight), PixelStorage::D32F,
                                                       TextureUsageFlags::DepthStencil, "raster_depth");
+
+        // OCARINA_RASTER_SNAPSHOT=<file.png> renders to an offscreen target and
+        // saves it. OCARINA_RASTER_MODE=swapchain|readback|draw overrides the
+        // frame path; OCARINA_RASTER_BENCHMARK=<frames> prints the average frame
+        // time over that many frames and exits.
+        const char *snapshot_env = std::getenv("OCARINA_RASTER_SNAPSHOT");
+        const std::string snapshot_path = snapshot_env != nullptr ? snapshot_env : std::string{};
+        const char *mode_env = std::getenv("OCARINA_RASTER_MODE");
+        std::string frame_mode = mode_env != nullptr ? mode_env : "swapchain";
+        if (frame_mode == "full") frame_mode = "swapchain";
+        const bool use_swapchain = frame_mode == "swapchain";
+        const bool readback_enabled = frame_mode != "draw";
+        const char *benchmark_env = std::getenv("OCARINA_RASTER_BENCHMARK");
+        const uint32_t benchmark_frames =
+            benchmark_env != nullptr ? static_cast<uint32_t>(std::strtoul(benchmark_env, nullptr, 10)) : 0u;
+
+        Swapchain swapchain;
+        Texture2D color;
+        if (use_swapchain) {
+            SwapchainDesc swapchain_desc;
+            swapchain_desc.size = make_uint2(kWidth, kHeight);
+            swapchain_desc.window_handle = reinterpret_cast<uint64_t>(native_window);
+            swapchain = device.create_swapchain(swapchain_desc);
+        } else {
+            color = device.create_render_target(make_uint2(kWidth, kHeight), PixelStorage::BYTE4,
+                                                TextureUsageFlags::RenderTarget, "raster_color");
+        }
 
         const auto source_vertices = cube_vertices();
         const auto indices = cube_indices();
@@ -178,11 +208,8 @@ int main(int argc, char **argv) {
                << index_buffer.upload(indices.data())
                << commit();
 
-        // OCARINA_RASTER_SNAPSHOT=<file.png> renders a few frames, saves the
-        // colour target and exits, which makes the example verifiable without
-        // an interactive desktop.
-        const char *snapshot_env = std::getenv("OCARINA_RASTER_SNAPSHOT");
-        const std::string snapshot_path = snapshot_env != nullptr ? snapshot_env : std::string{};
+        const auto benchmark_start = std::chrono::steady_clock::now();
+        uint32_t benchmark_count = 0u;
         uint32_t frames = 0u;
 
         double previous = glfwGetTime();
@@ -200,16 +227,42 @@ int main(int argc, char **argv) {
             const float animation_time = snapshot_path.empty() ? static_cast<float>(now) : 1.f;
             const auto vertices = rotate_cube(source_vertices, animation_time);
 
-            // Draw, then read the colour target back for presentation.
+            if (use_swapchain) swapchain.acquire();
+            const Texture2D &target = use_swapchain ? swapchain.image() : color;
             stream << vertex_buffer.upload(vertices.data())
-                   << pipeline.draw(color, depth, vertex_buffer.handle(), index_buffer.handle(), kIndexCount)
-                   << color.download_sync(pixels.data())
+                   << pipeline.draw(target, depth, vertex_buffer.handle(), index_buffer.handle(), kIndexCount)
                    << commit();
 
-            executor << frame_image.copyFrom(pixels.data()) << display(frame_image);
-            executor.commit();
+            if (use_swapchain) {
+                // The draw must complete before the image is handed to the
+                // presentation engine; no CPU readback is involved.
+                stream.wait();
+                if (!snapshot_path.empty()) swapchain.readback(pixels.data());
+                swapchain.present();
+            } else {
+                stream.wait();
+                if (readback_enabled) {
+                    stream << color.download_sync(pixels.data()) << commit();
+                    executor << frame_image.copyFrom(pixels.data()) << display(frame_image);
+                    executor.commit();
+                }
+            }
 
+            if (benchmark_frames != 0u && ++benchmark_count >= benchmark_frames) {
+                const double total_ms = std::chrono::duration<double, std::milli>(
+                                            std::chrono::steady_clock::now() - benchmark_start)
+                                            .count();
+                std::cout << std::format("benchmark mode={} frames={} total={:.1f} ms avg={:.3f} ms fps={:.1f}\n",
+                                         frame_mode, benchmark_count, total_ms,
+                                         total_ms / benchmark_count,
+                                         1000.0 * benchmark_count / total_ms);
+                break;
+            }
             if (!snapshot_path.empty() && ++frames >= 5u) {
+                if (!readback_enabled) {
+                    // draw-only mode never fills the host buffer
+                    break;
+                }
                 Image::save_image(snapshot_path, PixelStorage::BYTE4,
                                   make_uint2(kWidth, kHeight), pixels.data());
                 std::cout << "Wrote " << snapshot_path << '\n';

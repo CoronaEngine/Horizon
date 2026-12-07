@@ -48,6 +48,7 @@ template<typename T>
 class Shader;
 
 class Stream;
+class Swapchain;
 
 class Texture3D;
 
@@ -161,6 +162,13 @@ public:
             return InvalidUI64;
         }
         virtual void destroy_raster_pipeline(handle_ty) noexcept {}
+        // Present surface for windowed raster output.
+        [[nodiscard]] virtual handle_ty create_swapchain(const SwapchainDesc &desc) noexcept {
+            (void)desc;
+            OC_NOT_IMPLEMENT_ERROR(create_swapchain);
+            return InvalidUI64;
+        }
+        virtual void destroy_swapchain(handle_ty) noexcept {}
         [[nodiscard]] virtual handle_ty create_accel(AccelUsageTag usage_tag) noexcept = 0;
         virtual void destroy_accel(handle_ty handle) noexcept = 0;
         [[nodiscard]] virtual handle_ty create_stream() noexcept = 0;
@@ -318,6 +326,8 @@ public:
     [[nodiscard]] Texture2D create_render_target(uint2 res, PixelStorage storage,
                                                  TextureUsageFlags usage,
                                                  const string &desc = "") const noexcept;
+    // Windowed presentation surface for raster output.
+    [[nodiscard]] Swapchain create_swapchain(const SwapchainDesc &desc) const noexcept;
     [[nodiscard]] Texture2D create_texture2d_from_external(uint external_handle, const string &desc = "") const noexcept;
     [[nodiscard]] Texture3D create_texture(Image *image_resource, const TextureViewCreation &texture_view) const noexcept;
     [[nodiscard]] Texture3D create_texture(Image *image_resource, const TextureViewCreation &texture_view, const string &desc = "") const noexcept;

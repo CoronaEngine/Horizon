@@ -8,11 +8,11 @@ handed to `HardwareDisplayer`.
 The Ocarina RHI is compute-first and has no rasterization of its own, so this
 example is backed by the raster backend added next to it:
 
-- `src/rhi/raster_pipeline.h` â€” `RasterPipeline`, `RasterPipelineDesc`,
+- `src/rhi/raster_pipeline.h` â€?`RasterPipeline`, `RasterPipelineDesc`,
   `RasterDrawCommand` recording.
-- `src/backends/vulkan_compute/vk_raster_pipeline.{h,cpp}` â€” Vulkan graphics
+- `src/backends/vulkan_compute/vk_raster_pipeline.{h,cpp}` â€?Vulkan graphics
   pipeline, render pass, framebuffer and draw recording.
-- `SlangShaderCompiler::compile_raster_program` â€” compiles the two Slang stages
+- `SlangShaderCompiler::compile_raster_program` â€?compiles the two Slang stages
   the Ocarina raster code generator emits.
 
 ## Shaders
@@ -75,7 +75,7 @@ executor.commit();
 
 `pipeline.draw(...)` records one indexed draw into the enqueued stream; the
 colour target is read back synchronously and presented. The readback is the
-cost of the Baseline Ocarina presentation path â€” the Ocarina RHI has no
+cost of the Baseline Ocarina presentation path â€?the Ocarina RHI has no
 swapchain.
 
 ## Build and run
@@ -88,12 +88,28 @@ cmake --build --preset examples-release --target OcarinaRasterizationExample
 
 The window shows a rotating cube and reports its frame time in the title bar.
 
+### Frame modes and benchmarking
+
+| Environment | Effect |
+| --- | --- |
+| `OCARINA_RASTER_MODE=swapchain` | default: render, present to the window |
+| `OCARINA_RASTER_MODE=readback` | offscreen target + CPU readback + `HardwareDisplayer` |
+| `OCARINA_RASTER_MODE=draw` | offscreen target only, no readback and no present |
+| `OCARINA_RASTER_BENCHMARK=<frames>` | run that many frames, print average frame time, exit |
+
+```powershell
+$env:OCARINA_RASTER_MODE = "swapchain"
+$env:OCARINA_RASTER_BENCHMARK = "600"
+.\build\conan\examples\release\bin\Release\OcarinaRasterizationExample.exe
+# benchmark mode=swapchain frames=600 total=... avg=0.5 ms fps=1900.0
+```
+
 ### Headless snapshot
 
-`OCARINA_RASTER_SNAPSHOT=<file.png>` renders a few frames, writes the colour
-target and exits, which makes the example verifiable without an interactive
-desktop. The snapshot always uses the same cube pose, so two runs are
-comparable:
+`OCARINA_RASTER_SNAPSHOT=<file.png>` renders a few frames, saves the frame and
+exits, which makes the example verifiable without an interactive desktop. In
+swapchain mode the presented image itself is copied back; the snapshot always
+uses the same cube pose, so two runs are comparable:
 
 ```powershell
 $env:OCARINA_RASTER_SNAPSHOT = "$PWD\snapshot.png"

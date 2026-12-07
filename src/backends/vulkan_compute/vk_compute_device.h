@@ -115,6 +115,8 @@ private:
     bool has_external_memory_{false};
     // True when the selected queue family can also rasterize.
     bool supports_graphics_{false};
+    // True when VK_KHR_swapchain is enabled, i.e. a swapchain can be created.
+    bool has_swapchain_{false};
     // Opt-in, host-side pipeline diagnostics; disabled unless an output path is set.
     bool has_pipeline_statistics_{false};
     std::string pipeline_statistics_path_;
@@ -140,7 +142,7 @@ private:
     static constexpr uint32_t c_sampler_count = 16u;
     std::array<VkSampler, c_sampler_count> samplers_{};
 
-    // ── Buffer address map (handle_ty → VkBuffer for barrier bookkeeping) ────
+    // ── Buffer address map (handle_ty �?VkBuffer for barrier bookkeeping) ────
     thread_safety<std::mutex>                          buffer_map_guard_;
     std::map<handle_ty, VkBufferAllocation>  buffer_map_;
     std::unordered_map<handle_ty, VkImageAllocation>   image_map_;
@@ -270,7 +272,10 @@ public:
                                                    const RasterPipelineDesc &desc,
                                                    const string &description) noexcept override;
     void destroy_raster_pipeline(handle_ty handle) noexcept override;
+    [[nodiscard]] handle_ty create_swapchain(const SwapchainDesc &desc) noexcept override;
+    void destroy_swapchain(handle_ty handle) noexcept override;
     [[nodiscard]] bool supports_graphics() const noexcept { return supports_graphics_; }
+    [[nodiscard]] bool supports_swapchain() const noexcept { return has_swapchain_; }
 
     [[nodiscard]] handle_ty create_accel(AccelUsageTag usage_tag) noexcept override;
     void destroy_accel(handle_ty handle) noexcept override;
