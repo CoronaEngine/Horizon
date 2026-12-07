@@ -342,6 +342,11 @@ public:
     RasterPipeline(RasterPipeline&&) noexcept;
     RasterPipeline& operator=(RasterPipeline&&) noexcept;
 
+    // Bind the image that receives stage output `location`. EDSL stages carry
+    // this information themselves; precompiled stages (for example Slang
+    // generated at run time) have to name each colour attachment explicitly.
+    void setRenderTarget(uint32_t location, const HardwareImage& image);
+
     // Capture the current bindings for an indirect draw of the first count packets.
     // Supplying a depth attachment enables depth testing with the pipeline's compare and write settings.
     // An explicit pass starts a new drawIndex sequence and applies its attachment load/clear operations,
