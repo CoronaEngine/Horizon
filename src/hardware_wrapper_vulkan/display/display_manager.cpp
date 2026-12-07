@@ -10,6 +10,10 @@
 #endif
 
 #include "display_manager.h"
+#include "PresentTiming.h"
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 
 #include "horizon_profiling.h"
 #include "horizon_resource_bridge.h"
@@ -386,6 +390,70 @@ namespace Corona::Horizon
 
     }
 
+namespace {
+struct PresentProfileOutput
+{
+    std::mutex mutex;
+    std::ofstream file;
+    std::int64_t frequency{1000000000};
+
+    explicit PresentProfileOutput(const char* path) : file(std::filesystem::u8path(path))
+    {
+        if (!file) throw std::runtime_error("Cannot open HORIZON_PRESENT_PROFILE output");
+#ifdef _WIN32
+        LARGE_INTEGER value{};
+        QueryPerformanceFrequency(&value);
+        frequency = value.QuadPart;
+#endif
+        file << "surface,stream,swapchain_generation,present_index,present_qpc,qpc_frequency,result,interval_ms,width,height\n"
+             << std::setprecision(17);
+        file.flush();
+    }
+};
+
+std::shared_ptr<PresentProfileOutput> presentProfileOutput()
+{
+    static const auto output = []() -> std::shared_ptr<PresentProfileOutput> {
+        const char* path = std::getenv("HORIZON_PRESENT_PROFILE");
+        return path && *path ? std::make_shared<PresentProfileOutput>(path) : nullptr;
+    }();
+    return output;
+}
+
+}
+
+struct DisplayManager::PresentProfile
+{
+    std::shared_ptr<PresentProfileOutput> output;
+    PresentTiming timing;
+    std::uint64_t index{};
+    std::uint64_t stream;
+
+    explicit PresentProfile(std::shared_ptr<PresentProfileOutput> destination)
+        : output(std::move(destination)), timing(output->frequency)
+    {
+        static std::atomic<std::uint64_t> nextStream{};
+        stream = ++nextStream;
+    }
+
+    void record(void* surface, std::int64_t timestamp, VkResult result, VkExtent2D extent)
+    {
+        const auto interval = timing.record(timestamp, result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
+        // I/O stays outside the presentation queue's mutex. Profiling is opt-in.
+        std::lock_guard lock(output->mutex);
+        auto& file = output->file;
+        file << reinterpret_cast<std::uintptr_t>(surface) << ',' << stream
+             << ',' << timing.generation() << ',' << ++index << ',' << timestamp << ',' << output->frequency
+             << ',' << static_cast<int>(result) << ',';
+        if (interval) file << *interval;
+        file << ',' << extent.width << ',' << extent.height << '\n';
+        file.flush();
+        if (!file) throw std::runtime_error("Cannot write HORIZON_PRESENT_PROFILE output");
+    }
+};
+
+    DisplayManager::DisplayManager() = default;
+
     DisplayManager::DisplayManager(DisplayerRef displayer) noexcept
         : displayer_(displayer)
     {
@@ -634,6 +702,11 @@ namespace Corona::Horizon
         create_info.oldSwapchain = VK_NULL_HANDLE;
 
         throw_if_failed(vkCreateSwapchainKHR(device_, &create_info, nullptr, &swapchain_), "vkCreateSwapchainKHR");
+        if (!present_profile_) {
+            if (auto output = presentProfileOutput())
+                present_profile_ = std::make_unique<PresentProfile>(std::move(output));
+        }
+        if (present_profile_) present_profile_->timing.reset();
         name_vulkan_object(device_,
                            VK_OBJECT_TYPE_SWAPCHAIN_KHR,
                            reinterpret_cast<uint64_t>(swapchain_),
@@ -1117,6 +1190,8 @@ namespace Corona::Horizon
         present_info.pImageIndices = &pending.image_index;
 
         const QueuePresentResult queue_present = present_queue_->present(present_info);
+        if (present_profile_ && queue_present.entry_qpc != 0)
+            present_profile_->record(native_window_, queue_present.entry_qpc, queue_present.result, swapchain_extent_);
         const VkResult vk_result = queue_present.result;
         result.status = present_status(vk_result);
         result.message = present_message(result.status);

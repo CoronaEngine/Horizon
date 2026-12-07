@@ -25,6 +25,7 @@ namespace Corona::Horizon
 
     struct QueuePresentResult
     {
+        std::int64_t entry_qpc { 0 };
         VkResult result { VK_SUCCESS };
         SubmissionToken completion {};
     };

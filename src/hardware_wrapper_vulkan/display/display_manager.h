@@ -43,7 +43,7 @@ namespace Corona::Horizon
     class DisplayManager
     {
     public:
-        DisplayManager() = default;
+        DisplayManager();
         explicit DisplayManager(DisplayerRef displayer) noexcept;
         DisplayManager(DisplayerRef displayer, void* native_window) noexcept;
         ~DisplayManager();
@@ -71,6 +71,9 @@ namespace Corona::Horizon
         void set_fake_present_status_for_tests(PresentStatus status, std::string message = {});
 
     private:
+        struct PresentProfile;
+        std::unique_ptr<PresentProfile> present_profile_;
+
         struct PendingFrame
         {
             uint32_t image_index { 0 };
