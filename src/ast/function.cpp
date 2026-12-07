@@ -285,7 +285,9 @@ const Variable::Data &Function::variable_data(ocarina::uint uid) const noexcept 
 }
 
 void Function::return_(const Expression *expression) noexcept {
-    if (is_raster() && expression != nullptr) {
+    // Only a kernel entry materialises its return value as the shader output;
+    // a callable's return value is an ordinary expression result.
+    if (is_kernel() && expression != nullptr) {
         expression = set_output(expression);
     }
     if (expression) {
@@ -331,8 +333,11 @@ const RefExpr *Function::semantic_output(Variable::Tag tag, uint32_t index, cons
 }
 
 const RefExpr *Function::import_uniform(const Variable &source) noexcept {
-    OC_ERROR_IF(!is_raster(),
-                "Variables declared outside a kernel are supported only as raster uniforms");
+    // Outer Vars are imported as kernel uniforms. Whether the chosen entry
+    // point can consume them (raster) or not (compute/raytracing) is decided
+    // during code generation, which owns the entry ABI.
+    OC_ERROR_IF(!is_kernel(),
+                "Variables declared outside a kernel are supported only as kernel uniforms");
     if (auto iter = uniform_imports_.find(source.uid()); iter != uniform_imports_.end()) {
         return iter->second;
     }
@@ -758,9 +763,9 @@ uint64_t Function::compute_hash() const noexcept {
                  static_cast<uint>(storage_policy_.policy),
                  static_cast<uint>(storage_policy_.allow_real_in_storage));
     ret = hash64(tag(), ret);
-    if (is_raster()) {
-        ret = hash64(ret, static_cast<uint64_t>(stage()));
-    }
+    // Stage is not part of the AST identity: the same body can be emitted as
+    // either side of a raster pipeline. Callers that need per-stage shader
+    // identity pass an explicit extension hash to func_name().
     // Preserve every pre-existing shader identity when the requirement is off.
     if (requires_ray_query_compute_workgroups()) {
         ret = hash64(ret, string_view{"ray_query_compute_workgroups"});
