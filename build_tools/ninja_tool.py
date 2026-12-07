@@ -6,6 +6,7 @@ prerequisite. A machine that already has Ninja on PATH (or a build directory tha
 cached one) is still accepted, so existing checkouts keep working.
 """
 
+from __future__ import annotations
 import os
 from pathlib import Path
 import re
