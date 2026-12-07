@@ -35,7 +35,13 @@ HardwareContext::HardwareContext()
     std::vector<VkPhysicalDevice> devices(deviceCount);
     vkEnumeratePhysicalDevices(vkInstance, &deviceCount, devices.data());
 
-    hardwareUtils.reserve(devices.size());
+    struct DeviceCandidate
+    {
+        VkPhysicalDevice physicalDevice;
+        VkDriverId driverId;
+    };
+    std::vector<DeviceCandidate> candidates;
+    candidates.reserve(devices.size());
     for (const auto &physicalDevice : devices)
     {
         VkPhysicalDeviceProperties properties{};
@@ -51,8 +57,27 @@ HardwareContext::HardwareContext()
             continue;
         }
 
+        VkPhysicalDeviceVulkan12Properties driverProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties2.pNext = &driverProperties;
+        vkGetPhysicalDeviceProperties2(physicalDevice, &properties2);
+        candidates.push_back({physicalDevice, driverProperties.driverID});
+    }
+
+    const bool preferKosmicKrisp = std::any_of(candidates.begin(), candidates.end(),
+        [](const DeviceCandidate &candidate) { return candidate.driverId == VK_DRIVER_ID_MESA_KOSMICKRISP; });
+
+    hardwareUtils.reserve(candidates.size());
+    for (const auto &candidate : candidates)
+    {
+        if (preferKosmicKrisp && candidate.driverId == VK_DRIVER_ID_MOLTENVK)
+        {
+            CFW_LOG_DEBUG("Skipping MoltenVK in favor of KosmicKrisp");
+            continue;
+        }
+
         auto utils = std::make_shared<HardwareUtils>();
-        utils->deviceManager.initDeviceManager(hardwareCreateInfos, vkInstance, physicalDevice);
+        utils->deviceManager.initDeviceManager(hardwareCreateInfos, vkInstance, candidate.physicalDevice);
         utils->resourceManager.initResourceManager(utils->deviceManager, vkInstance);
         hardwareUtils.push_back(std::move(utils));
     }
