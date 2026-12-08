@@ -43,7 +43,7 @@ set_property(SOURCE Baseline/Tutorial/28_model_loading.cpp APPEND PROPERTY
 set_target_properties(HorizonExamples PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 target_include_directories(HorizonExamples PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(HorizonExamples PRIVATE
-    Horizon ocarina-native horizon::ktm horizon::glm horizon::glfw horizon::stb horizon::tinyobjloader)
+    Horizon ocarina-native horizon::ktm horizon::glm horizon::sdl horizon::stb horizon::tinyobjloader)
 helicon_install_runtime_deps(HorizonExamples)
 helicon_compile_shaders(HorizonExamples
     RASTER_PAIRS
