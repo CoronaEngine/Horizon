@@ -84,8 +84,16 @@ function(ocarina_shader_library TARGET)
         endif()
     endforeach()
 
-    target_sources(${TARGET} PRIVATE ${_generated_headers})
-    target_include_directories(${TARGET} PRIVATE "${_args_OUTPUT_DIR}")
+    if(_generated_headers)
+        # Mirrors helicon_compile_shaders: a dedicated target so the generated
+        # headers exist before the consumer compiles, the headers are real
+        # target sources for the IDE, and the directory is prepended (BEFORE) to
+        # the include path as a build interface.
+        add_custom_target(${TARGET}_shaders DEPENDS ${_generated_headers})
+        add_dependencies(${TARGET} ${TARGET}_shaders)
+        target_sources(${TARGET} PRIVATE ${_generated_headers})
+        target_include_directories(${TARGET} BEFORE PUBLIC "$<BUILD_INTERFACE:${_args_OUTPUT_DIR}>")
+    endif()
     set_property(TARGET ${TARGET} PROPERTY OCARINA_SHADER_LIBRARY_HEADERS ${_generated_headers})
     set_property(TARGET ${TARGET} PROPERTY OCARINA_SHADER_LIBRARY_INCLUDE_DIR "${_args_OUTPUT_DIR}")
 endfunction()
