@@ -55,6 +55,20 @@ namespace detail {
 
 }// namespace detail
 
+// Include the header generated for an external shader library without spelling
+// its generated name:
+//
+//     #include OCARINA_HLSL(OcarinaRasterization/shaders/lighting.hlsl)
+//
+// expands to  #include "OcarinaRasterization/shaders/lighting.hlsl.hpp", the
+// path ocarina_shader_library() writes below its output directory. The
+// per-language names are aliases: the language already follows the extension.
+#define OCARINA_STRINGIZE_(text) #text
+#define OCARINA_STRINGIZE(text) OCARINA_STRINGIZE_(text)
+#define OCARINA_SHADER(path) OCARINA_STRINGIZE_(path.hpp)
+#define OCARINA_GLSL(path) OCARINA_SHADER(path)
+#define OCARINA_HLSL(path) OCARINA_SHADER(path)
+#define OCARINA_SLANG(path) OCARINA_SHADER(path)
 // One external shader file: functions and variables it defines become callable
 // from any kernel that asks for them.
 class OC_DSL_API ExternalShader {
