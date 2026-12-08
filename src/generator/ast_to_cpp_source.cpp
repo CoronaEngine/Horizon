@@ -486,6 +486,11 @@ void AstToCppSource::emit(const Function &func, const string &description) noexc
         func.for_each_header([&](string_view fn) {
             current_scratch() << "#include \"" << fn << "\"\n";
         });
+        func.for_each_embedded_source([&](const EmbeddedShaderFile &file) {
+            // The library body travels inside the program; the compiler
+            // resolves this include from memory instead of the disk.
+            current_scratch() << "#include \"" << file.name << "\"\n";
+        });
     }
 
     TIMER_TAG(codegen, "function " + func.func_name() + " " + description + " generated");

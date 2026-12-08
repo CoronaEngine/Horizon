@@ -187,8 +187,8 @@ void reflect_module(slang::IModule *module, const std::string &source_name,
     }
 }
 
-void write_header(const fs::path &output, const std::string &source_path, const std::string &display_path,
-                  const std::string &name_space, const std::string &symbol,
+void write_header(const fs::path &output, const std::string &include_name, const std::string &display_path,
+                  const std::string &name_space, const std::string &symbol, const std::string &source_text,
                   const std::vector<FunctionInfo> &functions, const std::vector<VariableInfo> &variables,
                   const std::vector<uint32_t> &spirv) {
     std::ostringstream header;
@@ -198,9 +198,12 @@ void write_header(const fs::path &output, const std::string &source_path, const 
            << "#include \"dsl/api/external.h\"\n\n"
            << "namespace " << name_space << " {\n\n"
            << "struct " << symbol << "_t {\n"
-           << "    inline static const ::ocarina::string source_file = \"" << escape_string(source_path)
-           << "\";\n"
-           << "    inline static const ::ocarina::ExternalShader library{source_file};\n";
+           << "    // Shader source embedded at build time: the compiled program never\n"
+           << "    // reads the original file, so shaders travel with the executable.\n"
+           << "    inline static const ::ocarina::string source = R\"OCARINA_SHADER("
+           << source_text << ")OCARINA_SHADER\";\n"
+           << "    inline static const ::ocarina::ExternalShader library{\""
+           << escape_string(include_name) << "\", source};\n";
     if (!spirv.empty()) {
         header << "\n    // SPIR-V compiled from this file's entry points at build time.\n"
                << "    inline static const ::ocarina::vector<uint32_t> spirv = {";
@@ -218,13 +221,15 @@ void write_header(const fs::path &output, const std::string &source_path, const 
             if (index != 0u) header << ", ";
             header << function.parameters[index].type;
         }
-        header << ")> " << function.name << "{source_file, \"" << function.name << "\"};\n";
+        header << ")> " << function.name
+               << "{library.include_name(), library.source(), \"" << function.name << "\"};\n";
     }
 
     if (!variables.empty()) header << '\n';
     for (const VariableInfo &variable : variables) {
         header << "    inline static const ::ocarina::ExternalShader::Variable<" << variable.type << "> "
-               << variable.name << "{source_file, \"" << variable.name << "\"};\n";
+               << variable.name << "{library.include_name(), library.source(), \"" << variable.name
+               << "\"};\n";
     }
 
     header << "};\n\n"
@@ -244,6 +249,7 @@ void write_header(const fs::path &output, const std::string &source_path, const 
 int main(int argc, char **argv) {
     fs::path input;
     fs::path output;
+    std::string include_name;
     std::string name_space = "ocarina::shader_library";
 
     for (int index = 1; index < argc; ++index) {
@@ -256,6 +262,8 @@ int main(int argc, char **argv) {
             input = next();
         } else if (argument == "--output") {
             output = next();
+        } else if (argument == "--include-name") {
+            include_name = next();
         } else if (argument == "--namespace") {
             name_space = next();
         } else {
@@ -335,7 +343,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    write_header(output, absolute_path, input.generic_string(), name_space, symbol, functions, variables, spirv);
+    if (include_name.empty()) include_name = input.generic_string();
+    // Distinct namespace so the compiler can tell embedded libraries apart from
+    // ordinary files when it resolves the include.
+    include_name = "ocarina_embedded/" + include_name;
+    write_header(output, include_name, input.generic_string(), name_space, symbol, source, functions,
+                 variables, spirv);
     std::cout << "ocarina_shader_header: " << input.string() << " -> " << output.string() << " ("
               << functions.size() << " functions, " << variables.size() << " variables, "
               << spirv.size() * 4u << " SPIR-V bytes)\n";
