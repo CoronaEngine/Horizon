@@ -140,6 +140,10 @@ ocarina_add_test(test-external-shader CATEGORY codegen SOURCES
     ../backends/vulkan_compute/ast_to_slang_source.cpp)
 target_link_libraries(test-codegen-external-shader PRIVATE ocarina-generator
     horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+# The generated header exercises the build-time reflection path end to end.
+ocarina_shader_library(test-codegen-external-shader
+    OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/external_shader_headers"
+    FILES codegen/shaders/test_library.hlsl)
 if(TEST ocarina.test-codegen-slang-alias-diagnostics.vulkan-compute)
     # Exercise backend and Slang builtin discovery from outside the executable directory.
     set_tests_properties(ocarina.test-codegen-slang-alias-diagnostics.vulkan-compute PROPERTIES

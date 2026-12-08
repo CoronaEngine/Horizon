@@ -14,3 +14,15 @@ set_target_properties(ShaderCompileScripts PROPERTIES
 target_link_libraries(ShaderCompileScripts PRIVATE Helicon)
 
 helicon_install_runtime_deps(ShaderCompileScripts)
+
+if(HORIZON_BUILD_OCARINA)
+    # Build-time generator for Ocarina external shader libraries: reflects a
+    # GLSL/HLSL/Slang file and writes typed C++ proxies next to the target.
+    add_executable(ocarina_shader_header
+        "${CMAKE_CURRENT_SOURCE_DIR}/ocarina_shader_header/main.cpp")
+    target_link_libraries(ocarina_shader_header PRIVATE slang::slang)
+    set_target_properties(ocarina_shader_header PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        FOLDER "tools")
+    helicon_install_runtime_deps(ocarina_shader_header)
+endif()
