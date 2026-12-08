@@ -9,8 +9,8 @@
 #include "dsl/dsl.h"
 
 // Generated at build time by ocarina_shader_library from
-// codegen/shaders/test_library.hlsl.
-#include "test_library_hlsl.hpp"
+// codegen/shaders/test_library.hlsl; the macro resolves the header name.
+#include OCARINA_HLSL(codegen/shaders/test_library.hlsl)
 
 #include <cstdlib>
 #include <filesystem>
