@@ -244,8 +244,8 @@ void DisplayManager::createVkSurface(void *surface)
                                                 &vkSurface));
 
 #elif __APPLE__
-    // 窗口表面需要 CAMetalLayer：GLFW 的 Cocoa view 默认没有，
-    // 缺少时补一层（vkCreateMetalSurfaceEXT 通过 pLayer 传入）。
+    // 窗口表面需要 CAMetalLayer，缺少时补一层
+    // （vkCreateMetalSurfaceEXT 通过 pLayer 传入）。
     NSView *metalView = (__bridge NSView *)surface;
     CAMetalLayer *metalLayer = (CAMetalLayer *)metalView.layer;
     if (![metalLayer isKindOfClass:[CAMetalLayer class]])
