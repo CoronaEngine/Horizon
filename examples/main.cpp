@@ -20,37 +20,38 @@
 #include <memory>
 #include <string_view>
 
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
-#if defined(_WIN32)
-#define GLFW_EXPOSE_NATIVE_WIN32
-#elif defined(__linux__)
-#define GLFW_EXPOSE_NATIVE_X11
-#elif defined(__APPLE__)
-#define GLFW_EXPOSE_NATIVE_COCOA
+#include <SDL3/SDL.h>
+#if defined(__APPLE__)
+#include <SDL3/SDL_metal.h>
 #endif
-#include <GLFW/glfw3native.h>
 
 int main(int argc, char** argv)
 {
     const std::string_view mode = argc > 1 ? argv[1] : "baseline_slang";
 
-    if (glfwInit()) {
 #if defined(__linux__)
-        glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
 #endif
-        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-        glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
-        glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
 
-        GLFWwindow* window = glfwCreateWindow(800, 600, mode.data(), nullptr, nullptr);
+    if (SDL_Init(SDL_INIT_VIDEO)) {
+        SDL_Window* window = SDL_CreateWindow(mode.data(), 800, 600, SDL_WINDOW_VULKAN);
+        if (window == nullptr) {
+            SDL_Quit();
+            return 1;
+        }
 
+        SDL_PropertiesID properties = SDL_GetWindowProperties(window);
 #if defined(_WIN32)
-        void* native_window = glfwGetWin32Window(window);
+        void* native_window = SDL_GetPointerProperty(
+            properties, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
 #elif defined(__linux__)
-        void* native_window = reinterpret_cast<void*>(glfwGetX11Window(window));
+        void* native_window = reinterpret_cast<void*>(static_cast<uintptr_t>(
+            SDL_GetNumberProperty(properties, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0)));
 #elif defined(__APPLE__)
-        void* native_window = glfwGetCocoaView(window);
+        SDL_MetalView metal_view = SDL_Metal_CreateView(window);
+        void* native_window = metal_view;
+#else
+        void* native_window = nullptr;
 #endif
 
         {
@@ -75,21 +76,33 @@ int main(int argc, char** argv)
 
             constexpr double fixed_dt = 0.0;
             double seconds = 0.0;
-            double frame_start = glfwGetTime();
-            while (!glfwWindowShouldClose(window)) {
+            double frame_start = static_cast<double>(SDL_GetTicks()) / 1000.0;
+            bool running = true;
+            SDL_Event event;
+            while (running) {
+                while (SDL_PollEvent(&event)) {
+                    if (event.type == SDL_EVENT_QUIT) {
+                        running = false;
+                    }
+                }
                 example->run(static_cast<float>(seconds));
-                glfwPollEvents();
-                const double now = glfwGetTime();
+                const double now = static_cast<double>(SDL_GetTicks()) / 1000.0;
                 const double dt = now - frame_start;
                 frame_start = now;
                 seconds += fixed_dt > 0.0 ? fixed_dt : dt;
                 const double fps = dt > 0.0 ? 1.0 / dt : 0.0;
                 const auto title = std::format("{} | {:.1f} FPS | {:.2f} ms", mode, fps, dt * 1000.0);
-                glfwSetWindowTitle(window, title.c_str());
+                SDL_SetWindowTitle(window, title.c_str());
             }
         }
 
-        glfwTerminate();
+#if defined(__APPLE__)
+        if (metal_view != nullptr) {
+            SDL_Metal_DestroyView(metal_view);
+        }
+#endif
+        SDL_DestroyWindow(window);
+        SDL_Quit();
     }
 
     return 0;
