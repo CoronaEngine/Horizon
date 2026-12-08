@@ -9,8 +9,8 @@
 #include "dsl/dsl.h"
 
 // Generated at build time by ocarina_shader_library from
-// codegen/shaders/test_library.hlsl; the macro resolves the header name.
-#include OCARINA_HLSL(codegen/shaders/test_library.hlsl)
+// codegen/shaders/test_library.hlsl.
+#include "ocarina_shaders.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -68,8 +68,8 @@ vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
 
     ExternalShader lighting{hlsl_path};
     ExternalShader tinting{glsl_path};
-    check(lighting.path() == hlsl_path, "the include path must be the resolved absolute file");
-    check(tinting.path() == glsl_path, "the GLSL library path was not resolved");
+    check(lighting.include_name() == hlsl_path, "the include path must be the resolved absolute file");
+    check(tinting.include_name() == glsl_path, "the GLSL library path was not resolved");
 
     auto shade = lighting.function<Float3(Float3, Float3)>("shadeAlbedo");
     auto tint_function = tinting.function<Float3(Float2)>("tint");

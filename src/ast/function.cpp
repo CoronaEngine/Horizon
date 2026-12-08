@@ -556,6 +556,10 @@ const CallExpr *Function::call(const Type *type, SP<const Function> func,
     for (const string &header : ptr->headers_) {
         add_header(header);
     }
+    // Embedded library sources travel with the call graph the same way.
+    for (const EmbeddedShaderFile &file : ptr->embedded_sources_) {
+        add_embedded_source(file.name, file.source);
+    }
     const Type *resolved = ptr->return_type() != nullptr ? ptr->return_type() : resolve_ast_type(type);
     return create_expression<CallExpr>(resolved, ptr, std::move(args));
 }
@@ -675,6 +679,14 @@ void Function::add_header(std::string_view fn) noexcept {
     }
 }
 
+void Function::add_embedded_source(std::string_view name, std::string_view source) noexcept {
+    const auto existing = std::find_if(embedded_sources_.begin(), embedded_sources_.end(),
+                                       [&](const EmbeddedShaderFile &file) { return file.name == name; });
+    if (existing == embedded_sources_.end()) {
+        embedded_sources_.push_back(EmbeddedShaderFile{string(name), string(source)});
+    }
+}
+
 const RefExpr *Function::external(const Type *type, string_view name) noexcept {
     // The definition lives in the included file, so the emitter only prints the
     // name: the variable never joins a scope and is never declared here.
@@ -774,6 +786,12 @@ uint64_t Function::compute_hash() const noexcept {
     auto ret = ret_ ? ret_->hash() : 0;
     for_each_header([&](string_view fn) {
         ret = hash64(ret, fn);
+    });
+    // The embedded text is part of the shader identity; otherwise editing a
+    // library would keep hitting a stale cached stage.
+    for_each_embedded_source([&](const EmbeddedShaderFile &file) {
+        ret = hash64(ret, string_view{file.name});
+        ret = hash64(ret, string_view{file.source});
     });
     ret = hash64(ret,
                  static_cast<uint>(storage_policy_.policy),
