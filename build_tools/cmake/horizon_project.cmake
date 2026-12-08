@@ -21,13 +21,17 @@ if(HORIZON_BUILD_ENGINE)
 
     # ======================== Shader 自动编译模块 ========================
     include(HeliconShaderCompile)
+include(OcarinaShaderLibrary)
 endif()
 
 add_subdirectory(src)
 add_subdirectory(src/hotfix)
 
-if(NOT TARGET ShaderCompileScripts AND
-   (HORIZON_BUILD_TOOLS OR HORIZON_BUILD_EXAMPLES OR (HORIZON_BUILD_ENGINE AND HORIZON_BUILD_TESTS)))
+# Ocarina needs the shader-header generator even when the Helicon tools are off.
+if(NOT TARGET shader_tools_added AND
+   (HORIZON_BUILD_TOOLS OR HORIZON_BUILD_EXAMPLES OR HORIZON_BUILD_OCARINA OR
+    (HORIZON_BUILD_ENGINE AND HORIZON_BUILD_TESTS)))
+    set(shader_tools_added ON)
     add_subdirectory(tools)
 endif()
 

@@ -8,6 +8,10 @@
 #include "backends/vulkan_compute/ast_to_slang_source.h"
 #include "dsl/dsl.h"
 
+// Generated at build time by ocarina_shader_library from
+// codegen/shaders/test_library.hlsl.
+#include "test_library_hlsl.hpp"
+
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -98,6 +102,20 @@ vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
 
     // Library validation happens when the library is created and reports through
     // OC_ERROR, which terminates the process, so it is not exercised here.
+
+    // The generated header exposes the reflected functions and globals with
+    // types, so this call is checked by the C++ compiler.
+    Kernel generated_kernel = [&](Float2 uv) -> Float4 {
+        Float3 value = shader_library::test_library_hlsl.scaleTint(uv, 2.f) +
+                       shader_library::test_library_hlsl.gTestTint.get();
+        return make_float4(value, 1.f);
+    };
+    const auto generated = AstToSlangSource::generate(*generated_kernel.function(), context, false, true);
+    check(contains(generated.source, "test_library_hlsl.hpp") == false, "generated header must not leak into the stage");
+    check(contains(generated.source, "scaleTint("), "the generated-header function call is missing");
+    check(contains(generated.source, "gTestTint"), "the generated-header variable reference is missing");
+    check(contains(generated.source, "test_library.hlsl"), "the generated header did not include the library");
+    check(!contains(generated.source, "float3 gTestTint"), "the generated-header variable must not be declared");
 
     std::filesystem::remove_all(directory);
     std::cout << emitted.source << std::endl;
