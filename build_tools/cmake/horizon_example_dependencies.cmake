@@ -1,7 +1,7 @@
 include_guard(GLOBAL)
 
-find_package(glfw3 CONFIG REQUIRED)
-_horizon_alias_target(horizon::glfw glfw)
+find_package(SDL3 CONFIG REQUIRED)
+_horizon_alias_target(horizon::sdl SDL3::SDL3)
 
 find_package(tinyobjloader CONFIG REQUIRED)
 _horizon_alias_target(horizon::tinyobjloader tinyobjloader::tinyobjloader)
