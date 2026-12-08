@@ -43,7 +43,7 @@ class HorizonConan(ConanFile):
         "with_tracy": True,
         "spirv-tools/*:shared": False,
         "spirv-tools/*:build_executables": False,
-        "glfw/*:shared": False,
+        "sdl/*:shared": False,
     }
 
     def layout(self):
@@ -82,7 +82,7 @@ class HorizonConan(ConanFile):
             self.requires("vulkan-loader/1.4.350.0", transitive_headers=True)
 
         if bool(self.options.with_examples):
-            self.requires("glfw/3.4")
+            self.requires("sdl/3.4.16")
             self.requires("glm/1.0.1")
             self.requires("tinyobjloader/1.0.7")
 

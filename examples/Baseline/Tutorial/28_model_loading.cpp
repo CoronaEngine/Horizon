@@ -4,8 +4,8 @@
 // https://vulkan-tutorial.com/code/28_model_loading.cpp
 
 #include <volk.h>
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
 
 #define GLM_FORCE_RADIANS
 #define GLM_FORCE_DEPTH_ZERO_TO_ONE
@@ -152,7 +152,7 @@ public:
     }
 
 private:
-    GLFWwindow* window;
+    SDL_Window* window;
 
     VkInstance instance;
     VkDebugUtilsMessengerEXT debugMessenger;
@@ -211,18 +211,17 @@ private:
     bool framebufferResized = false;
 
     void initWindow() {
-        glfwInit();
+        if (!SDL_Init(SDL_INIT_VIDEO)) {
+            throw std::runtime_error("failed to initialize SDL!");
+        }
+        if (!SDL_Vulkan_LoadLibrary(nullptr)) {
+            throw std::runtime_error("failed to load the Vulkan library!");
+        }
 
-        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-
-        window = glfwCreateWindow(WIDTH, HEIGHT, "Vulkan", nullptr, nullptr);
-        glfwSetWindowUserPointer(window, this);
-        glfwSetFramebufferSizeCallback(window, framebufferResizeCallback);
-    }
-
-    static void framebufferResizeCallback(GLFWwindow* window, int width, int height) {
-        auto app = reinterpret_cast<HelloTriangleApplication*>(glfwGetWindowUserPointer(window));
-        app->framebufferResized = true;
+        window = SDL_CreateWindow("Vulkan", WIDTH, HEIGHT, SDL_WINDOW_VULKAN);
+        if (window == nullptr) {
+            throw std::runtime_error("failed to create SDL window!");
+        }
     }
 
     void initVulkan() {
@@ -254,8 +253,17 @@ private:
     }
 
     void mainLoop() {
-        while (!glfwWindowShouldClose(window)) {
-            glfwPollEvents();
+        bool running = true;
+        while (running) {
+            SDL_Event event;
+            while (SDL_PollEvent(&event)) {
+                if (event.type == SDL_EVENT_QUIT) {
+                    running = false;
+                } else if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED &&
+                           event.window.windowID == SDL_GetWindowID(window)) {
+                    framebufferResized = true;
+                }
+            }
             drawFrame();
         }
 
@@ -323,17 +331,22 @@ private:
         vkDestroySurfaceKHR(instance, surface, nullptr);
         vkDestroyInstance(instance, nullptr);
 
-        glfwDestroyWindow(window);
+        SDL_DestroyWindow(window);
 
-        glfwTerminate();
+        SDL_Vulkan_UnloadLibrary();
+        SDL_Quit();
     }
 
     void recreateSwapChain() {
         int width = 0, height = 0;
-        glfwGetFramebufferSize(window, &width, &height);
+        SDL_GetWindowSizeInPixels(window, &width, &height);
         while (width == 0 || height == 0) {
-            glfwGetFramebufferSize(window, &width, &height);
-            glfwWaitEvents();
+            SDL_Event event;
+            SDL_WaitEvent(&event);
+            if (event.type == SDL_EVENT_QUIT) {
+                return;
+            }
+            SDL_GetWindowSizeInPixels(window, &width, &height);
         }
 
         vkDeviceWaitIdle(device);
@@ -405,7 +418,7 @@ private:
     }
 
     void createSurface() {
-        if (glfwCreateWindowSurface(instance, window, nullptr, &surface) != VK_SUCCESS) {
+        if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) {
             throw std::runtime_error("failed to create window surface!");
         }
     }
@@ -1447,7 +1460,7 @@ private:
             return capabilities.currentExtent;
         } else {
             int width, height;
-            glfwGetFramebufferSize(window, &width, &height);
+            SDL_GetWindowSizeInPixels(window, &width, &height);
 
             VkExtent2D actualExtent = {
                 static_cast<uint32_t>(width),
@@ -1551,11 +1564,10 @@ private:
     }
 
     std::vector<const char*> getRequiredExtensions() {
-        uint32_t glfwExtensionCount = 0;
-        const char** glfwExtensions;
-        glfwExtensions = glfwGetRequiredInstanceExtensions(&glfwExtensionCount);
+        Uint32 sdlExtensionCount = 0;
+        const char* const* sdlExtensions = SDL_Vulkan_GetInstanceExtensions(&sdlExtensionCount);
 
-        std::vector<const char*> extensions(glfwExtensions, glfwExtensions + glfwExtensionCount);
+        std::vector<const char*> extensions(sdlExtensions, sdlExtensions + sdlExtensionCount);
 
         if (enableValidationLayers) {
             extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
