@@ -58,12 +58,14 @@ namespace detail {
 // path ocarina_shader_library() writes below its output directory. Prefer the
 // generated "ocarina_shaders.hpp" umbrella in editors that cannot resolve a
 // macro used in an include directive.
-#define OCARINA_STRINGIZE_(text) #text
-#define OCARINA_STRINGIZE(text) OCARINA_STRINGIZE_(text)
+// One stringizing level only, exactly like the legacy Helicon macros: an IDE
+// resolves '#include MACRO(path)' reliably when the macro stringizes directly,
+// while a macro that forwards to another macro defeats its include resolver.
+#define OCARINA_STRINGIZE_(X) #X
 #define OCARINA_SHADER(path) OCARINA_STRINGIZE_(path.hpp)
-#define OCARINA_GLSL(path) OCARINA_SHADER(path)
-#define OCARINA_HLSL(path) OCARINA_SHADER(path)
-#define OCARINA_SLANG(path) OCARINA_SHADER(path)
+#define OCARINA_GLSL(path) OCARINA_STRINGIZE_(path.hpp)
+#define OCARINA_HLSL(path) OCARINA_STRINGIZE_(path.hpp)
+#define OCARINA_SLANG(path) OCARINA_STRINGIZE_(path.hpp)
 
 // One external shader library: either a file read from disk, or - the normal
 // case for generated headers - a source text that the program already carries.
