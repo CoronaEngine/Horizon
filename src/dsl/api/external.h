@@ -49,6 +49,21 @@ namespace detail {
 
 }// namespace detail
 
+namespace detail {
+// Result of calling an external shader function: the DSL value type, or void.
+// Spelled out so call sites have a concrete type instead of a deduced
+// 'decltype(auto)', which editors cannot always resolve.
+template<typename Ret, bool IsVoid = std::is_void_v<Ret>>
+struct external_result {
+    using type = Var<expr_value_t<Ret>>;
+};
+
+template<typename Ret>
+struct external_result<Ret, true> {
+    using type = void;
+};
+}// namespace detail
+
 // Include the header generated for an external shader library without spelling
 // its generated name:
 //
@@ -111,7 +126,9 @@ public:
 
         // Emit a call to the external function. The library is compiled into the
         // stage the first time any of its symbols is used.
-        decltype(auto) operator()(Args... args) const noexcept {
+        using result_type = typename detail::external_result<Ret>::type;
+
+        result_type operator()(Args... args) const noexcept {
             ocarina::Function &current = *ocarina::Function::current();
             _attach(current);
             ocarina::list<const Expression *> arguments{OC_EXPR(args)...};
