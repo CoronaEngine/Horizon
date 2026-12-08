@@ -61,10 +61,11 @@ if(HORIZON_BUILD_OCARINA)
     # Reflect the external shader files into typed C++ proxies at build time.
     ocarina_shader_library(OcarinaRasterizationExample
         OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/ocarina_shader_library"
+        BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/OcarinaRasterization"
         FILES
-            OcarinaRasterization/shaders/face_tint.glsl
-            OcarinaRasterization/shaders/lighting.hlsl
-            OcarinaRasterization/shaders/pattern.slang)
+            shaders/face_tint.glsl
+            shaders/lighting.hlsl
+            shaders/pattern.slang)
     set_target_properties(OcarinaRasterizationExample PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     helicon_install_runtime_deps(OcarinaRasterizationExample)
