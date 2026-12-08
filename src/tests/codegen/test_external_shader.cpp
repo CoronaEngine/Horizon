@@ -10,7 +10,7 @@
 
 // Generated at build time by ocarina_shader_library from
 // codegen/shaders/test_library.hlsl.
-#include "ocarina_shaders.hpp"
+#include OCARINA_HLSL(shaders/test_library.hlsl)
 
 #include <cstdlib>
 #include <filesystem>
