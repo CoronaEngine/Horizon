@@ -23,13 +23,15 @@ private:
     mutable std::mutex compile_mutex_;
     mutable slang::IGlobalSession *global_session_{};
     mutable std::array<slang::ISession *, 3> sessions_{};
+
     mutable bool preserve_float32_{};
     mutable bool preserve_float16_{};
     mutable uint32_t rte_widths_{};
     mutable uint32_t rounding_independence_{};
 
     slang::ISession *session_for(ShaderExecutionMode mode) const noexcept;
-    slang::ISession *create_session(ShaderExecutionMode mode) const noexcept;
+    slang::ISession *create_session(ShaderExecutionMode mode, const Function *first = nullptr,
+                                    const Function *second = nullptr) const noexcept;
 
 public:
     explicit SlangShaderCompiler(VulkanComputeDevice *device) noexcept;

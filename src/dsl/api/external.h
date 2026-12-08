@@ -2,22 +2,17 @@
 // External shader libraries for the Ocarina DSL.
 //
 // A kernel may call functions and read variables that live in a separate
-// shader file instead of being built from the DSL. The file is included by the
-// generated stage, so the C++ side only names what it uses:
+// shader file. The build reflects that file and generates a C++ header whose
+// struct carries the shader source (compiled into the program) plus typed
+// proxies:
 //
-//     ExternalShader lighting{"shaders/lighting.hlsl"};
-//     auto shade = lighting.function<Float3(Float3, Float3)>("shadeAlbedo");
-//     auto ambient = lighting.variable<Float3>("gAmbient");
-//
+//     #include "ocarina_shaders.hpp"
 //     Kernel fragment = [&](Float2 uv) {
-//         Float3 albedo = make_float3(uv, 1.f);
-//         target() = make_float4(shade(albedo, make_float3(0.f, 0.f, 1.f)) + ambient.get(), 1.f);
+//         target() = make_float4(shader_library::lighting_hlsl.shadeAlbedo(...), 1.f);
 //     };
 //
-// The language is chosen by the file extension (.slang, .hlsl or .glsl) and the
-// signature you give on the C++ side must match the shader declaration; the
-// shader compiler reports mismatches when the stage is compiled. Unlike the
-// legacy Helicon API this needs no generated header and no extra build step.
+// Because the source travels in the header, the emitted stage embeds it and the
+// executable never reads shader files at run time.
 //
 
 #pragma once
@@ -36,9 +31,8 @@ namespace ocarina {
 
 namespace detail {
 
-// Validates the library path and returns the absolute, slash-separated form the
-// generated '#include' uses. Resolving it here keeps the include independent of
-// the process working directory and of how the caller spelled the path.
+// Resolves a shader that is read from disk at run time. Generated headers embed
+// the source instead and do not use this path.
 [[nodiscard]] inline string resolve_external_shader(string_view path) {
     OC_ERROR_IF(path.empty(), "ExternalShader requires a file path");
     const std::filesystem::path file{std::string(path)};
@@ -61,18 +55,42 @@ namespace detail {
 //     #include OCARINA_HLSL(OcarinaRasterization/shaders/lighting.hlsl)
 //
 // expands to  #include "OcarinaRasterization/shaders/lighting.hlsl.hpp", the
-// path ocarina_shader_library() writes below its output directory. The
-// per-language names are aliases: the language already follows the extension.
+// path ocarina_shader_library() writes below its output directory. Prefer the
+// generated "ocarina_shaders.hpp" umbrella in editors that cannot resolve a
+// macro used in an include directive.
 #define OCARINA_STRINGIZE_(text) #text
 #define OCARINA_STRINGIZE(text) OCARINA_STRINGIZE_(text)
 #define OCARINA_SHADER(path) OCARINA_STRINGIZE_(path.hpp)
 #define OCARINA_GLSL(path) OCARINA_SHADER(path)
 #define OCARINA_HLSL(path) OCARINA_SHADER(path)
 #define OCARINA_SLANG(path) OCARINA_SHADER(path)
-// One external shader file: functions and variables it defines become callable
-// from any kernel that asks for them.
+
+// One external shader library: either a file read from disk, or - the normal
+// case for generated headers - a source text that the program already carries.
 class OC_DSL_API ExternalShader {
+private:
+    string include_name_;  // owned: path on disk, or the generated include name
+    string_view source_;   // embedded text; empty when the file is read at run time
+
+    void _attach(ocarina::Function &current) const noexcept {
+        if (source_.empty()) {
+            current.add_header(include_name_);
+        } else {
+            current.add_embedded_source(include_name_, source_);
+        }
+    }
+
 public:
+    // A library whose source is compiled into the program. `include_name` keeps
+    // the original extension for diagnostics, `source` must outlive the
+    // library (generated headers use static storage).
+    ExternalShader(string_view include_name, string_view source) noexcept
+        : include_name_(include_name), source_(source) {}
+
+    // A library read from disk when the shader is compiled.
+    explicit ExternalShader(string_view path) noexcept
+        : include_name_(detail::resolve_external_shader(path)) {}
+
     // A function declared by the library. `Ret` and `Args` are DSL types such as
     // Float3, Uint2 or Buffer<...>.
     template<typename Signature>
@@ -86,14 +104,14 @@ public:
     class Function<Ret(Args...)> {
     public:
         Function() = default;
-        Function(string path, string name) noexcept
-            : path_(ocarina::move(path)), name_(ocarina::move(name)) {}
+        Function(string_view include_name, string_view source, string_view name) noexcept
+            : include_name_(include_name), source_(source), name_(name) {}
 
-        // Emit a call to the external function. The library is included by the
+        // Emit a call to the external function. The library is compiled into the
         // stage the first time any of its symbols is used.
         decltype(auto) operator()(Args... args) const noexcept {
             ocarina::Function &current = *ocarina::Function::current();
-            current.add_header(path_);
+            _attach(current);
             ocarina::list<const Expression *> arguments{OC_EXPR(args)...};
             const CallExpr *call = current.call(Type::of<expr_value_t<Ret>>(), name_,
                                                 ocarina::move(arguments));
@@ -107,23 +125,36 @@ public:
         [[nodiscard]] string_view name() const noexcept { return name_; }
 
     private:
-        string path_;
+        void _attach(ocarina::Function &current) const noexcept {
+            if (source_.empty()) {
+                current.add_header(include_name_);
+            } else {
+                current.add_embedded_source(include_name_, source_);
+            }
+        }
+
+        string include_name_;
+        string_view source_;
         string name_;
     };
 
     // A variable declared by the library. `get()` materialises a reference to it
-    // inside the current kernel; the stage never declares it (the included file
-    // does), so only the name is emitted.
+    // inside the current kernel; the stage never declares it (the library
+    // provides it), so only the name is emitted.
     template<typename T>
     class Variable {
     public:
         Variable() = default;
-        Variable(string path, string name) noexcept
-            : path_(ocarina::move(path)), name_(ocarina::move(name)) {}
+        Variable(string_view include_name, string_view source, string_view name) noexcept
+            : include_name_(include_name), source_(source), name_(name) {}
 
         [[nodiscard]] Var<expr_value_t<T>> get() const noexcept {
             ocarina::Function &current = *ocarina::Function::current();
-            current.add_header(path_);
+            if (source_.empty()) {
+                current.add_header(include_name_);
+            } else {
+                current.add_embedded_source(include_name_, source_);
+            }
             return Var<expr_value_t<T>>(current.external(Type::of<expr_value_t<T>>(), name_));
         }
 
@@ -133,33 +164,30 @@ public:
         [[nodiscard]] string_view name() const noexcept { return name_; }
 
     private:
-        string path_;
+        string include_name_;
+        string_view source_;
         string name_;
     };
-
-    explicit ExternalShader(string_view path) noexcept
-        : path_(detail::resolve_external_shader(path)) {}
 
     // Include the library without referring to a specific symbol, for files that
     // only define types or macros a kernel needs.
     void include() const noexcept {
-        ocarina::Function::current()->add_header(path_);
+        _attach(*ocarina::Function::current());
     }
 
     template<typename Signature>
     [[nodiscard]] Function<Signature> function(string_view name) const noexcept {
-        return Function<Signature>(path_, string(name));
+        return Function<Signature>(include_name_, source_, name);
     }
 
     template<typename T>
     [[nodiscard]] Variable<T> variable(string_view name) const noexcept {
-        return Variable<T>(path_, string(name));
+        return Variable<T>(include_name_, source_, name);
     }
 
-    [[nodiscard]] string_view path() const noexcept { return path_; }
-
-private:
-    string path_;
+    [[nodiscard]] string_view include_name() const noexcept { return include_name_; }
+    [[nodiscard]] string_view source() const noexcept { return source_; }
+    [[nodiscard]] bool embedded() const noexcept { return !source_.empty(); }
 };
 
 }// namespace ocarina

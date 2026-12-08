@@ -23,6 +23,15 @@ class RefExpr;
 class CallExpr;
 class IfStmt;
 
+// An external shader library whose source travels inside the program. Generated
+// headers embed the text, so a compiled binary never reads shader files.
+struct EmbeddedShaderFile {
+    // Include name; its extension records the language the source was written
+    // in, which the stage comment and diagnostics use.
+    string name;
+    string source;
+};
+
 class CapturedResource : public Hashable {
 private:
     const Type *_type;
@@ -76,6 +85,10 @@ private:
     ocarina::map<const Expression *, uint> expr_to_argument_index_;
 
     ocarina::vector<string> headers_;
+
+    // External shader sources compiled into the stage instead of included from
+    // disk, so the emitted shader is self-contained.
+    ocarina::vector<EmbeddedShaderFile> embedded_sources_;
 
     /// appended argument for output
     ocarina::vector<Variable> appended_arguments_;
@@ -244,6 +257,13 @@ public:
     void for_each_header(Func &&func) const noexcept {
         std::for_each(headers_.begin(), headers_.end(), OC_FORWARD(func));
     }
+
+    template<typename Func>
+    void for_each_embedded_source(Func &&func) const noexcept {
+        std::for_each(embedded_sources_.begin(), embedded_sources_.end(), OC_FORWARD(func));
+    }
+
+    [[nodiscard]] bool has_embedded_sources() const noexcept { return !embedded_sources_.empty(); }
     void add_used_structure(const Type *type) noexcept;
     [[nodiscard]] const Usage &variable_usage(uint uid) const noexcept;
     [[nodiscard]] Usage &variable_usage(uint uid) noexcept;
@@ -357,6 +377,9 @@ public:
     // Record a source file the emitted stage must include. Duplicates are
     // ignored so several uses of one external library include it once.
     void add_header(string_view fn) noexcept;
+    // Compile an external shader library into this function. Duplicates are
+    // ignored by name.
+    void add_embedded_source(string_view name, string_view source) noexcept;
     // Reference to a variable defined by an included external shader. The
     // variable is never declared by the emitter, only named.
     [[nodiscard]] const RefExpr *external(const Type *type, string_view name) noexcept;
