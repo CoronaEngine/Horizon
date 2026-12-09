@@ -124,6 +124,16 @@ public:
         current.expr_statement(current.call(Type::of<void>(), name, ocarina::move(arguments)));
     }
 
+    // Build a value of a struct declared by the library: emits Name(field...)
+    // with the field order of the shader declaration.
+    template<typename S, typename... Args>
+    [[nodiscard]] ::ocarina::Var<S> construct(string_view type_name, const Args &...args) const noexcept {
+        ocarina::Function &current = *ocarina::Function::current();
+        attach(current);
+        ocarina::list<const Expression *> arguments{OC_EXPR(args)...};
+        return eval<S>(current.call(Type::of<S>(), type_name, ocarina::move(arguments)));
+    }
+
     // A global defined by the library, as a native Var: the node is a RefExpr
     // that emits only the name, so the stage never declares it. Outside a kernel
     // body the node belongs to the uniform context, exactly like a Var declared

@@ -167,11 +167,14 @@ int main(int argc, char **argv) {
         // files: GLSL face tint, HLSL lighting plus its gAmbient global, and a
         // Slang checkerboard. The struct members are typed, so the calls below
         // are checked by the C++ compiler.
+        // The HLSL library exports a struct; the generated factory builds the
+        // shader-side value and shadeMaterial takes it by value.
         Kernel fragment = [&](Float2 uv) {
             Float3 albedo = shader_library::face_tint_glsl::faceTint(uv) *
                             shader_library::pattern_slang::checkerFade(uv);
             Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
-            target() = make_float4(shader_library::lighting_hlsl::shadeAlbedo(albedo, normal) +
+            auto material = shader_library::lighting_hlsl::makeMaterial(albedo, 0.35f);
+            target() = make_float4(shader_library::lighting_hlsl::shadeMaterial(material, normal) +
                                        shader_library::lighting_hlsl::gAmbient,
                                    1.f);
         };
