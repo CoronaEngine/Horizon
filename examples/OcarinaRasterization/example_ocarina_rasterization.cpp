@@ -172,7 +172,7 @@ int main(int argc, char **argv) {
                             shader_library::pattern_slang::checkerFade(uv);
             Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
             target() = make_float4(shader_library::lighting_hlsl::shadeAlbedo(albedo, normal) +
-                                       shader_library::lighting_hlsl::gAmbient(),
+                                       shader_library::lighting_hlsl::gAmbient,
                                    1.f);
         };
 

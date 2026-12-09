@@ -125,12 +125,22 @@ public:
     }
 
     // A global defined by the library, as a native Var: the node is a RefExpr
-    // that emits only the name, so the stage never declares it.
+    // that emits only the name, so the stage never declares it. Outside a kernel
+    // body the node belongs to the uniform context, exactly like a Var declared
+    // outside a kernel, so a generated header can expose it as a static member.
     template<typename T>
     [[nodiscard]] T variable_of(string_view name) const noexcept {
-        ocarina::Function &current = *ocarina::Function::current();
-        attach(current);
-        return eval<T>(current.external(Type::of<expr_value_t<T>>(), name));
+        if (ocarina::Function::is_building_ast()) {
+            return eval<T>(ocarina::Function::current()->external(
+                Type::of<expr_value_t<T>>(), name, include_name_, source_));
+        }
+        ocarina::Function::push(ocarina::Function::uniform_context());
+        ++ocarina::detail::outer_var_context_depth;
+        const RefExpr *expression = ocarina::Function::current()->external(
+            Type::of<expr_value_t<T>>(), name, include_name_, source_);
+        T result{expression};
+        ocarina::detail::release_outer_var_context();
+        return result;
     }
     [[nodiscard]] string_view include_name() const noexcept { return include_name_; }
     [[nodiscard]] string_view source() const noexcept { return source_; }
