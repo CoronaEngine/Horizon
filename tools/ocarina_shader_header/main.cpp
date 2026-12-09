@@ -329,10 +329,9 @@ void write_header(const fs::path &output, const std::string &include_name, const
     if (!variables.empty()) header << '\n';
     for (const VariableInfo &variable : variables) {
         header << "    // " << variable.type << " " << variable.name << "\n"
-               << "    static ::ocarina::" << variable.type << " " << variable.name << "() noexcept {\n"
-               << "        return impl::library().variable_of<::ocarina::" << variable.type << ">(\""
-               << variable.name << "\");\n"
-               << "    }\n\n";
+               << "    inline static const ::ocarina::" << variable.type << " " << variable.name
+               << "{impl::library().variable_of<::ocarina::" << variable.type << ">(\""
+               << variable.name << "\")};\n\n";
     }
 
     header << "};\n\n"

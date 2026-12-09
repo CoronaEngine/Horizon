@@ -90,6 +90,11 @@ private:
     // disk, so the emitted shader is self-contained.
     ocarina::vector<EmbeddedShaderFile> embedded_sources_;
 
+    // Library of every external variable created here, keyed by variable uid.
+    ocarina::map<uint, EmbeddedShaderFile> external_files_;
+    // Refs already imported into this kernel, keyed by the outer expression.
+    ocarina::map<const Expression *, const RefExpr *> external_imports_;
+
     /// appended argument for output
     ocarina::vector<Variable> appended_arguments_;
 
@@ -381,8 +386,14 @@ public:
     // ignored by name.
     void add_embedded_source(string_view name, string_view source) noexcept;
     // Reference to a variable defined by an included external shader. The
-    // variable is never declared by the emitter, only named.
-    [[nodiscard]] const RefExpr *external(const Type *type, string_view name) noexcept;
+    // variable is never declared by the emitter, only named; the library source
+    // travels with it so a kernel that imports the variable also includes it.
+    [[nodiscard]] const RefExpr *external(const Type *type, string_view name,
+                                          string_view include_name, string_view source) noexcept;
+    [[nodiscard]] const EmbeddedShaderFile *external_file(uint uid) const noexcept;
+    // Import a reference created by another function (a Var declared outside the
+    // kernel) as an external symbol of this kernel.
+    [[nodiscard]] const Expression *import_external_expression(const Expression *expression) noexcept;
     [[nodiscard]] ScopeStmt *scope() noexcept;
     [[nodiscard]] IfStmt *if_(const Expression *expr) noexcept;
     [[nodiscard]] SwitchStmt *switch_(const Expression *expr) noexcept;

@@ -67,7 +67,11 @@ public:
 
         // raster SV outputs
         RASTER_POSITION,
-        RASTER_TARGET
+        RASTER_TARGET,
+
+        // A symbol defined by an external shader library: the emitter prints the
+        // name only, and the kernel imports it from the context that created it.
+        EXTERNAL
     };
 
     struct Data {
@@ -117,6 +121,9 @@ public:
     [[nodiscard]] uint32_t output_index() const noexcept;
     void set_output_index(uint32_t index) noexcept;
     [[nodiscard]] constexpr uint uid() const noexcept { return uid_; }
+    // The function that owns this variable's data. A variable created outside a
+    // kernel belongs to the uniform context.
+    [[nodiscard]] constexpr const Function *context() const noexcept { return context_; }
     [[nodiscard]] constexpr bool operator==(const Variable &rhs) const noexcept { return uid_ == rhs.uid_; }
     [[nodiscard]] string final_name() const noexcept;
     [[nodiscard]] Usage usage() const noexcept;
