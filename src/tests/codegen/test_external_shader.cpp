@@ -131,8 +131,21 @@ vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
     check(contains(generated.source, "test_library.hlsl"), "the generated header did not include the library");
     check(!contains(generated.source, "float3 gTestTint"), "the generated-header variable must not be declared");
 
+    // The struct is also a DSL type: the generated factory builds the
+    // shader-side value and functions take it by value.
+    Kernel material_kernel = [&](Float2 uv) -> Float4 {
+        auto material = shader_library::test_library_hlsl::makeMaterial(Float3(0.5f), 0.25f);
+        Float3 value = shader_library::test_library_hlsl::shadeMaterial(material, uv) +
+                       shader_library::test_library_hlsl::gTestTint;
+        return make_float4(value, 1.f);
+    };
+    const auto material_emitted =
+        AstToSlangSource::generate(*material_kernel.function(), context, false, true);
+    check(contains(material_emitted.source, "shadeMaterial("), "the struct parameter call is missing");
+    check(contains(material_emitted.source, "Material("), "the struct construction is missing");
+    check(!contains(material_emitted.source, "struct Material {"), "the stage must not redeclare the shader struct");
     // A struct declared by the shader arrives as a plain C++ aggregate.
-    using Material = shader_library::test_library_hlsl::Material;
+    using Material = shader_library::test_library_hlsl_shader::Material;
     Material material{float3(0.25f, 0.5f, 0.75f), 0.5f};
     check(material.roughness == 0.5f, "the reflected struct must keep its scalar field");
     check(material.albedo.x == 0.25f, "the reflected struct must keep its vector field");

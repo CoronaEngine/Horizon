@@ -32,11 +32,13 @@ namespace fs = std::filesystem;
 struct ParameterInfo {
     std::string type;
     std::string name;
+    bool is_struct{false};
 };
 
 struct FunctionInfo {
     std::string name;
     std::string return_type;
+    bool return_is_struct{false};
     std::vector<ParameterInfo> parameters;
 };
 
@@ -46,7 +48,8 @@ struct VariableInfo {
 };
 
 struct StructFieldInfo {
-    std::string type;
+    std::string type;        // value type of the aggregate: float3
+    std::string proxy_type;  // DSL type used by the factory: Float3
     std::string name;
 };
 
@@ -95,9 +98,14 @@ std::string escape_string(const std::string &text) {
     return escaped;
 }
 
+// Prefix used to keep the mirrored structs of different libraries apart.
+std::string g_struct_prefix;
+
+[[nodiscard]] std::string struct_cpp_name(const std::string &name);
+
 // Maps a Slang type onto the DSL type name. Returns an empty string for types
-// the DSL has no proxy for (arrays, structures, resource handles, ...).
-std::string map_type(slang::TypeReflection *type) {
+// the DSL has no proxy for. A reflected struct maps onto its mirrored C++ name.
+std::string map_type(slang::TypeReflection *type, bool *is_struct = nullptr) {
     if (type == nullptr) return {};
     using Kind = slang::TypeReflection::Kind;
     switch (type->getKind()) {
@@ -127,6 +135,12 @@ std::string map_type(slang::TypeReflection *type) {
             if (element != "Float" || rows < 2u || rows > 4u || columns < 2u || columns > 4u) return {};
             return "Float" + std::to_string(rows) + "x" + std::to_string(columns);
         }
+        case Kind::Struct: {
+            const char *name = type->getName();
+            if (name == nullptr || name[0] == '\0') return {};
+            if (is_struct != nullptr) *is_struct = true;
+            return struct_cpp_name(name);
+        }
         default: return {};
     }
 }
@@ -134,12 +148,30 @@ std::string map_type(slang::TypeReflection *type) {
 // Raw value spelling of a DSL proxy type (Float3 -> float3). Reflected struct
 // fields use it so the generated C++ struct is a plain aggregate of value types.
 std::string map_value_type(slang::TypeReflection *type) {
+    // A struct field of struct type is not supported by the mirror yet.
+    if (type != nullptr && type->getKind() == slang::TypeReflection::Kind::Struct) return {};
     std::string proxy = map_type(type);
     if (proxy.empty() || proxy == "void") return {};
     if (std::isupper(static_cast<unsigned char>(proxy.front()))) {
         proxy.front() = static_cast<char>(std::tolower(static_cast<unsigned char>(proxy.front())));
     }
     return proxy;
+}
+
+// Mirrored structs live in a namespace of their library and keep the shader's
+// own name: the stage prints the short name, so it must stay `Material`.
+[[nodiscard]] std::string struct_namespace() { return g_struct_prefix + "_shader"; }
+
+[[nodiscard]] std::string struct_cpp_name(const std::string &name) {
+    return struct_namespace() + "::" + sanitize_identifier(name);
+}
+
+// Value type -> DSL proxy type (float3 -> Float3) for factory parameters.
+[[nodiscard]] std::string to_proxy_type(std::string value_type) {
+    if (!value_type.empty() && std::islower(static_cast<unsigned char>(value_type.front()))) {
+        value_type.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(value_type.front())));
+    }
+    return value_type;
 }
 
 bool has_reference_modifier(slang::VariableReflection *parameter) {    return parameter->findModifier(slang::Modifier::Out) != nullptr ||
@@ -172,6 +204,7 @@ void reflect_module(slang::IModule *module, const std::string &source_name,
                 }
                 StructFieldInfo field_info;
                 field_info.type = map_value_type(field->getType());
+                field_info.proxy_type = to_proxy_type(field_info.type);
                 field_info.name = field->getName() != nullptr ? field->getName() : "";
                 if (field_info.type.empty() || field_info.name.empty()) {
                     supported = false;
@@ -193,7 +226,7 @@ void reflect_module(slang::IModule *module, const std::string &source_name,
             if (function == nullptr) continue;
             FunctionInfo info;
             info.name = function->getName();
-            info.return_type = map_type(function->getReturnType());
+            info.return_type = map_type(function->getReturnType(), &info.return_is_struct);
             if (info.return_type.empty()) {
                 std::cerr << "ocarina_shader_header: skipping " << info.name << " (unsupported return type)\n";
                 continue;
@@ -206,7 +239,7 @@ void reflect_module(slang::IModule *module, const std::string &source_name,
                     break;
                 }
                 ParameterInfo parameter_info;
-                parameter_info.type = map_type(parameter->getType());
+                parameter_info.type = map_type(parameter->getType(), &parameter_info.is_struct);
                 parameter_info.name = parameter->getName() != nullptr ? parameter->getName() : "arg";
                 if (parameter_info.type.empty()) {
                     supported = false;
@@ -255,8 +288,37 @@ void write_header(const fs::path &output, const std::string &include_name, const
            << "// Do not edit: rebuild the target to regenerate it.\n"
            << "#pragma once\n\n"
            << "#include \"dsl/api/external.h\"\n\n"
-           << "namespace " << name_space << " {\n\n"
-           << "struct " << symbol << " {\n"
+           << "namespace " << name_space << " {\n\n";
+
+    // Mirrored shader structs first, in a namespace of their own: the DSL keeps
+    // the shader's short name (Material) while the C++ type stays unique.
+    if (!structs.empty()) {
+        header << "namespace " << struct_namespace() << " {\n\n";
+        for (const StructInfo &structure : structs) {
+            header << "// struct " << structure.name << "\n"
+                   << "struct " << sanitize_identifier(structure.name) << " {\n";
+            for (const StructFieldInfo &field : structure.fields) {
+                // Inside namespace ocarina, so the value type needs no qualification.
+                header << "    " << field.type << " " << field.name << ";\n";
+            }
+            header << "};\n\n";
+        }
+        header << "}// namespace " << struct_namespace() << "\n\n";
+        header << "}// namespace " << name_space << "\n\n";
+        // Register each struct before anything uses Var<Struct>: the macro
+        // specializes the proxy, and the definition comes from the library.
+        for (const StructInfo &structure : structs) {
+            header << "OC_BUILTIN_STRUCT(" << name_space << "::" << struct_namespace() << ", "
+                   << sanitize_identifier(structure.name);
+            for (const StructFieldInfo &field : structure.fields) {
+                header << ", " << field.name;
+            }
+            header << ") {};\n\n";
+        }
+        header << "namespace " << name_space << " {\n\n";
+    }
+
+    header << "struct " << symbol << " {\n"
            << "    // Generated implementation detail: the embedded source and the\n"
            << "    // library handle the accessors below compile against.\n"
            << "    struct impl {\n"
@@ -271,27 +333,40 @@ void write_header(const fs::path &output, const std::string &include_name, const
            << "            return value;\n"
            << "        }\n";
     if (!spirv.empty()) {
-        header << "\n    // SPIR-V compiled from this file's entry points at build time.\n"
-               << "    inline static const ::ocarina::vector<uint32_t> spirv = {";
+        header << "\n        // SPIR-V compiled from this file's entry points at build time.\n"
+               << "        inline static const ::ocarina::vector<uint32_t> spirv = {";
         for (size_t index = 0u; index < spirv.size(); ++index) {
             if (index != 0u) header << ", ";
             header << spirv[index] << "u";
         }
         header << "};\n";
     }
-
     header << "    };\n";
 
-    // Reflected shader structs become plain C++ aggregates of value types.
+    // Struct factories: build a shader-side value from its field expressions.
     if (!structs.empty()) header << '\n';
     for (const StructInfo &structure : structs) {
-        header << "    // struct " << structure.name << "\n"
-               << "    struct " << structure.name << " {\n";
-        for (const StructFieldInfo &field : structure.fields) {
-            // Inside namespace ocarina, so the value type needs no qualification.
-            header << "        " << field.type << " " << field.name << ";\n";
+        header << "    // " << structure.name << "(";
+        for (size_t index = 0u; index < structure.fields.size(); ++index) {
+            if (index != 0u) header << ", ";
+            header << structure.fields[index].proxy_type << " " << structure.fields[index].name;
         }
-        header << "    };\n\n";
+        header << ")\n"
+               << "    static ::ocarina::Var<" << struct_cpp_name(structure.name) << "> make"
+               << structure.name << "(";
+        for (size_t index = 0u; index < structure.fields.size(); ++index) {
+            if (index != 0u) header << ", ";
+            header << "const ::ocarina::" << structure.fields[index].proxy_type << " &"
+                   << structure.fields[index].name;
+        }
+        header << ") noexcept {\n"
+               << "        return impl::library().construct<"
+               << struct_cpp_name(structure.name) << ">(\"" << structure.name << "\"";
+        for (const StructFieldInfo &field : structure.fields) {
+            header << ", " << field.name;
+        }
+        header << ");\n"
+               << "    }\n\n";
     }
 
     // Every reflected symbol is a static member: access is by class name, the
@@ -300,22 +375,28 @@ void write_header(const fs::path &output, const std::string &include_name, const
     if (!functions.empty()) header << '\n';
     for (const FunctionInfo &function : functions) {
         const bool is_void = function.return_type == "void";
+        const std::string return_type =
+            is_void ? "void"
+                    : (function.return_is_struct ? "::ocarina::Var<" + function.return_type + ">"
+                                                 : "::ocarina::" + function.return_type);
         header << "    // " << function.return_type << " " << function.name << "(";
         for (size_t index = 0u; index < function.parameters.size(); ++index) {
             if (index != 0u) header << ", ";
             header << function.parameters[index].type << " " << function.parameters[index].name;
         }
         header << ")\n"
-               << "    static " << (is_void ? "void" : "::ocarina::" + function.return_type) << " "
-               << function.name << "(";
+               << "    static " << return_type << " " << function.name << "(";
         for (size_t index = 0u; index < function.parameters.size(); ++index) {
             if (index != 0u) header << ", ";
-            header << "const ::ocarina::" << function.parameters[index].type << " &"
-                   << parameter_name(function.parameters[index].name, index);
+            const ParameterInfo &parameter = function.parameters[index];
+            header << "const "
+                   << (parameter.is_struct ? "::ocarina::Var<" + parameter.type + ">"
+                                           : "::ocarina::" + parameter.type)
+                   << " &" << parameter_name(parameter.name, index);
         }
         header << ") noexcept {\n"
                << "        " << (is_void ? "" : "return ") << "impl::library()."
-               << (is_void ? "call_statement" : "call<::ocarina::" + function.return_type + ">")
+               << (is_void ? "call_statement" : "call<" + return_type + ">")
                << "(\"" << function.name << "\"";
         for (size_t index = 0u; index < function.parameters.size(); ++index) {
             header << ", " << parameter_name(function.parameters[index].name, index);
@@ -412,6 +493,7 @@ int main(int argc, char **argv) {
     const std::string source = read_file(input);
     const std::string absolute_path = fs::absolute(input).generic_string();
     const std::string symbol = library_name(input);
+    g_struct_prefix = symbol;
 
     Slang::ComPtr<slang::IBlob> diagnostics;
     Slang::ComPtr<slang::IModule> module;
