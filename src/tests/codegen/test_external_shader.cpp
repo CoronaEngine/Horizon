@@ -71,14 +71,11 @@ vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
     check(lighting.include_name() == hlsl_path, "the include path must be the resolved absolute file");
     check(tinting.include_name() == glsl_path, "the GLSL library path was not resolved");
 
-    auto shade = lighting.function<Float3(Float3, Float3)>("shadeAlbedo");
-    auto tint_function = tinting.function<Float3(Float2)>("tint");
-    auto gain = lighting.variable<Float3>("gGain");
-
     Kernel kernel = [&](Float2 uv) -> Float4 {
         // The same library is used twice: the stage must include it once.
-        Float3 albedo = tint_function(uv) * tint_function(uv);
-        Float3 lit = shade(albedo, make_float3(0.f, 0.f, 1.f)) * gain.get();
+        Float3 albedo = tinting.call<Float3>("tint", uv) * tinting.call<Float3>("tint", uv);
+        Float3 lit = lighting.call<Float3>("shadeAlbedo", albedo, make_float3(0.f, 0.f, 1.f)) *
+                     lighting.variable_of<Float3>("gGain");
         return make_float4(lit, 1.f);
     };
 
@@ -106,8 +103,8 @@ vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
     // The generated header exposes the reflected functions and globals with
     // types, so this call is checked by the C++ compiler.
     Kernel generated_kernel = [&](Float2 uv) -> Float4 {
-        Float3 value = shader_library::test_library_hlsl.scaleTint(uv, 2.f) +
-                       shader_library::test_library_hlsl.gTestTint.get();
+        Float3 value = shader_library::test_library_hlsl::scaleTint(uv, 2.f) +
+                       shader_library::test_library_hlsl::gTestTint();
         return make_float4(value, 1.f);
     };
     const auto generated = AstToSlangSource::generate(*generated_kernel.function(), context, false, true);
@@ -116,6 +113,13 @@ vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
     check(contains(generated.source, "gTestTint"), "the generated-header variable reference is missing");
     check(contains(generated.source, "test_library.hlsl"), "the generated header did not include the library");
     check(!contains(generated.source, "float3 gTestTint"), "the generated-header variable must not be declared");
+
+    // A struct declared by the shader arrives as a plain C++ aggregate.
+    using Material = shader_library::test_library_hlsl::Material;
+    Material material{float3(0.25f, 0.5f, 0.75f), 0.5f};
+    check(material.roughness == 0.5f, "the reflected struct must keep its scalar field");
+    check(material.albedo.x == 0.25f, "the reflected struct must keep its vector field");
+    check(material.albedo.z == 0.75f, "the reflected struct must keep its vector field");
 
     std::filesystem::remove_all(directory);
     std::cout << emitted.source << std::endl;

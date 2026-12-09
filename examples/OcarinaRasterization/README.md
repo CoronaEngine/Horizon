@@ -68,11 +68,11 @@ ocarina_shader_library(OcarinaRasterizationExample
 #include OCARINA_SLANG(shaders/pattern.slang)
 
 Kernel fragment = [&](Float2 uv) {
-    Float3 albedo = shader_library::face_tint_glsl.faceTint(uv) *
-                    shader_library::pattern_slang.checkerFade(uv);
+    Float3 albedo = shader_library::face_tint_glsl::faceTint(uv) *
+                    shader_library::pattern_slang::checkerFade(uv);
     Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
-    target() = make_float4(shader_library::lighting_hlsl.shadeAlbedo(albedo, normal) +
-                               shader_library::lighting_hlsl.gAmbient.get(),
+    target() = make_float4(shader_library::lighting_hlsl::shadeAlbedo(albedo, normal) +
+                               shader_library::lighting_hlsl::gAmbient(),
                            1.f);
 };
 ```
@@ -81,18 +81,25 @@ What the generator writes for `shaders/lighting.hlsl`:
 
 ```cpp
 namespace ocarina::shader_library {
-struct lighting_hlsl_t {
-    // The shader text itself, so the compiled program never reads the file.
-    inline static const ::ocarina::string source = R"OCARINA_SHADER(...)OCARINA_SHADER";
-    inline static const ::ocarina::ExternalShader library{
-        "ocarina_embedded/shaders/lighting.hlsl", source};
+struct lighting_hlsl {
+    struct impl {
+        // The shader text itself, so the compiled program never reads the file.
+        inline static const ::ocarina::string source = R"OCARINA_SHADER(...)OCARINA_SHADER";
+        inline static const ::ocarina::ExternalShader library{
+            "ocarina_embedded/shaders/lighting.hlsl", source};
+    };
 
-    inline static const ::ocarina::ExternalShader::Function<Float3(Float3, Float3)> shadeAlbedo{
-        library.include_name(), library.source(), "shadeAlbedo"};
-    inline static const ::ocarina::ExternalShader::Variable<Float3> gAmbient{
-        library.include_name(), library.source(), "gAmbient"};
+    // Float3 shadeAlbedo(Float3 albedo, Float3 normal)
+    static ::ocarina::Float3 shadeAlbedo(const ::ocarina::Float3 &albedo,
+                                         const ::ocarina::Float3 &normal) noexcept {
+        return impl::library.call<::ocarina::Float3>("shadeAlbedo", albedo, normal);
+    }
+
+    // Float3 gAmbient
+    static ::ocarina::Float3 gAmbient() noexcept {
+        return impl::library.variable_of<::ocarina::Float3>("gAmbient");
+    }
 };
-inline const lighting_hlsl_t lighting_hlsl{};
 }
 ```
 
@@ -112,8 +119,13 @@ inline const lighting_hlsl_t lighting_hlsl{};
 - Only `in` parameters and scalar/vector/matrix types are exposed; functions
   with `out`/`inout` parameters or unsupported types are skipped with a message
   during generation.
-- `variable<T>(name).get()` reads a library global. Use `static` globals in the
-  library; a non-static one becomes a shader parameter.
+- Functions and globals are static members, so access is by class name
+  (`lighting_hlsl::shadeAlbedo`). A global is a static accessor returning a
+  native `Var` (`lighting_hlsl::gAmbient()`): it generates only a name, no
+  definition, and participates in expressions like any other DSL value. Use
+  `static` globals in the library; a non-static one becomes a shader parameter.
+- Shader structs are mirrored as plain C++ aggregates of value types
+  (`lighting_hlsl::Material { float3 albedo; float roughness; }`).
 - The language is chosen by the file extension: the embedded text is handed to
   the GLSL, HLSL or Slang front-end exactly as a file include would be. Each
   library is included once, and a callable that uses one propagates the include
