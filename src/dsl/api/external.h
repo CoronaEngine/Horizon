@@ -124,13 +124,14 @@ public:
         current.expr_statement(current.call(Type::of<void>(), name, ocarina::move(arguments)));
     }
 
+    // A global defined by the library, as a native Var: the node is a RefExpr
+    // that emits only the name, so the stage never declares it.
     template<typename T>
     [[nodiscard]] T variable_of(string_view name) const noexcept {
         ocarina::Function &current = *ocarina::Function::current();
         attach(current);
         return eval<T>(current.external(Type::of<expr_value_t<T>>(), name));
     }
-
     [[nodiscard]] string_view include_name() const noexcept { return include_name_; }
     [[nodiscard]] string_view source() const noexcept { return source_; }
     [[nodiscard]] bool embedded() const noexcept { return !source_.empty(); }
