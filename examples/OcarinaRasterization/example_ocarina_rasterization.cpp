@@ -168,11 +168,11 @@ int main(int argc, char **argv) {
         // Slang checkerboard. The struct members are typed, so the calls below
         // are checked by the C++ compiler.
         Kernel fragment = [&](Float2 uv) {
-            Float3 albedo = shader_library::face_tint_glsl.faceTint(uv) *
-                            shader_library::pattern_slang.checkerFade(uv);
+            Float3 albedo = shader_library::face_tint_glsl::faceTint(uv) *
+                            shader_library::pattern_slang::checkerFade(uv);
             Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
-            target() = make_float4(shader_library::lighting_hlsl.shadeAlbedo(albedo, normal) +
-                                       shader_library::lighting_hlsl.gAmbient.get(),
+            target() = make_float4(shader_library::lighting_hlsl::shadeAlbedo(albedo, normal) +
+                                       shader_library::lighting_hlsl::gAmbient(),
                                    1.f);
         };
 
