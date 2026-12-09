@@ -214,22 +214,51 @@ void write_header(const fs::path &output, const std::string &include_name, const
         header << "};\n";
     }
 
+    // Every reflected symbol becomes a concrete, non-template callable: the
+    // argument and return types are spelled out, so an editor resolves a call
+    // without instantiating any signature template.
     if (!functions.empty()) header << '\n';
     for (const FunctionInfo &function : functions) {
-        header << "    inline static const ::ocarina::ExternalShader::Function<" << function.return_type << "(";
+        const bool is_void = function.return_type == "void";
+        header << "    // " << function.return_type << " " << function.name << "(";
         for (size_t index = 0u; index < function.parameters.size(); ++index) {
             if (index != 0u) header << ", ";
             header << function.parameters[index].type;
         }
-        header << ")> " << function.name
-               << "{library.include_name(), library.source(), \"" << function.name << "\"};\n";
+        header << ")\n"
+               << "    struct " << function.name << "_function {\n"
+               << "        " << (is_void ? "void" : "[[nodiscard]] ::ocarina::" + function.return_type)
+               << " operator()(";
+        for (size_t index = 0u; index < function.parameters.size(); ++index) {
+            if (index != 0u) header << ", ";
+            header << "const ::ocarina::" << function.parameters[index].type << " &arg" << index;
+        }
+        header << ") const noexcept {\n"
+               << "            " << (is_void ? "" : "return ") << "library."
+               << (is_void ? "call_statement" : "call<::ocarina::" + function.return_type + ">")
+               << "(\"" << function.name << "\"";
+        for (size_t index = 0u; index < function.parameters.size(); ++index) {
+            header << ", arg" << index;
+        }
+        header << ");\n"
+               << "        }\n"
+               << "    };\n"
+               << "    inline static const " << function.name << "_function " << function.name << "{};\n\n";
     }
 
     if (!variables.empty()) header << '\n';
     for (const VariableInfo &variable : variables) {
-        header << "    inline static const ::ocarina::ExternalShader::Variable<" << variable.type << "> "
-               << variable.name << "{library.include_name(), library.source(), \"" << variable.name
-               << "\"};\n";
+        header << "    // " << variable.type << " " << variable.name << "\n"
+               << "    struct " << variable.name << "_variable {\n"
+               << "        [[nodiscard]] ::ocarina::" << variable.type << " get() const noexcept {\n"
+               << "            return library.variable_of<::ocarina::" << variable.type << ">(\""
+               << variable.name << "\");\n"
+               << "        }\n"
+               << "        [[nodiscard]] ::ocarina::" << variable.type << " operator()() const noexcept {\n"
+               << "            return get();\n"
+               << "        }\n"
+               << "    };\n"
+               << "    inline static const " << variable.name << "_variable " << variable.name << "{};\n\n";
     }
 
     header << "};\n\n"
