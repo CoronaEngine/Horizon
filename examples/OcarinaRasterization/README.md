@@ -71,8 +71,8 @@ Kernel fragment = [&](Float2 uv) {
     Float3 albedo = shader_library::face_tint_glsl::faceTint(uv) *
                     shader_library::pattern_slang::checkerFade(uv);
     Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
-    // The library's struct: built by the generated factory, taken by value.
-    auto material = shader_library::lighting_hlsl::makeMaterial(albedo, 0.35f);
+    // The shader's struct as a C++ value: fill it, then pass it by reference.
+    shader_library::lighting_hlsl::Material material{albedo, 0.35f};
     target() = make_float4(shader_library::lighting_hlsl::shadeMaterial(material, normal) +
                                shader_library::lighting_hlsl::gAmbient,
                            1.f);
@@ -127,10 +127,11 @@ struct lighting_hlsl {
   outside a kernel: it generates only a name, no definition, and the kernel that
   uses it imports the reference together with the library source. Use `static`
   globals in the library; a non-static one becomes a shader parameter.
-- Structs declared by a shader become DSL types: they are mirrored in
-  `<library>_shader::<Name>`, registered as externally provided structs (the
-  stage uses the library's own definition), and get a `make<Name>` factory that
-  emits `Name(fields...)`. Functions may take and return them by value.
+- A struct declared by a shader is mirrored as a C++ struct inside the library
+  (`lighting_hlsl::Material`) whose fields are DSL values: fill it with constants
+  or kernel expressions and pass it to the generated function, which emits the
+  shader-side `Material(...)` for you. Functions may also return it, and the
+  wrapper turns the result back into the C++ struct.
 - The language is chosen by the file extension: the embedded text is handed to
   the GLSL, HLSL or Slang front-end exactly as a file include would be. Each
   library is included once, and a callable that uses one propagates the include

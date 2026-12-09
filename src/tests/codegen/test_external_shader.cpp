@@ -134,8 +134,11 @@ vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
     // The struct is also a DSL type: the generated factory builds the
     // shader-side value and functions take it by value.
     Kernel material_kernel = [&](Float2 uv) -> Float4 {
-        auto material = shader_library::test_library_hlsl::makeMaterial(Float3(0.5f), 0.25f);
+        // A shader function may return the struct and another take it.
+        auto built = shader_library::test_library_hlsl::buildMaterial(Float3(0.5f), 0.25f);
+        shader_library::test_library_hlsl::Material material{Float3(0.5f), 0.25f};
         Float3 value = shader_library::test_library_hlsl::shadeMaterial(material, uv) +
+                       shader_library::test_library_hlsl::shadeMaterial(built, uv) +
                        shader_library::test_library_hlsl::gTestTint;
         return make_float4(value, 1.f);
     };
@@ -143,6 +146,7 @@ vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
         AstToSlangSource::generate(*material_kernel.function(), context, false, true);
     check(contains(material_emitted.source, "shadeMaterial("), "the struct parameter call is missing");
     check(contains(material_emitted.source, "Material("), "the struct construction is missing");
+    check(contains(material_emitted.source, "buildMaterial("), "the struct-returning call is missing");
     check(!contains(material_emitted.source, "struct Material {"), "the stage must not redeclare the shader struct");
     // A struct declared by the shader arrives as a plain C++ aggregate.
     using Material = shader_library::test_library_hlsl_shader::Material;
