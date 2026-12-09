@@ -260,10 +260,16 @@ void write_header(const fs::path &output, const std::string &include_name, const
            << "    // Generated implementation detail: the embedded source and the\n"
            << "    // library handle the accessors below compile against.\n"
            << "    struct impl {\n"
-           << "        inline static const ::ocarina::string source = R\"OCARINA_SHADER("
+           << "        static const ::ocarina::string &source() noexcept {\n"
+           << "            static const ::ocarina::string value = R\"OCARINA_SHADER("
            << source_text << ")OCARINA_SHADER\";\n"
-           << "        inline static const ::ocarina::ExternalShader library{\""
-           << escape_string(include_name) << "\", source};\n";
+           << "            return value;\n"
+           << "        }\n"
+           << "        static const ::ocarina::ExternalShader &library() noexcept {\n"
+           << "            static const ::ocarina::ExternalShader value{\""
+           << escape_string(include_name) << "\", source()};\n"
+           << "            return value;\n"
+           << "        }\n";
     if (!spirv.empty()) {
         header << "\n    // SPIR-V compiled from this file's entry points at build time.\n"
                << "    inline static const ::ocarina::vector<uint32_t> spirv = {";
@@ -308,7 +314,7 @@ void write_header(const fs::path &output, const std::string &include_name, const
                    << parameter_name(function.parameters[index].name, index);
         }
         header << ") noexcept {\n"
-               << "        " << (is_void ? "" : "return ") << "impl::library."
+               << "        " << (is_void ? "" : "return ") << "impl::library()."
                << (is_void ? "call_statement" : "call<::ocarina::" + function.return_type + ">")
                << "(\"" << function.name << "\"";
         for (size_t index = 0u; index < function.parameters.size(); ++index) {
@@ -324,7 +330,7 @@ void write_header(const fs::path &output, const std::string &include_name, const
     for (const VariableInfo &variable : variables) {
         header << "    // " << variable.type << " " << variable.name << "\n"
                << "    static ::ocarina::" << variable.type << " " << variable.name << "() noexcept {\n"
-               << "        return impl::library.variable_of<::ocarina::" << variable.type << ">(\""
+               << "        return impl::library().variable_of<::ocarina::" << variable.type << ">(\""
                << variable.name << "\");\n"
                << "    }\n\n";
     }
