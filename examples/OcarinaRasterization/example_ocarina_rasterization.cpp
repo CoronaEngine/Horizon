@@ -173,7 +173,7 @@ int main(int argc, char **argv) {
             Float3 albedo = shader_library::face_tint_glsl::faceTint(uv) *
                             shader_library::pattern_slang::checkerFade(uv);
             Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
-            auto material = shader_library::lighting_hlsl::makeMaterial(albedo, 0.35f);
+            shader_library::lighting_hlsl::Material material{albedo, 0.35f};
             target() = make_float4(shader_library::lighting_hlsl::shadeMaterial(material, normal) +
                                        shader_library::lighting_hlsl::gAmbient,
                                    1.f);

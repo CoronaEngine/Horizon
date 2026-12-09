@@ -139,7 +139,8 @@ std::string map_type(slang::TypeReflection *type, bool *is_struct = nullptr) {
             const char *name = type->getName();
             if (name == nullptr || name[0] == '\0') return {};
             if (is_struct != nullptr) *is_struct = true;
-            return struct_cpp_name(name);
+            // The shader's short name; emission qualifies it per context.
+            return sanitize_identifier(name);
         }
         default: return {};
     }
@@ -279,6 +280,15 @@ std::string parameter_name(const std::string &name, size_t index) {
     return name;
 }
 
+// Reflected declaration of a struct, used to convert a C++ value into the
+// shader's struct (and back) field by field.
+const StructInfo *find_struct(const std::vector<StructInfo> &structs, const std::string &name) {
+    for (const StructInfo &structure : structs) {
+        if (structure.name == name) return &structure;
+    }
+    return nullptr;
+}
+
 void write_header(const fs::path &output, const std::string &include_name, const std::string &display_path,
                   const std::string &name_space, const std::string &symbol, const std::string &source_text,
                   const std::vector<StructInfo> &structs, const std::vector<FunctionInfo> &functions,
@@ -343,30 +353,17 @@ void write_header(const fs::path &output, const std::string &include_name, const
     }
     header << "    };\n";
 
-    // Struct factories: build a shader-side value from its field expressions.
+    // Shader structs as C++ values: the fields are DSL types, so a value can be
+    // filled with constants or with kernel expressions and passed straight to
+    // the library functions below.
     if (!structs.empty()) header << '\n';
     for (const StructInfo &structure : structs) {
-        header << "    // " << structure.name << "(";
-        for (size_t index = 0u; index < structure.fields.size(); ++index) {
-            if (index != 0u) header << ", ";
-            header << structure.fields[index].proxy_type << " " << structure.fields[index].name;
-        }
-        header << ")\n"
-               << "    static ::ocarina::Var<" << struct_cpp_name(structure.name) << "> make"
-               << structure.name << "(";
-        for (size_t index = 0u; index < structure.fields.size(); ++index) {
-            if (index != 0u) header << ", ";
-            header << "const ::ocarina::" << structure.fields[index].proxy_type << " &"
-                   << structure.fields[index].name;
-        }
-        header << ") noexcept {\n"
-               << "        return impl::library().construct<"
-               << struct_cpp_name(structure.name) << ">(\"" << structure.name << "\"";
+        header << "    // struct " << structure.name << " (declared by the shader)\n"
+               << "    struct " << sanitize_identifier(structure.name) << " {\n";
         for (const StructFieldInfo &field : structure.fields) {
-            header << ", " << field.name;
+            header << "        ::ocarina::" << field.proxy_type << " " << field.name << ";\n";
         }
-        header << ");\n"
-               << "    }\n\n";
+        header << "    };\n\n";
     }
 
     // Every reflected symbol is a static member: access is by class name, the
@@ -377,7 +374,7 @@ void write_header(const fs::path &output, const std::string &include_name, const
         const bool is_void = function.return_type == "void";
         const std::string return_type =
             is_void ? "void"
-                    : (function.return_is_struct ? "::ocarina::Var<" + function.return_type + ">"
+                    : (function.return_is_struct ? function.return_type
                                                  : "::ocarina::" + function.return_type);
         header << "    // " << function.return_type << " " << function.name << "(";
         for (size_t index = 0u; index < function.parameters.size(); ++index) {
@@ -390,19 +387,61 @@ void write_header(const fs::path &output, const std::string &include_name, const
             if (index != 0u) header << ", ";
             const ParameterInfo &parameter = function.parameters[index];
             header << "const "
-                   << (parameter.is_struct ? "::ocarina::Var<" + parameter.type + ">"
+                   << (parameter.is_struct ? sanitize_identifier(parameter.type)
                                            : "::ocarina::" + parameter.type)
                    << " &" << parameter_name(parameter.name, index);
         }
-        header << ") noexcept {\n"
-               << "        " << (is_void ? "" : "return ") << "impl::library()."
-               << (is_void ? "call_statement" : "call<" + return_type + ">")
-               << "(\"" << function.name << "\"";
-        for (size_t index = 0u; index < function.parameters.size(); ++index) {
-            header << ", " << parameter_name(function.parameters[index].name, index);
+        header << ") noexcept {\n";
+
+        const auto emit_argument = [&](size_t index) {
+            const ParameterInfo &parameter = function.parameters[index];
+            const std::string name = parameter_name(parameter.name, index);
+            if (!parameter.is_struct) {
+                header << name;
+                return;
+            }
+            // Pass the C++ value as the shader struct: one field per member.
+            const StructInfo *structure = find_struct(structs, parameter.type);
+            header << "impl::library().construct<" << struct_namespace() << "::"
+                   << sanitize_identifier(parameter.type) << ">(\"" << parameter.type << "\"";
+            if (structure != nullptr) {
+                for (const StructFieldInfo &field : structure->fields) {
+                    header << ", " << name << "." << field.name;
+                }
+            }
+            header << ")";
+        };
+
+        if (function.return_is_struct) {
+            // Call, then turn the shader value back into the C++ struct.
+            header << "        auto value = impl::library().call<::ocarina::Var<"
+                   << struct_namespace() << "::" << sanitize_identifier(function.return_type) << ">>(\""
+                   << function.name << "\"";
+            for (size_t index = 0u; index < function.parameters.size(); ++index) {
+                header << ", ";
+                emit_argument(index);
+            }
+            header << ");\n"
+                   << "        return " << sanitize_identifier(function.return_type) << "{";
+            const StructInfo *structure = find_struct(structs, function.return_type);
+            if (structure != nullptr) {
+                for (size_t index = 0u; index < structure->fields.size(); ++index) {
+                    if (index != 0u) header << ", ";
+                    header << "value." << structure->fields[index].name;
+                }
+            }
+            header << "};\n";
+        } else {
+            header << "        " << (is_void ? "" : "return ") << "impl::library()."
+                   << (is_void ? "call_statement" : "call<" + return_type + ">")
+                   << "(\"" << function.name << "\"";
+            for (size_t index = 0u; index < function.parameters.size(); ++index) {
+                header << ", ";
+                emit_argument(index);
+            }
+            header << ");\n";
         }
-        header << ");\n"
-               << "    }\n\n";
+        header << "    }\n\n";
     }
 
     // A variable is materialised inside a kernel, so it is a static accessor;
