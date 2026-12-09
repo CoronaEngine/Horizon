@@ -187,7 +187,36 @@ public:
     // Include the library without referring to a specific symbol, for files that
     // only define types or macros a kernel needs.
     void include() const noexcept {
-        _attach(*ocarina::Function::current());
+        attach(*ocarina::Function::current());
+    }
+
+    // Attach this library to the stage currently being built.
+    void attach(ocarina::Function &function) const noexcept { _attach(function); }
+
+    // Generated headers use these instead of the templates below: the return
+    // type is spelled out, so a call site has a concrete type and an editor
+    // never has to instantiate a signature template.
+    template<typename Ret, typename... Args>
+    [[nodiscard]] Ret call(string_view name, const Args &...args) const noexcept {
+        ocarina::Function &current = *ocarina::Function::current();
+        attach(current);
+        ocarina::list<const Expression *> arguments{OC_EXPR(args)...};
+        return eval<Ret>(current.call(Type::of<expr_value_t<Ret>>(), name, ocarina::move(arguments)));
+    }
+
+    template<typename... Args>
+    void call_statement(string_view name, const Args &...args) const noexcept {
+        ocarina::Function &current = *ocarina::Function::current();
+        attach(current);
+        ocarina::list<const Expression *> arguments{OC_EXPR(args)...};
+        current.expr_statement(current.call(Type::of<void>(), name, ocarina::move(arguments)));
+    }
+
+    template<typename T>
+    [[nodiscard]] T variable_of(string_view name) const noexcept {
+        ocarina::Function &current = *ocarina::Function::current();
+        attach(current);
+        return eval<T>(current.external(Type::of<expr_value_t<T>>(), name));
     }
 
     template<typename Signature>
