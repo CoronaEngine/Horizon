@@ -27,6 +27,16 @@ bool is_uniform_expression(const Expression *expression) noexcept {
     }
     return false;
 }
+
+bool is_external_expression(const Expression *expression) noexcept {
+    if (auto *ref = dynamic_cast<const RefExpr *>(expression)) {
+        return ref->variable().tag() == Variable::Tag::EXTERNAL;
+    }
+    if (auto *member = dynamic_cast<const MemberExpr *>(expression)) {
+        return is_external_expression(member->parent());
+    }
+    return false;
+}
 }// namespace
 
 /// Find the CallExpr corresponding to func in function_stack_.
@@ -80,6 +90,12 @@ bool FunctionCorrector::is_from_invoker(const Expression *expression) noexcept {
 
 void FunctionCorrector::process_capture(const Expression *&expression, Function *cur_func) noexcept {
     if (expression->context() == cur_func) {
+        return;
+    }
+    // A symbol defined by an external shader library keeps its name; the kernel
+    // adopts it together with the library source that defines it.
+    if (is_external_expression(expression)) {
+        expression = cur_func->import_external_expression(expression);
         return;
     }
     // Vars declared outside a kernel live in the uniform context. Import the

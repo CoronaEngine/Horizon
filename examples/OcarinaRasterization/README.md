@@ -72,7 +72,7 @@ Kernel fragment = [&](Float2 uv) {
                     shader_library::pattern_slang::checkerFade(uv);
     Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
     target() = make_float4(shader_library::lighting_hlsl::shadeAlbedo(albedo, normal) +
-                               shader_library::lighting_hlsl::gAmbient(),
+                               shader_library::lighting_hlsl::gAmbient,
                            1.f);
 };
 ```
@@ -119,11 +119,12 @@ struct lighting_hlsl {
 - Only `in` parameters and scalar/vector/matrix types are exposed; functions
   with `out`/`inout` parameters or unsupported types are skipped with a message
   during generation.
-- Functions and globals are static members, so access is by class name
-  (`lighting_hlsl::shadeAlbedo`). A global is a static accessor returning a
-  native `Var` (`lighting_hlsl::gAmbient()`): it generates only a name, no
-  definition, and participates in expressions like any other DSL value. Use
-  `static` globals in the library; a non-static one becomes a shader parameter.
+- Functions and globals are static members addressed by class name
+  (`lighting_hlsl::shadeAlbedo`, `lighting_hlsl::gAmbient`). A global is a
+  native `Var` created while the program starts, just like a uniform declared
+  outside a kernel: it generates only a name, no definition, and the kernel that
+  uses it imports the reference together with the library source. Use `static`
+  globals in the library; a non-static one becomes a shader parameter.
 - Shader structs are mirrored as plain C++ aggregates of value types
   (`lighting_hlsl::Material { float3 albedo; float roughness; }`).
 - The language is chosen by the file extension: the embedded text is handed to

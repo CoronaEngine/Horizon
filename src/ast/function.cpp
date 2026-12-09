@@ -687,11 +687,65 @@ void Function::add_embedded_source(std::string_view name, std::string_view sourc
     }
 }
 
-const RefExpr *Function::external(const Type *type, string_view name) noexcept {
+const RefExpr *Function::external(const Type *type, string_view name,
+                                  string_view include_name, string_view source) noexcept {
     // The definition lives in the included file, so the emitter only prints the
     // name: the variable never joins a scope and is never declared here.
-    Variable var = create_variable(type, Variable::Tag::LOCAL, string(name), "", VarClass::LOCAL);
+    Variable var = create_variable(type, Variable::Tag::EXTERNAL, string(name), "", VarClass::LOCAL);
+    external_files_.emplace(var.uid(), EmbeddedShaderFile{string(include_name), string(source)});
+    // Exactly one include per library: a file-backed library is a header, an
+    // embedded one is its own source text.
+    if (source.empty()) {
+        add_header(include_name);
+    } else {
+        add_embedded_source(include_name, source);
+    }
     return _ref(var);
+}
+
+const EmbeddedShaderFile *Function::external_file(uint uid) const noexcept {
+    if (const auto iter = external_files_.find(uid); iter != external_files_.end()) {
+        return &iter->second;
+    }
+    return nullptr;
+}
+
+const Expression *Function::import_external_expression(const Expression *expression) noexcept {
+    if (auto *ref = dynamic_cast<const RefExpr *>(expression)) {
+        const Variable &outer = ref->variable();
+        if (outer.tag() != Variable::Tag::EXTERNAL) {
+            return expression;
+        }
+        if (const auto iter = external_imports_.find(expression); iter != external_imports_.end()) {
+            return iter->second;
+        }
+        // Re-create the symbol in this kernel: same name, same library, but the
+        // node now belongs to the function that emits it.
+        Variable imported = create_variable(outer.type(), Variable::Tag::EXTERNAL,
+                                            outer.final_name(), "", VarClass::LOCAL);
+        if (const EmbeddedShaderFile *file = outer.context()->external_file(outer.uid())) {
+            external_files_.emplace(imported.uid(), *file);
+            if (file->source.empty()) {
+                add_header(file->name);
+            } else {
+                add_embedded_source(file->name, file->source);
+            }
+        }
+        const RefExpr *ret = _ref(imported);
+        external_imports_.emplace(expression, ret);
+        return ret;
+    }
+    if (auto *member = dynamic_cast<const MemberExpr *>(expression)) {
+        const Expression *parent = import_external_expression(member->parent());
+        if (parent == member->parent()) {
+            return expression;
+        }
+        if (member->is_swizzle()) {
+            return swizzle(member->type(), parent, member->member_index(), member->swizzle_size());
+        }
+        return this->member(member->type(), parent, member->member_index());
+    }
+    return expression;
 }
 
 IfStmt *Function::if_(const Expression *expr) noexcept {

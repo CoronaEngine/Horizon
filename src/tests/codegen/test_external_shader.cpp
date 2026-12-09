@@ -20,6 +20,12 @@
 
 using namespace ocarina;
 
+// Probe: a Var and an external-shader Var created during static initialisation.
+namespace {
+const char *kProbeSource = "static const float3 gProbe = float3(1.0f, 2.0f, 3.0f);";
+ocarina::ExternalShader g_probe_library{"ocarina_embedded/probe.hlsl", kProbeSource};
+}
+
 namespace {
 
 void check(bool condition, const char *message) {
@@ -50,6 +56,10 @@ void write_file(const std::filesystem::path &path, const std::string &text) {
 }// namespace
 
 int main() {
+    // A Var created outside a kernel body (like a uniform) still emits as the
+    // external symbol's name once a kernel imports it.
+    ocarina::Float3 probe_value = g_probe_library.variable_of<ocarina::Float3>("gProbe");
+    std::cerr << "probe uniform created\n";
     // Temporary libraries next to each other so the test is self-contained.
     const auto directory = std::filesystem::temp_directory_path() / "ocarina_external_shader_test";
     std::filesystem::create_directories(directory);
@@ -102,9 +112,16 @@ vec3 tint(float2 uv) { return vec3(uv.x, uv.y, 1.0); }
 
     // The generated header exposes the reflected functions and globals with
     // types, so this call is checked by the C++ compiler.
+    Kernel probe_kernel = [&](Float2 uv) -> Float4 {
+        return make_float4(probe_value, 1.f);
+    };
+    const auto probe_emitted = AstToSlangSource::generate(*probe_kernel.function(), context, false, true);
+    check(contains(probe_emitted.source, "gProbe"), "the external Var outside a kernel must emit its name");
+    std::cerr << "probe emits name\n";
+
     Kernel generated_kernel = [&](Float2 uv) -> Float4 {
         Float3 value = shader_library::test_library_hlsl::scaleTint(uv, 2.f) +
-                       shader_library::test_library_hlsl::gTestTint();
+                       shader_library::test_library_hlsl::gTestTint;
         return make_float4(value, 1.f);
     };
     const auto generated = AstToSlangSource::generate(*generated_kernel.function(), context, false, true);
