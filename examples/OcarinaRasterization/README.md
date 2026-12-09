@@ -71,7 +71,9 @@ Kernel fragment = [&](Float2 uv) {
     Float3 albedo = shader_library::face_tint_glsl::faceTint(uv) *
                     shader_library::pattern_slang::checkerFade(uv);
     Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
-    target() = make_float4(shader_library::lighting_hlsl::shadeAlbedo(albedo, normal) +
+    // The library's struct: built by the generated factory, taken by value.
+    auto material = shader_library::lighting_hlsl::makeMaterial(albedo, 0.35f);
+    target() = make_float4(shader_library::lighting_hlsl::shadeMaterial(material, normal) +
                                shader_library::lighting_hlsl::gAmbient,
                            1.f);
 };
@@ -125,8 +127,10 @@ struct lighting_hlsl {
   outside a kernel: it generates only a name, no definition, and the kernel that
   uses it imports the reference together with the library source. Use `static`
   globals in the library; a non-static one becomes a shader parameter.
-- Shader structs are mirrored as plain C++ aggregates of value types
-  (`lighting_hlsl::Material { float3 albedo; float roughness; }`).
+- Structs declared by a shader become DSL types: they are mirrored in
+  `<library>_shader::<Name>`, registered as externally provided structs (the
+  stage uses the library's own definition), and get a `make<Name>` factory that
+  emits `Name(fields...)`. Functions may take and return them by value.
 - The language is chosen by the file extension: the embedded text is handed to
   the GLSL, HLSL or Slang front-end exactly as a file include would be. Each
   library is included once, and a callable that uses one propagates the include
