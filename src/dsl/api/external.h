@@ -50,18 +50,6 @@ namespace detail {
 }// namespace detail
 
 namespace detail {
-// Result of calling an external shader function: the DSL value type, or void.
-// Spelled out so call sites have a concrete type instead of a deduced
-// 'decltype(auto)', which editors cannot always resolve.
-template<typename Ret, bool IsVoid = std::is_void_v<Ret>>
-struct external_result {
-    using type = Var<expr_value_t<Ret>>;
-};
-
-template<typename Ret>
-struct external_result<Ret, true> {
-    using type = void;
-};
 }// namespace detail
 
 // Include the header generated for an external shader library without spelling
@@ -119,6 +107,12 @@ public:
 
     template<typename Ret, typename... Args>
     class Function<Ret(Args...)> {
+        // The generated header spells the signature with DSL types, like the
+        // legacy FunctionProxy: the return type is that type itself, never a
+        // deduced alias, so an editor resolves a call without instantiating it.
+        static_assert(std::is_void_v<Ret> || std::is_same_v<Ret, Var<expr_value_t<Ret>>>,
+                      "an external shader signature must use DSL types such as Float3 or Uint2");
+
     public:
         Function() = default;
         Function(string_view include_name, string_view source, string_view name) noexcept
@@ -126,30 +120,30 @@ public:
 
         // Emit a call to the external function. The library is compiled into the
         // stage the first time any of its symbols is used.
-        using result_type = typename detail::external_result<Ret>::type;
+        Ret operator()(const Args &...args) const noexcept
+        requires (!std::is_void_v<Ret>)
+        {
+            return eval<Ret>(_call(args...));
+        }
 
-        result_type operator()(Args... args) const noexcept {
-            ocarina::Function &current = *ocarina::Function::current();
-            _attach(current);
-            ocarina::list<const Expression *> arguments{OC_EXPR(args)...};
-            const CallExpr *call = current.call(Type::of<expr_value_t<Ret>>(), name_,
-                                                ocarina::move(arguments));
-            if constexpr (std::is_void_v<Ret>) {
-                current.expr_statement(call);
-            } else {
-                return eval<Ret>(call);
-            }
+        void operator()(const Args &...args) const noexcept
+        requires (std::is_void_v<Ret>)
+        {
+            ocarina::Function::current()->expr_statement(_call(args...));
         }
 
         [[nodiscard]] string_view name() const noexcept { return name_; }
 
     private:
-        void _attach(ocarina::Function &current) const noexcept {
+        const CallExpr *_call(const Args &...args) const noexcept {
+            ocarina::Function &current = *ocarina::Function::current();
             if (source_.empty()) {
                 current.add_header(include_name_);
             } else {
                 current.add_embedded_source(include_name_, source_);
             }
+            ocarina::list<const Expression *> arguments{OC_EXPR(args)...};
+            return current.call(Type::of<expr_value_t<Ret>>(), name_, ocarina::move(arguments));
         }
 
         string include_name_;
@@ -167,18 +161,20 @@ public:
         Variable(string_view include_name, string_view source, string_view name) noexcept
             : include_name_(include_name), source_(source), name_(name) {}
 
-        [[nodiscard]] Var<expr_value_t<T>> get() const noexcept {
+        [[nodiscard]] T get() const noexcept {
+            static_assert(std::is_same_v<T, Var<expr_value_t<T>>>,
+                          "an external shader variable must use a DSL type such as Float3");
             ocarina::Function &current = *ocarina::Function::current();
             if (source_.empty()) {
                 current.add_header(include_name_);
             } else {
                 current.add_embedded_source(include_name_, source_);
             }
-            return Var<expr_value_t<T>>(current.external(Type::of<expr_value_t<T>>(), name_));
+            return eval<T>(current.external(Type::of<expr_value_t<T>>(), name_));
         }
 
         // Convenience so a variable reads like a value: `scale()`.
-        [[nodiscard]] Var<expr_value_t<T>> operator()() const noexcept { return get(); }
+        [[nodiscard]] T operator()() const noexcept { return get(); }
 
         [[nodiscard]] string_view name() const noexcept { return name_; }
 
