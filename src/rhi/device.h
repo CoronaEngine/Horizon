@@ -49,6 +49,7 @@ class Shader;
 
 class Stream;
 class Swapchain;
+class RasterPipeline;
 
 class Texture3D;
 
@@ -326,6 +327,11 @@ public:
     [[nodiscard]] Texture2D create_render_target(uint2 res, PixelStorage storage,
                                                  TextureUsageFlags usage,
                                                  const string &desc = "") const noexcept;
+    // Texture usable as a raster attachment. `usage` adds RenderTarget or
+    // DepthStencil to the backend image usage flags.
+    [[nodiscard]] Texture2D create_texture2d(uint2 res, PixelStorage storage,
+                                             TextureUsageFlags usage,
+                                             const string &desc = "") const noexcept;
     // Windowed presentation surface for raster output.
     [[nodiscard]] Swapchain create_swapchain(const SwapchainDesc &desc) const noexcept;
     [[nodiscard]] Texture2D create_texture2d_from_external(uint external_handle, const string &desc = "") const noexcept;
@@ -352,6 +358,18 @@ public:
             return compile(kernel, shader_desc, tag, options);
         });
     }
+
+    // Compile a raster pipeline, mirroring compile() for compute shaders. The
+    // vertex ABI is derived from the vertex kernel unless desc spells it out.
+    template<typename V, typename F>
+    [[nodiscard]] RasterPipeline compile_raster(const Kernel<V> &vertex, const Kernel<F> &fragment,
+                                                RasterPipelineDesc desc = {},
+                                                const string &description = "") const noexcept;
+
+    template<typename V, typename F>
+    [[nodiscard]] auto async_compile_raster(Kernel<V> &&vertex, Kernel<F> &&fragment,
+                                            RasterPipelineDesc desc = {},
+                                            const string &description = "") const noexcept;
 
     [[nodiscard]] handle_ty create_shader_from_file(const std::string &file_name, ShaderType shader_type, std::set<std::string> &options) {
         return impl_->create_shader_from_file(file_name, shader_type, options);

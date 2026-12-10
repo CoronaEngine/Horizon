@@ -77,10 +77,11 @@ RasterPipeline::RasterPipeline(Device::Impl *device, ocarina::shared_ptr<Functio
 RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D &depth,
                                         handle_ty vertex_buffer, handle_ty index_buffer,
                                         uint32_t index_count, bool index_32bit,
-                                        bool clear) const noexcept {
+                                        bool clear, float4 clear_color,
+                                        float clear_depth) const noexcept {
     return RasterDrawCommand::create(handle(), color.handle(), depth.handle(),
                                      vertex_buffer, index_buffer, index_count,
-                                     index_32bit, clear);
+                                     index_32bit, clear, clear_color, clear_depth);
 }
 
 }// namespace ocarina

@@ -361,9 +361,12 @@ void VkRasterPipeline::launch(handle_ty stream, RasterDrawCommand *cmd) noexcept
     // layout (their previous contents are discarded) and end in PRESENT_SRC.
     const bool presentable = color_texture->presentable();
 
+    // The clear values belong to the draw, so one pipeline can clear different
+    // targets with different values.
+    const float4 clear_color = cmd->clear_color();
     std::array<VkClearValue, 2> clear_values{};
-    clear_values[0].color = {{desc_.clear_color.x, desc_.clear_color.y, desc_.clear_color.z, desc_.clear_color.w}};
-    clear_values[1].depthStencil = {desc_.clear_depth, 0u};
+    clear_values[0].color = {{clear_color.x, clear_color.y, clear_color.z, clear_color.w}};
+    clear_values[1].depthStencil = {cmd->clear_depth(), 0u};
 
     const auto body = [&](VkCommandBuffer cb) {
         image_barrier(cb, color_texture->vk_image(), VK_IMAGE_ASPECT_COLOR_BIT,
