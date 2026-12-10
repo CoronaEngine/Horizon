@@ -3,16 +3,19 @@
 #include "Baseline/Mesh/BaselineMesh.h"
 #include "Baseline/RayTrace/BaselineRayTrace.h"
 #include "Baseline/Ocarina/BaselineOcarina.h"
+#include "Baseline/Raster/BaselineRaster.h"
 #include "Baseline/Slang/BaselineSlang.h"
 #include "Disney/EDSL/DisneyEdsl.h"
 #include "Disney/Mesh/DisneyMesh.h"
 #include "Disney/RayTrace/DisneyRayTrace.h"
 #include "Disney/Ocarina/DisneyOcarina.h"
+#include "Disney/Raster/DisneyRaster.h"
 #include "Disney/Slang/DisneySlang.h"
 #include "DrawStress/EDSL/DrawStressEdsl.h"
 #include "DrawStress/Mesh/DrawStressMesh.h"
 #include "DrawStress/RayTrace/DrawStressRayTrace.h"
 #include "DrawStress/Ocarina/DrawStressOcarina.h"
+#include "DrawStress/Raster/DrawStressRaster.h"
 #include "DrawStress/Slang/DrawStressSlang.h"
 #include "Feature/EdslFeature.h"
 
@@ -69,8 +72,11 @@ int main(int argc, char** argv)
             else if (mode == "drawstress_raytrace") example = std::make_unique<DrawStressRayTrace>(native_window);
             else if (mode == "edsl_feature") example = std::make_unique<EdslFeature>(native_window);
             else if (mode == "baseline_ocarina") example = std::make_unique<BaselineOcarina>(native_window);
+            else if (mode == "baseline_raster") example = std::make_unique<BaselineRaster>(native_window);
             else if (mode == "disney_ocarina") example = std::make_unique<DisneyOcarina>(native_window);
+            else if (mode == "disney_raster") example = std::make_unique<DisneyRaster>(native_window);
             else if (mode == "drawstress_ocarina") example = std::make_unique<DrawStressOcarina>(native_window);
+            else if (mode == "drawstress_raster") example = std::make_unique<DrawStressRaster>(native_window);
             else example = std::make_unique<BaselineEdsl>(native_window);
 
             constexpr double fixed_dt = 0.0;
