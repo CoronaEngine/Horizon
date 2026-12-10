@@ -59,9 +59,14 @@ Texture2D Device::create_texture2d(ocarina::uint2 res, ocarina::PixelStorage sto
     return create<Texture2D>(res, storage, 1, desc);
 }
 
+Texture2D Device::create_texture2d(ocarina::uint2 res, ocarina::PixelStorage storage,
+                                   TextureUsageFlags usage, const std::string &desc) const noexcept {
+    return create<Texture2D>(res, storage, 1, usage, desc);
+}
+
 Texture2D Device::create_render_target(ocarina::uint2 res, ocarina::PixelStorage storage,
                                        TextureUsageFlags usage, const std::string &desc) const noexcept {
-    return create<Texture2D>(res, storage, 1, usage, desc);
+    return create_texture2d(res, storage, usage, desc);
 }
 
 Swapchain Device::create_swapchain(const SwapchainDesc &desc) const noexcept {

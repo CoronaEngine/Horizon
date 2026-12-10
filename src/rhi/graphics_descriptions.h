@@ -363,9 +363,6 @@ struct RasterPipelineDesc {
     bool depth_write = true;
     SamplerCompareFunc depth_compare = SamplerCompareFunc::L;
     bool blend_enable = false;
-    // Values used when a draw clears its targets.
-    float4 clear_color = {0.f, 0.f, 0.f, 1.f};
-    float clear_depth = 1.f;
 };
 
 enum class MultiSampleCount : uint8_t {    SAMPLE_COUNT_1 = 0, ///< 1 sample per pixel.

@@ -39,10 +39,25 @@ public:
 
     // Record one indexed draw of `index_count` indices from `index`. Vertex and
     // index buffers are addressed by their RHI buffer handle (device address).
+    // The clear values belong to this draw, not to the pipeline.
     [[nodiscard]] RasterDrawCommand *draw(const Texture2D &color, const Texture2D &depth,
                                           handle_ty vertex_buffer, handle_ty index_buffer,
                                           uint32_t index_count, bool index_32bit = true,
-                                          bool clear = true) const noexcept;
+                                          bool clear = true,
+                                          float4 clear_color = {0.f, 0.f, 0.f, 1.f},
+                                          float clear_depth = 1.f) const noexcept;
+
+    // Typed overload: the buffers already carry their device addresses.
+    template<typename TV, typename TI>
+    [[nodiscard]] RasterDrawCommand *draw(const Texture2D &color, const Texture2D &depth,
+                                          const Buffer<TV> &vertices, const Buffer<TI> &indices,
+                                          uint32_t index_count, bool index_32bit = true,
+                                          bool clear = true,
+                                          float4 clear_color = {0.f, 0.f, 0.f, 1.f},
+                                          float clear_depth = 1.f) const noexcept {
+        return draw(color, depth, vertices.handle(), indices.handle(), index_count,
+                    index_32bit, clear, clear_color, clear_depth);
+    }
 };
 
 // Derives the vertex input layout from the vertex kernel's parameter list: one
@@ -53,12 +68,28 @@ public:
 
 // Create a raster pipeline from the two DSL entry points and the vertex ABI.
 template<typename V, typename F>
+RasterPipeline Device::compile_raster(const Kernel<V> &vertex, const Kernel<F> &fragment,
+                                      RasterPipelineDesc desc, const string &description) const noexcept {
+    return create<RasterPipeline>(vertex.function(), fragment.function(),
+                                  ocarina::move(desc), description);
+}
+
+template<typename V, typename F>
+auto Device::async_compile_raster(Kernel<V> &&vertex, Kernel<F> &&fragment,
+                                  RasterPipelineDesc desc, const string &description) const noexcept {
+    return async([this, vertex = ocarina::move(vertex), fragment = ocarina::move(fragment),
+                  desc = ocarina::move(desc), description]() mutable {
+        return compile_raster(vertex, fragment, ocarina::move(desc), description);
+    });
+}
+
+// Sugar for device.compile_raster(...), kept for symmetry with the old entry.
+template<typename V, typename F>
 [[nodiscard]] RasterPipeline create_raster_pipeline(const Device &device, const Kernel<V> &vertex,
                                                     const Kernel<F> &fragment,
                                                     RasterPipelineDesc desc = {},
                                                     const string &description = "") noexcept {
-    return device.create<RasterPipeline>(vertex.function(), fragment.function(),
-                                         ocarina::move(desc), description);
+    return device.compile_raster(vertex, fragment, ocarina::move(desc), description);
 }
 
 }// namespace ocarina

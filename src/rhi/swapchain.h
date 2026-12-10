@@ -6,9 +6,9 @@
 //
 //     Swapchain swapchain = device.create_swapchain({uint2{800, 600}, window_handle});
 //     for (;;) {
-//         swapchain.acquire();
-//         stream << pipeline.draw(swapchain.image(), depth, ...) << synchronize() << commit();
-//         swapchain.present();
+//         const Texture2D &frame = swapchain.begin_frame(stream);
+//         stream << pipeline.draw(frame, depth, ...) << ocarina::commit();
+//         swapchain.end_frame(stream);   // waits for the frame, then presents
 //     }
 //
 #pragma once
@@ -49,6 +49,13 @@ public:
     void acquire() noexcept { impl()->acquire(); }
     [[nodiscard]] const Texture2D &image() const noexcept { return impl()->image(); }
     void present() noexcept { impl()->present(); }
+
+    // Frame helpers so a frame cannot be presented before its work completed:
+    // begin_frame acquires the next image and returns it, end_frame waits for the
+    // queued commands and presents. The stream passed to begin_frame is kept for
+    // symmetry with end_frame and for backends that pipeline acquisitions.
+    [[nodiscard]] const Texture2D &begin_frame(Stream &stream) noexcept;
+    void end_frame(Stream &stream) noexcept;
     void readback(void *destination) noexcept { impl()->readback(destination); }
     [[nodiscard]] uint2 size() const noexcept { return impl()->size(); }
 };

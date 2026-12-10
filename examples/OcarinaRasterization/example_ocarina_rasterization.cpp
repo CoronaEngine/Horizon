@@ -180,14 +180,12 @@ int main(int argc, char **argv) {
         };
 
         // The vertex ABI comes from the vertex kernel's parameter list
-        // (Float3 position, Float2 uv), so no stride or attributes are written
-        // here; only the fixed-function state that has a default is left.
+        // (Float3 position, Float2 uv), so only the fixed-function state is left.
         RasterPipelineDesc desc;
-        ocarina::RasterPipeline pipeline =
-            ocarina::create_raster_pipeline(device, vertex, fragment, desc, "ocarina_rasterization");
+        ocarina::RasterPipeline pipeline = device.compile_raster(vertex, fragment, desc, "ocarina_rasterization");
 
-        Texture2D depth = device.create_render_target(make_uint2(kWidth, kHeight), PixelStorage::D32F,
-                                                      TextureUsageFlags::DepthStencil, "raster_depth");
+        Texture2D depth = device.create_texture2d(make_uint2(kWidth, kHeight), PixelStorage::D32F,
+                                                  TextureUsageFlags::DepthStencil, "raster_depth");
 
         // OCARINA_RASTER_SNAPSHOT=<file.png> renders to an offscreen target and
         // saves it. OCARINA_RASTER_MODE=swapchain|readback|draw overrides the
@@ -212,8 +210,8 @@ int main(int argc, char **argv) {
             swapchain_desc.window_handle = reinterpret_cast<uint64_t>(native_window);
             swapchain = device.create_swapchain(swapchain_desc);
         } else {
-            color = device.create_render_target(make_uint2(kWidth, kHeight), PixelStorage::BYTE4,
-                                                TextureUsageFlags::RenderTarget, "raster_color");
+            color = device.create_texture2d(make_uint2(kWidth, kHeight), PixelStorage::BYTE4,
+                                            TextureUsageFlags::RenderTarget, "raster_color");
         }
 
         const auto source_vertices = cube_vertices();
@@ -243,18 +241,22 @@ int main(int argc, char **argv) {
             const float animation_time = snapshot_path.empty() ? static_cast<float>(now) : 1.f;
             const auto vertices = rotate_cube(source_vertices, animation_time);
 
-            if (use_swapchain) swapchain.acquire();
-            const Texture2D &target = use_swapchain ? swapchain.image() : color;
+            // begin_frame acquires the presentation image for this frame;
+            // end_frame waits for the queued work and presents it.
+            const Texture2D *target = use_swapchain ? &swapchain.begin_frame(stream) : &color;
             stream << vertex_buffer.upload(vertices.data())
-                   << pipeline.draw(target, depth, vertex_buffer.handle(), index_buffer.handle(), kIndexCount)
+                   << pipeline.draw(*target, depth, vertex_buffer, index_buffer, kIndexCount)
                    << commit();
 
             if (use_swapchain) {
-                // The draw must complete before the image is handed to the
-                // presentation engine; no CPU readback is involved.
-                stream.wait();
-                if (!snapshot_path.empty()) swapchain.readback(pixels.data());
-                swapchain.present();
+                if (snapshot_path.empty()) {
+                    swapchain.end_frame(stream);
+                } else {
+                    // A snapshot needs the presented image in host memory.
+                    stream.wait();
+                    swapchain.readback(pixels.data());
+                    swapchain.present();
+                }
             } else {
                 stream.wait();
                 if (readback_enabled) {

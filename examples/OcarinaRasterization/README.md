@@ -41,8 +41,10 @@ from its type (Float/Float2/Float3/Float4/Uint...). Only the fixed-function
 state that has no default is written down:
 
 ```cpp
-RasterPipelineDesc desc;   // defaults: triangles, depth test on, no blending
-RasterPipeline pipeline = create_raster_pipeline(device, vertex, fragment, desc, "ocarina_rasterization");
+// Same shape as device.compile(kernel) for compute: creation goes through the
+// device, the description only carries fixed-function state.
+ocarina::RasterPipeline pipeline =
+    device.compile_raster(vertex, fragment, {}, "ocarina_rasterization");
 ```
 
 `ocarina::vertex_input_layout(vertex_function)` exposes the same derivation, and
@@ -149,15 +151,17 @@ them only on devices with a known warp32 subgroup contract.
 A render target is an ordinary `Texture2D` created with attachment usage:
 
 ```cpp
-Texture2D color = device.create_render_target({800, 600}, PixelStorage::BYTE4,
-                                              TextureUsageFlags::RenderTarget, "raster_color");
-Texture2D depth = device.create_render_target({800, 600}, PixelStorage::D32F,
-                                              TextureUsageFlags::DepthStencil, "raster_depth");
+Texture2D color = device.create_texture2d({800, 600}, PixelStorage::BYTE4,
+                                          TextureUsageFlags::RenderTarget, "raster_color");
+Texture2D depth = device.create_texture2d({800, 600}, PixelStorage::D32F,
+                                          TextureUsageFlags::DepthStencil, "raster_depth");
 ```
 
-The depth target clears to `RasterPipelineDesc::clear_depth`; the colour target
-uses `clear_color`. After the render pass the backend returns an offscreen image
-to `VK_IMAGE_LAYOUT_GENERAL`, so compute kernels and readbacks can consume it.
+`create_texture2d` is the single texture entry point; the usage flags make it a
+render target. Clear values belong to the draw (`draw(..., clear_color,
+clear_depth)`), so one pipeline can render into targets with different clears.
+After the render pass the backend returns an offscreen image to
+`VK_IMAGE_LAYOUT_GENERAL`, so compute kernels and readbacks can consume it.
 
 ## Presentation
 
@@ -167,15 +171,18 @@ platform surface and the presentation images, so no CPU readback is involved.
 ```cpp
 Swapchain swapchain = device.create_swapchain({uint2{800, 600}, window_handle});
 for (;;) {
-    swapchain.acquire();                       // next presentation image
+    const Texture2D &frame = swapchain.begin_frame(stream);   // acquire
     stream << vertex_buffer.upload(vertices.data())
-           << pipeline.draw(swapchain.image(), depth, vertex_buffer.handle(),
-                            index_buffer.handle(), index_count)
-           << commit();
-    stream.wait();                             // frame finished on the GPU
-    swapchain.present();                       // hand it to the window
+           << pipeline.draw(frame, depth, vertex_buffer, index_buffer, index_count)
+           << ocarina::commit();
+    swapchain.end_frame(stream);                              // wait + present
 }
 ```
+
+The draw takes the typed buffers directly, and `end_frame` waits for the frame
+before handing the image to the presentation engine, so the wait cannot be
+forgotten. The low-level `acquire()`/`present()` pair is still available for
+custom loops such as snapshots.
 
 For a swapchain image the backend starts from an undefined layout (old contents
 are discarded) and transitions to `PRESENT_SRC_KHR` instead of `GENERAL`, so the
