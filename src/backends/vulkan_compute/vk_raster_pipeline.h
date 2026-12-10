@@ -47,6 +47,8 @@ private:
     string description_;
     VkShaderModule vertex_module_{VK_NULL_HANDLE};
     VkShaderModule fragment_module_{VK_NULL_HANDLE};
+    // Value uniforms shared by both stages: range of the push constant block.
+    RasterUniformLayout uniform_layout_;
     std::map<std::pair<handle_ty, handle_ty>, Target> targets_;
 
     [[nodiscard]] Target &target_for(handle_ty color, handle_ty depth) noexcept;

@@ -431,18 +431,20 @@ private:
     bool clear_{};
     float4 clear_color_{};
     float clear_depth_{};
+    ocarina::vector<uint8_t> uniforms_;
 
 public:
     RasterDrawCommand(handle_ty pipeline, handle_ty color, handle_ty depth,
                       handle_ty vertices, handle_ty indices, uint32_t index_count,
                       bool index_32bit, bool clear,
                       float4 clear_color = {0.f, 0.f, 0.f, 1.f}, float clear_depth = 1.f,
-                      bool async = true)
+                      ocarina::vector<uint8_t> uniforms = {}, bool async = true)
         : Command(async),
           pipeline_(pipeline), color_(color), depth_(depth),
           vertices_(vertices), indices_(indices),
           index_count_(index_count), index_32bit_(index_32bit), clear_(clear),
-          clear_color_(clear_color), clear_depth_(clear_depth) {}
+          clear_color_(clear_color), clear_depth_(clear_depth),
+          uniforms_(ocarina::move(uniforms)) {}
 
     [[nodiscard]] handle_ty pipeline() const noexcept { return pipeline_; }
     [[nodiscard]] handle_ty color() const noexcept { return color_; }
@@ -458,6 +460,8 @@ public:
     // because the same pipeline renders into targets with different values.
     [[nodiscard]] float4 clear_color() const noexcept { return clear_color_; }
     [[nodiscard]] float clear_depth() const noexcept { return clear_depth_; }
+    // Packed value uniforms of the draw, laid out like OcarinaUniforms.
+    [[nodiscard]] const ocarina::vector<uint8_t> &uniforms() const noexcept { return uniforms_; }
     OC_MAKE_CMD_COMMON_FUNC(RasterDrawCommand)
 };
 
