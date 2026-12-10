@@ -45,6 +45,12 @@ public:
                                           bool clear = true) const noexcept;
 };
 
+// Derives the vertex input layout from the vertex kernel's parameter list: one
+// attribute per input in declaration order, tightly packed (attribute i becomes
+// the shader's TEXCOORD i). create_raster_pipeline uses it whenever the caller
+// leaves RasterPipelineDesc::vertex_attributes empty.
+[[nodiscard]] OC_RHI_API RasterPipelineDesc vertex_input_layout(const Function &vertex) noexcept;
+
 // Create a raster pipeline from the two DSL entry points and the vertex ABI.
 template<typename V, typename F>
 [[nodiscard]] RasterPipeline create_raster_pipeline(const Device &device, const Kernel<V> &vertex,

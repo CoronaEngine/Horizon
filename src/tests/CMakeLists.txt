@@ -133,8 +133,9 @@ target_link_libraries(test-codegen-raster-dsl PRIVATE ocarina-generator
 ocarina_add_test(test-raster-pipeline CATEGORY codegen SOURCES
     codegen/test_raster_pipeline.cpp
     ../backends/vulkan_compute/ast_to_slang_source.cpp)
-target_link_libraries(test-codegen-raster-pipeline PRIVATE ocarina-generator
+target_link_libraries(test-codegen-raster-pipeline PRIVATE ocarina-generator ocarina-rhi
     horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+helicon_install_runtime_deps(test-codegen-raster-pipeline)
 ocarina_add_test(test-external-shader CATEGORY codegen SOURCES
     codegen/test_external_shader.cpp
     ../backends/vulkan_compute/ast_to_slang_source.cpp)
