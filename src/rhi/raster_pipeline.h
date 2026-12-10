@@ -12,7 +12,10 @@
 #include "core/header.h"
 #include "core/stl.h"
 #include "command.h"
+#include "core/util/logging.h"
+#include "core/util/util.h"
 #include "device.h"
+#include "generator/raster_uniforms.h"
 #include "graphics_descriptions.h"
 #include "resources/buffer.h"
 #include "resources/texture.h"
@@ -37,6 +40,26 @@ public:
     [[nodiscard]] Impl *impl() noexcept { return reinterpret_cast<Impl *>(handle_); }
     [[nodiscard]] const Impl *impl() const noexcept { return reinterpret_cast<const Impl *>(handle_); }
 
+    // Bind a value uniform: one of the Vars the kernels captured from outside,
+    // which form the shader's uniform block. Values are packed with the layout
+    // shared by both stages and pushed with the draw.
+    template<typename T>
+    void set(const Var<T> &uniform, const T &value) noexcept {
+        const auto *reference = dynamic_cast<const VariableExpr *>(uniform.expression());
+        OC_ERROR_IF(reference == nullptr, "A raster uniform must be a variable reference");
+        const string_view name = reference->variable().final_name();
+        for (const RasterUniformField &field : uniform_layout_.fields) {
+            if (field.name != name) continue;
+            OC_ERROR_IF(field.type->size() != sizeof(T),
+                        "Raster uniform '", name, "' does not match the shader type");
+            oc_memcpy(uniform_bytes_.data() + field.offset, &value, sizeof(T));
+            return;
+        }
+        OC_ERROR("Raster uniform '", name, "' is not used by the pipeline");
+    }
+
+    [[nodiscard]] const ocarina::vector<uint8_t> &uniforms() const noexcept { return uniform_bytes_; }
+
     // Record one indexed draw of `index_count` indices from `index`. Vertex and
     // index buffers are addressed by their RHI buffer handle (device address).
     // The clear values belong to this draw, not to the pipeline.
@@ -58,6 +81,10 @@ public:
         return draw(color, depth, vertices.handle(), indices.handle(), index_count,
                     index_32bit, clear, clear_color, clear_depth);
     }
+
+private:
+    RasterUniformLayout uniform_layout_;
+    ocarina::vector<uint8_t> uniform_bytes_;
 };
 
 // Derives the vertex input layout from the vertex kernel's parameter list: one

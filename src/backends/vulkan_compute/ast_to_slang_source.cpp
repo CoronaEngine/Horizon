@@ -2,6 +2,7 @@
 //
 
 #include "ast_to_slang_source.h"
+#include "generator/raster_uniforms.h"
 #include "ast/expression.h"
 #include "ast/function_requirements.h"
 #include "core/util/util.h"
@@ -310,6 +311,10 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     };
     merge_uniforms(vertex);
     merge_uniforms(fragment);
+    const RasterUniformLayout uniform_layout = raster_uniform_layout(vertex, fragment);
+    OC_ERROR_IF(uniform_layout.size > 128u,
+                "Raster uniforms need ", uniform_layout.size,
+                " bytes, more than the 128-byte push constant limit");
 
     static std::mutex emission_mutex;
     std::lock_guard lock(emission_mutex);
@@ -1895,7 +1900,7 @@ void AstToSlangSource::_emit_raster_interfaces(const Function &f) noexcept {
         indent_dec();
         current_scratch() << "};";
         _emit_newline();
-        current_scratch() << "[[vk::binding(0, 0)]] ConstantBuffer<OcarinaUniforms> oc_uniforms;";
+        current_scratch() << "[[vk::push_constant]] ConstantBuffer<OcarinaUniforms> oc_uniforms;";
         _emit_newline();
     }
 
@@ -1958,7 +1963,7 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
         indent_dec();
         current_scratch() << "};";
         _emit_newline();
-        current_scratch() << "[[vk::binding(0, 0)]] ConstantBuffer<OcarinaUniforms> oc_uniforms;";
+        current_scratch() << "[[vk::push_constant]] ConstantBuffer<OcarinaUniforms> oc_uniforms;";
         _emit_newline();
     }
 

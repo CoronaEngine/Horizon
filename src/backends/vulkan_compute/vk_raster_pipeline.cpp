@@ -257,6 +257,8 @@ VkRasterPipeline::VkRasterPipeline(VulkanComputeDevice *device, const Function &
     OC_ERROR_IF(program.modules.size() != 2u, "Raster program must contain a vertex and a fragment stage");
     vertex_module_ = create_shader_module(device->logical_device(), program.modules[0].spirv);
     fragment_module_ = create_shader_module(device->logical_device(), program.modules[1].spirv);
+    // Both stages declare the same uniform block, so one range covers them.
+    uniform_layout_ = raster_uniform_layout(vertex, fragment);
 }
 
 VkRasterPipeline::~VkRasterPipeline() noexcept {
@@ -323,7 +325,15 @@ VkRasterPipeline::Target &VkRasterPipeline::target_for(handle_ty color, handle_t
     target.render_pass_clear = create_render_pass(device, target.color_format, target.depth_format, true);
     target.render_pass_load = create_render_pass(device, target.color_format, target.depth_format, false);
 
+    VkPushConstantRange uniform_range{};
+    if (uniform_layout_.size != 0u) {
+        uniform_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        uniform_range.offset = 0u;
+        uniform_range.size = uniform_layout_.size;
+    }
     VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout_info.pushConstantRangeCount = uniform_layout_.size != 0u ? 1u : 0u;
+    layout_info.pPushConstantRanges = uniform_layout_.size != 0u ? &uniform_range : nullptr;
     OC_VK_CHECK(vkCreatePipelineLayout(device, &layout_info, nullptr, &target.layout));
 
     target.pipeline = create_graphics_pipeline(device, desc_, vertex_module_, fragment_module_,
@@ -398,6 +408,12 @@ void VkRasterPipeline::launch(handle_ty stream, RasterDrawCommand *cmd) noexcept
         vkCmdSetViewport(cb, 0u, 1u, &viewport);
         vkCmdSetScissor(cb, 0u, 1u, &scissor);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, target.pipeline);
+        if (!cmd->uniforms().empty()) {
+            vkCmdPushConstants(cb, target.layout,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0u, static_cast<uint32_t>(cmd->uniforms().size()),
+                               cmd->uniforms().data());
+        }
         if (desc_.vertex_stride != 0u) {
             vkCmdBindVertexBuffers(cb, 0u, 1u, &vertex_buffer, &vertex_offset);
         }

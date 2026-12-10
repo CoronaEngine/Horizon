@@ -72,7 +72,10 @@ RasterPipeline::RasterPipeline(Device::Impl *device, ocarina::shared_ptr<Functio
     : RHIResource(device, Tag::RASTER_PIPELINE,
                   device->create_raster_pipeline(*vertex, *fragment,
                                                  resolve_vertex_layout(*vertex, desc),
-                                                 description)) {}
+                                                 description)) {
+    uniform_layout_ = raster_uniform_layout(*vertex, *fragment);
+    uniform_bytes_.assign(uniform_layout_.size, uint8_t{0});
+}
 
 RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D &depth,
                                         handle_ty vertex_buffer, handle_ty index_buffer,
@@ -81,7 +84,8 @@ RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D 
                                         float clear_depth) const noexcept {
     return RasterDrawCommand::create(handle(), color.handle(), depth.handle(),
                                      vertex_buffer, index_buffer, index_count,
-                                     index_32bit, clear, clear_color, clear_depth);
+                                     index_32bit, clear, clear_color, clear_depth,
+                                     uniform_bytes_);
 }
 
 }// namespace ocarina
