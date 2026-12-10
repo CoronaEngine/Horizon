@@ -6,16 +6,22 @@ add_executable(HorizonExamples
     Baseline/Slang/example_baseline_slang.cpp
     Baseline/Mesh/example_baseline_mesh.cpp
     Baseline/Ocarina/example_baseline_ocarina.cpp
+    Baseline/Raster/BaselineRaster.h
+    Baseline/Raster/example_baseline_raster.cpp
     Disney/EDSL/example_disney_edsl.cpp
     Disney/Slang/DisneySlang.h
     Disney/Slang/example_disney_slang.cpp
     Disney/Mesh/example_disney_mesh.cpp
     Disney/Ocarina/example_disney_ocarina.cpp
+    Disney/Raster/DisneyRaster.h
+    Disney/Raster/example_disney_raster.cpp
     DrawStress/EDSL/example_drawstress_edsl.cpp
     DrawStress/Slang/DrawStressSlang.h
     DrawStress/Slang/example_drawstress_slang.cpp
     DrawStress/Mesh/example_drawstress_mesh.cpp
     DrawStress/Ocarina/example_drawstress_ocarina.cpp
+    DrawStress/Raster/DrawStressRaster.h
+    DrawStress/Raster/example_drawstress_raster.cpp
     Baseline/RayTrace/example_baseline_raytrace.cpp
     Disney/RayTrace/example_disney_raytrace.cpp
     DrawStress/RayTrace/example_drawstress_raytrace.cpp
