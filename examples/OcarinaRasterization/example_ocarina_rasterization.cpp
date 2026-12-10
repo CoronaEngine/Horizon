@@ -179,12 +179,10 @@ int main(int argc, char **argv) {
                                    1.f);
         };
 
+        // The vertex ABI comes from the vertex kernel's parameter list
+        // (Float3 position, Float2 uv), so no stride or attributes are written
+        // here; only the fixed-function state that has a default is left.
         RasterPipelineDesc desc;
-        desc.vertex_stride = sizeof(Vertex);
-        desc.vertex_attributes = {
-            {0u, static_cast<uint32_t>(offsetof(Vertex, position)), VertexFormat::FLOAT3},
-            {1u, static_cast<uint32_t>(offsetof(Vertex, uv)), VertexFormat::FLOAT2},
-        };
         ocarina::RasterPipeline pipeline =
             ocarina::create_raster_pipeline(device, vertex, fragment, desc, "ocarina_rasterization");
 

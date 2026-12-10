@@ -35,17 +35,19 @@ Kernel fragment = [&](Float2 uv)
 };
 ```
 
-The raster pipeline adds the vertex ABI and fixed-function state:
+The raster pipeline derives the vertex ABI from the vertex kernel's parameter
+list: input *i* becomes attribute *i*, tightly packed, with the format taken
+from its type (Float/Float2/Float3/Float4/Uint...). Only the fixed-function
+state that has no default is written down:
 
 ```cpp
-RasterPipelineDesc desc;
-desc.vertex_stride = sizeof(Vertex);                    // float3 position + float2 uv
-desc.vertex_attributes = {
-    {0u, offsetof(Vertex, position), VertexFormat::FLOAT3},
-    {1u, offsetof(Vertex, uv),       VertexFormat::FLOAT2},
-};
+RasterPipelineDesc desc;   // defaults: triangles, depth test on, no blending
 RasterPipeline pipeline = create_raster_pipeline(device, vertex, fragment, desc, "ocarina_rasterization");
 ```
+
+`ocarina::vertex_input_layout(vertex_function)` exposes the same derivation, and
+`RasterPipelineDesc::vertex_attributes` still overrides it when a custom layout
+is needed.
 
 ## External shader libraries
 
