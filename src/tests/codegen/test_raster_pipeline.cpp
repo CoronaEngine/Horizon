@@ -1,6 +1,7 @@
 #include "ast/function.h"
 #include "backends/vulkan_compute/ast_to_slang_source.h"
 #include "dsl/dsl.h"
+#include "rhi/raster_pipeline.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -45,6 +46,16 @@ int main() {
     check(!fragment.function()->has_position_output(), "the fragment body must not write position()");
     check(vertex.function()->has_raster_interface() && fragment.function()->has_raster_interface(),
           "both pipeline stages must expose a raster interface");
+
+    // The vertex ABI is derived from the kernel's input list, so a pipeline does
+    // not need a hand-written stride or attribute table.
+    const RasterPipelineDesc layout = vertex_input_layout(*vertex.function());
+    check(layout.vertex_stride == 12u, "the derived vertex stride must match the inputs");
+    check(layout.vertex_attributes.size() == 1u, "every vertex input becomes one attribute");
+    check(layout.vertex_attributes[0].location == 0u, "attribute locations follow the input order");
+    check(layout.vertex_attributes[0].offset == 0u, "attributes are tightly packed");
+    check(layout.vertex_attributes[0].format == VertexFormat::FLOAT3,
+          "the attribute format follows the input type");
 
     const ShaderCompilationContext context{{}, ShaderExecutionMode::Compute, "raster-pipeline-test"};
     const auto emitted = AstToSlangSource::generate_raster_pipeline(
