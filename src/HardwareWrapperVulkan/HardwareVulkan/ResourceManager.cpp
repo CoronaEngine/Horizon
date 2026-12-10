@@ -4,9 +4,15 @@
 #include "HardwareWrapperVulkan/HardwareContext.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <initializer_list>
+#include <memory>
+#include <mutex>
 #include <numeric>
+#include <thread>
 #include <utility>
 
 #define VK_NO_PROTOTYPES
@@ -15,10 +21,31 @@
 
 ResourceManager::ResourceManager() = default;
 
+struct ResourceManager::RetireQueue
+{
+    struct Entry
+    {
+        VkBuffer buffer{VK_NULL_HANDLE};
+        VmaAllocation allocation{VK_NULL_HANDLE};
+        bool hostImported{false};
+        std::shared_ptr<ImageAllocation> image;
+        std::vector<VkSemaphore> semaphores;
+        std::vector<uint64_t> values;
+    };
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<Entry> entries;
+    std::vector<Entry> lost;
+    std::jthread worker;
+    std::atomic<bool> deviceLost{false};
+};
+
 ResourceManager::ImageAllocation::~ImageAllocation()
 {
     if (image == VK_NULL_HANDLE) return;
-    vkDeviceWaitIdle(device);
+    // The retire queue releases the allocation only after the captured timelines
+    // completed, so no device-wide wait is needed here.
     for (auto view : views) vkDestroyImageView(device, view, nullptr);
     vmaDestroyImage(allocator, image, allocation);
 }
@@ -46,10 +73,28 @@ void ResourceManager::initResourceManager(DeviceManager &device, VkInstance inst
     createTextureSampler();
     createBindlessDescriptorSet();
     createExternalBufferMemoryPool();
+
+    if (!retireQueue_) {
+        retireQueue_ = std::make_unique<RetireQueue>();
+        retireQueue_->worker = std::jthread([this](std::stop_token token) {
+            while (!token.stop_requested()) {
+                reclaimRetiredResources(false);
+                std::unique_lock lock(retireQueue_->mutex);
+                retireQueue_->cv.wait_for(lock, std::chrono::milliseconds(2),
+                                          [&token] { return token.stop_requested(); });
+            }
+        });
+    }
 }
 
 void ResourceManager::cleanUpResourceManager()
 {
+    if (retireQueue_) {
+        retireQueue_->worker.request_stop();
+        retireQueue_->cv.notify_all();
+        retireQueue_->worker = std::jthread{};
+    }
+
     if (!device || device->getLogicalDevice() == VK_NULL_HANDLE)
     {
         return;
@@ -59,6 +104,7 @@ void ResourceManager::cleanUpResourceManager()
 
     // 等待设备空闲
     vkDeviceWaitIdle(logicalDevice);
+    reclaimRetiredResources(true);
 
     // 清理bindless描述符相关资源
     for (auto &bindlessDesc : bindlessDescriptors)
@@ -712,8 +758,23 @@ void ResourceManager::destroyImage(ImageHardwareWrap &image)
     image.imageView = VK_NULL_HANDLE;
     image.imageHandle = VK_NULL_HANDLE;
     image.imageAlloc = VK_NULL_HANDLE;
-    // The final root/subview releases the shared image allocation.
-    image.allocationOwner.reset();
+
+    // The final root/subview releases the shared image allocation. Hand the
+    // shared owner to the retire queue so a busy queue cannot stall the caller.
+    if (!retireQueue_ || !image.allocationOwner || device == nullptr ||
+        device->getLogicalDevice() == VK_NULL_HANDLE) {
+        image.allocationOwner.reset();
+        return;
+    }
+    RetireQueue::Entry entry;
+    entry.image = std::move(image.allocationOwner);
+    captureQueueTimelines(entry.semaphores, entry.values);
+    if (entry.semaphores.empty()) {
+        entry.image.reset();
+        return;
+    }
+    std::lock_guard lock(retireQueue_->mutex);
+    retireQueue_->entries.push_back(std::move(entry));
 }
 
 ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t elementCount,
@@ -903,74 +964,118 @@ void ResourceManager::createNonExportableBuffer(const VkBufferCreateInfo &buffer
 
 void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer)
 {
-    if (buffer.bufferHandle != VK_NULL_HANDLE && vmaAllocator != VK_NULL_HANDLE)
+    if (buffer.bufferHandle == VK_NULL_HANDLE || vmaAllocator == VK_NULL_HANDLE) {
+        retireDescriptorIndex(storageBufferBinding, buffer.bindlessIndex);
+        return;
+    }
+
+    RetireQueue::Entry entry;
+    entry.buffer = buffer.bufferHandle;
+    entry.allocation = buffer.bufferAlloc;
+    entry.hostImported = buffer.hostImportedManualBind;
+
+    buffer.bufferHandle = VK_NULL_HANDLE;
+    buffer.bufferAlloc = VK_NULL_HANDLE;
+    buffer.elementCount = 0;
+    buffer.hostImportedManualBind = false;
+    retireDescriptorIndex(storageBufferBinding, buffer.bindlessIndex);
+
+    if (!retireQueue_ || device == nullptr ||
+        device->getLogicalDevice() == VK_NULL_HANDLE) {
+        if (entry.hostImported) {
+            vkDestroyBuffer(device->getLogicalDevice(), entry.buffer, nullptr);
+            vmaFreeMemory(vmaAllocator, entry.allocation);
+        } else {
+            vmaDestroyBuffer(vmaAllocator, entry.buffer, entry.allocation);
+        }
+        return;
+    }
+
+    captureQueueTimelines(entry.semaphores, entry.values);
+    if (entry.semaphores.empty()) {
+        if (entry.hostImported) {
+            vkDestroyBuffer(device->getLogicalDevice(), entry.buffer, nullptr);
+            vmaFreeMemory(vmaAllocator, entry.allocation);
+        } else {
+            vmaDestroyBuffer(vmaAllocator, entry.buffer, entry.allocation);
+        }
+        return;
+    }
+    std::lock_guard lock(retireQueue_->mutex);
+    retireQueue_->entries.push_back(std::move(entry));
+}
+
+void ResourceManager::captureQueueTimelines(std::vector<VkSemaphore> &semaphores,
+                                             std::vector<uint64_t> &values)
+{
+    if (device == nullptr) return;
+    const auto add = [&](const std::vector<DeviceManager::QueueUtils> &queues) {
+        for (const auto &queue : queues) {
+            if (queue.timelineSemaphore != VK_NULL_HANDLE && queue.timelineValue) {
+                const uint64_t value = queue.timelineValue->load(std::memory_order_acquire);
+                if (value > 0) {
+                    semaphores.push_back(queue.timelineSemaphore);
+                    values.push_back(value);
+                }
+            }
+        }
+    };
+    add(device->graphicsQueues);
+    add(device->computeQueues);
+    add(device->transferQueues);
+}
+
+void ResourceManager::reclaimRetiredResources(bool force)
+{
+    if (!retireQueue_) return;
+    std::vector<RetireQueue::Entry> ready;
     {
-        // 修复2: 使用基于 timeline semaphore 的延迟销毁，避免 vkDeviceWaitIdle 阻塞
-        // vkDeviceWaitIdle 会阻塞整个设备，导致多线程场景下的竞态条件和 TDR
-        
-        // 收集所有队列的当前 timeline 值，等待所有正在进行的 GPU 操作完成
-        std::vector<VkSemaphore> semaphores;
-        std::vector<uint64_t> waitValues;
-        
-        auto collectQueueSemaphores = [&](const std::vector<DeviceManager::QueueUtils>& queues) {
-            for (const auto& queue : queues) {
-                if (queue.timelineSemaphore != VK_NULL_HANDLE && queue.timelineValue) {
-                    uint64_t currentValue = queue.timelineValue->load(std::memory_order_acquire);
-                    if (currentValue > 0) {
-                        semaphores.push_back(queue.timelineSemaphore);
-                        waitValues.push_back(currentValue);
+        std::lock_guard lock(retireQueue_->mutex);
+        auto &entries = retireQueue_->entries;
+        for (auto it = entries.begin(); it != entries.end();) {
+            bool done = force;
+            if (!done) {
+                done = true;
+                for (std::size_t index = 0; index < it->semaphores.size(); ++index) {
+                    uint64_t completed = 0;
+                    const VkResult result = vkGetSemaphoreCounterValue(
+                        device->getLogicalDevice(), it->semaphores[index], &completed);
+                    if (result == VK_ERROR_DEVICE_LOST) {
+                        retireQueue_->deviceLost = true;
+                        done = true;
+                        break;
+                    }
+                    if (result != VK_SUCCESS || completed < it->values[index]) {
+                        done = false;
+                        break;
                     }
                 }
             }
-        };
-        
-        collectQueueSemaphores(device->graphicsQueues);
-        collectQueueSemaphores(device->computeQueues);
-        collectQueueSemaphores(device->transferQueues);
-        
-        if (!semaphores.empty()) {
-            VkSemaphoreWaitInfo waitInfo{};
-            waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-            waitInfo.pNext = nullptr;
-            waitInfo.flags = 0;
-            waitInfo.semaphoreCount = static_cast<uint32_t>(semaphores.size());
-            waitInfo.pSemaphores = semaphores.data();
-            waitInfo.pValues = waitValues.data();
-            
-            // 设置合理的超时时间（2秒），避免无限等待
-            constexpr uint64_t timeoutNs = 2'000'000'000ULL;
-            
-            VkResult result = vkWaitSemaphores(device->getLogicalDevice(), &waitInfo, timeoutNs);
-            if (result == VK_TIMEOUT) {
-                CFW_LOG_WARNING("[ResourceManager] destroyBuffer: timeout waiting for GPU operations, forcing device wait");
-                vkDeviceWaitIdle(device->getLogicalDevice());
-            } else if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
-                CFW_LOG_ERROR("[ResourceManager] destroyBuffer: vkWaitSemaphores failed with {}", static_cast<int>(result));
-                // 回退到 vkDeviceWaitIdle
-                vkDeviceWaitIdle(device->getLogicalDevice());
+            if (done) {
+                ready.push_back(std::move(*it));
+                it = entries.erase(it);
+            } else {
+                ++it;
             }
-            // 如果是 VK_ERROR_DEVICE_LOST，不再调用任何 Vulkan API，直接清理
-        } else {
-            // 没有活跃的 timeline semaphore，说明没有进行中的 GPU 操作
-            // 这种情况下可以安全地直接销毁
         }
-        
-        if (buffer.hostImportedManualBind)
-        {
-            vkDestroyBuffer(device->getLogicalDevice(), buffer.bufferHandle, nullptr);
-            vmaFreeMemory(vmaAllocator, buffer.bufferAlloc);
-            buffer.hostImportedManualBind = false;
-        }
-        else
-        {
-            vmaDestroyBuffer(vmaAllocator, buffer.bufferHandle, buffer.bufferAlloc);
-        }
-
-        buffer.bufferHandle = VK_NULL_HANDLE;
-        buffer.bufferAlloc = VK_NULL_HANDLE;
-        buffer.elementCount = 0;
     }
-    retireDescriptorIndex(storageBufferBinding, buffer.bindlessIndex);
+    const bool lost = retireQueue_->deviceLost.load(std::memory_order_relaxed);
+    for (auto &entry : ready) {
+        if (lost) {
+            // Vulkan/VMA calls on a lost device can fault: leak the GPU side.
+            continue;
+        }
+        if (entry.buffer != VK_NULL_HANDLE) {
+            if (entry.hostImported) {
+                vkDestroyBuffer(device->getLogicalDevice(), entry.buffer, nullptr);
+                vmaFreeMemory(vmaAllocator, entry.allocation);
+            } else {
+                vmaDestroyBuffer(vmaAllocator, entry.buffer, entry.allocation);
+            }
+            continue;
+        }
+        entry.image.reset();
+    }
 }
 
 ResourceManager::ExternalMemoryHandle ResourceManager::exportBufferMemory(BufferHardwareWrap &sourceBuffer)
