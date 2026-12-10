@@ -85,6 +85,8 @@ public:
 private:
     RasterUniformLayout uniform_layout_;
     ocarina::vector<uint8_t> uniform_bytes_;
+    ocarina::shared_ptr<Function> vertex_;
+    ocarina::shared_ptr<Function> fragment_;
 };
 
 // Derives the vertex input layout from the vertex kernel's parameter list: one

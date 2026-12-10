@@ -325,6 +325,9 @@ VkRasterPipeline::Target &VkRasterPipeline::target_for(handle_ty color, handle_t
     target.render_pass_clear = create_render_pass(device, target.color_format, target.depth_format, true);
     target.render_pass_load = create_render_pass(device, target.color_format, target.depth_format, false);
 
+    // Set 0 is the device's global bindless set: sampled textures and buffers a
+    // raster kernel captures resolve through it, like compute kernels.
+    const VkDescriptorSetLayout set_layouts[] = {device_->global_desc_layout()};
     VkPushConstantRange uniform_range{};
     if (uniform_layout_.size != 0u) {
         uniform_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -332,6 +335,8 @@ VkRasterPipeline::Target &VkRasterPipeline::target_for(handle_ty color, handle_t
         uniform_range.size = uniform_layout_.size;
     }
     VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout_info.setLayoutCount = 1u;
+    layout_info.pSetLayouts = set_layouts;
     layout_info.pushConstantRangeCount = uniform_layout_.size != 0u ? 1u : 0u;
     layout_info.pPushConstantRanges = uniform_layout_.size != 0u ? &uniform_range : nullptr;
     OC_VK_CHECK(vkCreatePipelineLayout(device, &layout_info, nullptr, &target.layout));
@@ -408,6 +413,11 @@ void VkRasterPipeline::launch(handle_ty stream, RasterDrawCommand *cmd) noexcept
         vkCmdSetViewport(cb, 0u, 1u, &viewport);
         vkCmdSetScissor(cb, 0u, 1u, &scissor);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, target.pipeline);
+        {
+            VkDescriptorSet bindless = device_->global_desc_set();
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, target.layout, 0u, 1u,
+                                    &bindless, 0u, nullptr);
+        }
         if (!cmd->uniforms().empty()) {
             vkCmdPushConstants(cb, target.layout,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,

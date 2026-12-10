@@ -159,6 +159,20 @@ int main(int argc, char **argv) {
         Float4x4 view_projection;
         Float4 tint;
 
+        // A sampled texture: the fragment kernel captures it like the compute
+        // examples do, so there is no binding call for it.
+        constexpr uint32_t texture_size = 64u;
+        std::vector<uint32_t> texels(size_t(texture_size) * texture_size);
+        for (uint32_t y = 0; y < texture_size; ++y) {
+            for (uint32_t x = 0; x < texture_size; ++x) {
+                texels[size_t(y) * texture_size + x] =
+                    (((x / 8u) + (y / 8u)) & 1u) ? 0xffffffffu : 0xff404040u;
+            }
+        }
+        Texture2D albedo_texture = device.create_texture2d(make_uint2(texture_size, texture_size),
+                                                           PixelStorage::BYTE4);
+        stream << albedo_texture.upload(texels.data()) << commit();
+
         // Both stages are plain Kernels. position() writes SV_SV_Position and the
         // returned value is the varying handed to the fragment stage.
         Kernel vertex = [&](Float3 pos, Float2 uv) -> Float2 {
@@ -178,10 +192,12 @@ int main(int argc, char **argv) {
                             shader_library::pattern_slang::checkerFade(uv);
             Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
             shader_library::lighting_hlsl::Material material{albedo, 0.35f};
-            target() = make_float4(shader_library::lighting_hlsl::shadeMaterial(material, normal) +
-                                       shader_library::lighting_hlsl::gAmbient,
-                                   1.f) *
-                       tint;
+            // sample() records the texture as a captured resource; the draw
+            // packs its descriptor with the uniforms automatically.
+            Float3 texel = albedo_texture.sample(4, uv).as_vec4().xyz();
+            Float3 shaded = shader_library::lighting_hlsl::shadeMaterial(material, normal) +
+                            shader_library::lighting_hlsl::gAmbient;
+            target() = make_float4(shaded * (0.45f + 0.55f * texel), 1.f) * tint;
         };
 
         // The vertex ABI comes from the vertex kernel's parameter list

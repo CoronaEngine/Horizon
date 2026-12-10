@@ -26,6 +26,20 @@ RasterUniformLayout raster_uniform_layout(const Function &vertex, const Function
     };
     merge(vertex);
     merge(fragment);
+    const auto merge_resource = [&](const Function &function) {
+        function.for_each_captured_resource([&](const CapturedResource &resource) {
+            const Variable &variable = resource.expression()->variable();
+            const auto found = std::find_if(layout.fields.begin(), layout.fields.end(),
+                                            [&](const RasterUniformField &field) {
+                                                return field.name == variable.final_name();
+                                            });
+            if (found == layout.fields.end()) {
+                layout.fields.push_back({variable.type(), variable.final_name(), 0u});
+            }
+        });
+    };
+    merge_resource(vertex);
+    merge_resource(fragment);
 
     uint32_t offset = 0u;
     for (RasterUniformField &field : layout.fields) {

@@ -39,6 +39,8 @@ private:
     EntryKind entry_kind_{EntryKind::COMPUTE};
     const Function *entry_function_{nullptr};
     const vector<Variable> *raster_pipeline_uniforms_{nullptr};
+    // Captured textures/buffers of both stages, appended to the same block.
+    const vector<Variable> *raster_pipeline_resources_{nullptr};
     [[nodiscard]] bool native_pipeline() const noexcept {
         return context_.execution_mode == ShaderExecutionMode::RayTracingPipeline;
     }
