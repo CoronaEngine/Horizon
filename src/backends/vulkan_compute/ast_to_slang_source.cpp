@@ -311,6 +311,18 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     };
     merge_uniforms(vertex);
     merge_uniforms(fragment);
+    vector<Variable> resources;
+    auto merge_resources = [&](const Function &function) {
+        function.for_each_captured_resource([&](const CapturedResource &resource) {
+            const Variable &variable = resource.expression()->variable();
+            const auto found = std::find_if(resources.begin(), resources.end(), [&](const Variable &existing) {
+                return existing.final_name() == variable.final_name();
+            });
+            if (found == resources.end()) resources.push_back(variable);
+        });
+    };
+    merge_resources(vertex);
+    merge_resources(fragment);
     const RasterUniformLayout uniform_layout = raster_uniform_layout(vertex, fragment);
     OC_ERROR_IF(uniform_layout.size > 128u,
                 "Raster uniforms need ", uniform_layout.size,
@@ -327,6 +339,7 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
         emitter.entry_kind_ = kind;
         emitter.entry_function_ = &function;
         emitter.raster_pipeline_uniforms_ = &uniforms;
+        emitter.raster_pipeline_resources_ = &resources;
         auto requirements = analyze_function_requirements(function);
         OC_ERROR_IF(requirements.uses_trace, "Raster pipeline shaders cannot use trace operations");
         emitter.reachable_functions_ = std::move(requirements.reachable_functions);
@@ -1947,7 +1960,8 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
                     "' must be a scalar/vector/matrix value");
     };
 
-    if (!raster_pipeline_uniforms_->empty()) {
+    const bool has_resources = raster_pipeline_resources_ != nullptr && !raster_pipeline_resources_->empty();
+    if (!raster_pipeline_uniforms_->empty() || has_resources) {
         current_scratch() << "struct OcarinaUniforms {";
         _emit_newline();
         indent_inc();
@@ -1959,6 +1973,18 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
             _emit_variable_name(var);
             current_scratch() << ";";
             _emit_newline();
+        }
+        // Captured textures/buffers travel in the same block, so a kernel that
+        // samples a texture binds it by capturing the resource, like compute.
+        if (has_resources) {
+            for (const Variable &var : *raster_pipeline_resources_) {
+                _emit_indent();
+                _emit_type_name(var.type());
+                _emit_space();
+                _emit_variable_name(var);
+                current_scratch() << ";";
+                _emit_newline();
+            }
         }
         indent_dec();
         current_scratch() << "};";
@@ -2102,6 +2128,17 @@ void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
         current_scratch() << ";";
         _emit_newline();
     }
+    f.for_each_captured_resource([&](const CapturedResource &resource) {
+        const Variable &var = resource.expression()->variable();
+        _emit_indent();
+        _emit_type_name(var.type());
+        _emit_space();
+        _emit_variable_name(var);
+        current_scratch() << " = oc_uniforms.";
+        _emit_variable_name(var);
+        current_scratch() << ";";
+        _emit_newline();
+    });
     _emit_indent();
     current_scratch() << output_struct << " oc_output;";
     _emit_newline();
