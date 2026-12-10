@@ -154,13 +154,17 @@ int main(int argc, char **argv) {
         Device device = RHIContext::instance().create_device();
         Stream stream = device.create_stream();
 
-        // Both stages are plain Kernels. position() writes SV_Position and the
+        // Value uniforms: Vars the kernels capture from outside. They form the
+        // shader's uniform block and are bound per draw with pipeline.set(...).
+        Float4x4 view_projection;
+        Float4 tint;
+
+        // Both stages are plain Kernels. position() writes SV_SV_Position and the
         // returned value is the varying handed to the fragment stage.
         Kernel vertex = [&](Float3 pos, Float2 uv) -> Float2 {
-            // The CPU already rotated and scaled the cube. Vulkan clip space
-            // keeps 0 <= z <= w, so remap the unit depth range instead of
-            // passing it on.
-            position() = make_float4(pos.x, pos.y, pos.z * 0.5f + 0.5f, 1.f);
+            // The CPU rotated and scaled the cube; the projection (including the
+            // Vulkan depth remap) comes from the uniform block.
+            position() = view_projection * make_float4(pos, 1.f);
             return uv;
         };
         // External shader libraries, generated at build time from the shader
@@ -176,13 +180,22 @@ int main(int argc, char **argv) {
             shader_library::lighting_hlsl::Material material{albedo, 0.35f};
             target() = make_float4(shader_library::lighting_hlsl::shadeMaterial(material, normal) +
                                        shader_library::lighting_hlsl::gAmbient,
-                                   1.f);
+                                   1.f) *
+                       tint;
         };
 
         // The vertex ABI comes from the vertex kernel's parameter list
         // (Float3 position, Float2 uv), so only the fixed-function state is left.
         RasterPipelineDesc desc;
         ocarina::RasterPipeline pipeline = device.compile_raster(vertex, fragment, desc, "ocarina_rasterization");
+
+        // x' = x, y' = y, z' = 0.5 z + 0.5, w' = 1: the remap the vertex shader
+        // used to apply inline, now a matrix uniform.
+        const ocarina::float4x4 projection_matrix{
+            make_float4(1.f, 0.f, 0.f, 0.f),
+            make_float4(0.f, 1.f, 0.f, 0.f),
+            make_float4(0.f, 0.f, 0.5f, 0.f),
+            make_float4(0.f, 0.f, 0.5f, 1.f)};
 
         Texture2D depth = device.create_texture2d(make_uint2(kWidth, kHeight), PixelStorage::D32F,
                                                   TextureUsageFlags::DepthStencil, "raster_depth");
@@ -240,6 +253,11 @@ int main(int argc, char **argv) {
             // Snapshots use a fixed pose so two runs are comparable.
             const float animation_time = snapshot_path.empty() ? static_cast<float>(now) : 1.f;
             const auto vertices = rotate_cube(source_vertices, animation_time);
+
+            // Value uniforms are rebound per frame, exactly like compute's
+            // shader(args...) binds its arguments.
+            pipeline.set(view_projection, projection_matrix);
+            pipeline.set(tint, make_float4(1.f, 1.f, 1.f, 1.f));
 
             // begin_frame acquires the presentation image for this frame;
             // end_frame waits for the queued work and presents it.

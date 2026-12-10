@@ -146,6 +146,35 @@ struct lighting_hlsl {
 
 External sources cannot be validated by the AST checks, so the backend accepts
 them only on devices with a known warp32 subgroup contract.
+## Uniforms
+
+Value uniforms are `Var`s the kernels capture from outside the lambda. Both
+stages declare the same block, which the draw pushes as push constants (128-byte
+limit):
+
+```cpp
+Float4x4 view_projection;
+Float4 tint;
+
+Kernel vertex = [&](Float3 pos, Float2 uv) -> Float2 {
+    position() = view_projection * make_float4(pos, 1.f);
+    return uv;
+};
+Kernel fragment = [&](Float2 uv) {
+    target() = make_float4(uv.x, uv.y, 1.f - uv.x, 1.f) * tint;
+};
+
+ocarina::RasterPipeline pipeline = device.compile_raster(vertex, fragment, {}, "name");
+pipeline.set(view_projection, matrix);    // bind by the uniform Var itself
+pipeline.set(tint, make_float4(1.f));     // same style as compute's shader(args...)
+stream << pipeline.draw(color, depth, vertex_buffer, index_buffer, index_count) << commit();
+```
+
+Binding is keyed by the Var (`final_name()`), so the order of `set()` calls does
+not matter and a uniform the pipeline does not use reports an error. Layout is
+shared with the generated shader struct. Texture and buffer uniforms are the
+next step; today the block only carries scalars, vectors and matrices.
+
 ## Render targets
 
 A render target is an ordinary `Texture2D` created with attachment usage:
