@@ -49,7 +49,7 @@ public:
         OC_ERROR_IF(reference == nullptr, "A raster uniform must be a variable reference");
         const string name = reference->variable().final_name();
         for (const RasterUniformField &field : uniform_layout_.fields) {
-            if (field.name != name) continue;
+            if (field.resource || field.name != name) continue;
             OC_ERROR_IF(field.type->size() != sizeof(T),
                         "Raster uniform '", name, "' does not match the shader type");
             oc_memcpy(uniform_bytes_.data() + field.offset, &value, sizeof(T));
@@ -89,6 +89,7 @@ public:
 private:
     RasterUniformLayout uniform_layout_;
     ocarina::vector<uint8_t> uniform_bytes_;
+    ocarina::vector<uint8_t> resource_bytes_;
     ocarina::shared_ptr<Function> vertex_;
     ocarina::shared_ptr<Function> fragment_;
 };

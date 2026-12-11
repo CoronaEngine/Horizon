@@ -259,6 +259,41 @@ VkRasterPipeline::VkRasterPipeline(VulkanComputeDevice *device, const Function &
     fragment_module_ = create_shader_module(device->logical_device(), program.modules[1].spirv);
     // Both stages declare the same uniform block, so one range covers them.
     uniform_layout_ = raster_uniform_layout(vertex, fragment);
+    if (uniform_layout_.resource_size != 0u) {
+        const VkDevice vk_device = device->logical_device();
+        VkDescriptorSetLayoutBinding binding{};
+        binding.binding = 0u;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        binding.descriptorCount = 1u;
+        binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo set_layout_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        set_layout_info.bindingCount = 1u;
+        set_layout_info.pBindings = &binding;
+        OC_VK_CHECK(vkCreateDescriptorSetLayout(vk_device, &set_layout_info, nullptr, &resource_layout_));
+        VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u};
+        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool.maxSets = 1u;
+        pool.poolSizeCount = 1u;
+        pool.pPoolSizes = &pool_size;
+        OC_VK_CHECK(vkCreateDescriptorPool(vk_device, &pool, nullptr, &resource_pool_));
+        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        allocate.descriptorPool = resource_pool_;
+        allocate.descriptorSetCount = 1u;
+        allocate.pSetLayouts = &resource_layout_;
+        OC_VK_CHECK(vkAllocateDescriptorSets(vk_device, &allocate, &resource_set_));
+        resource_buffer_ = device->allocate_buffer(uniform_layout_.resource_size,
+                                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true,
+                                                  "raster_resources");
+        VkDescriptorBufferInfo buffer{resource_buffer_.buffer, 0u, uniform_layout_.resource_size};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = resource_set_;
+        write.dstBinding = 0u;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        write.pBufferInfo = &buffer;
+        vkUpdateDescriptorSets(vk_device, 1u, &write, 0u, nullptr);
+        uploaded_resources_.assign(uniform_layout_.resource_size, uint8_t{0});
+    }
 }
 
 VkRasterPipeline::~VkRasterPipeline() noexcept {
@@ -267,6 +302,9 @@ VkRasterPipeline::~VkRasterPipeline() noexcept {
     targets_.clear();
     if (vertex_module_ != VK_NULL_HANDLE) vkDestroyShaderModule(device, vertex_module_, nullptr);
     if (fragment_module_ != VK_NULL_HANDLE) vkDestroyShaderModule(device, fragment_module_, nullptr);
+    if (resource_buffer_.buffer != VK_NULL_HANDLE) device_->free_buffer(resource_buffer_);
+    if (resource_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device, resource_pool_, nullptr);
+    if (resource_layout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, resource_layout_, nullptr);
 }
 
 void VkRasterPipeline::release(Target &target) noexcept {
@@ -327,18 +365,18 @@ VkRasterPipeline::Target &VkRasterPipeline::target_for(handle_ty color, handle_t
 
     // Set 0 is the device's global bindless set: sampled textures and buffers a
     // raster kernel captures resolve through it, like compute kernels.
-    const VkDescriptorSetLayout set_layouts[] = {device_->global_desc_layout()};
+    const VkDescriptorSetLayout set_layouts[] = {device_->global_desc_layout(), resource_layout_};
     VkPushConstantRange uniform_range{};
-    if (uniform_layout_.size != 0u) {
+    if (uniform_layout_.value_size != 0u) {
         uniform_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         uniform_range.offset = 0u;
-        uniform_range.size = uniform_layout_.size;
+        uniform_range.size = uniform_layout_.value_size;
     }
     VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    layout_info.setLayoutCount = 1u;
+    layout_info.setLayoutCount = resource_layout_ != VK_NULL_HANDLE ? 2u : 1u;
     layout_info.pSetLayouts = set_layouts;
-    layout_info.pushConstantRangeCount = uniform_layout_.size != 0u ? 1u : 0u;
-    layout_info.pPushConstantRanges = uniform_layout_.size != 0u ? &uniform_range : nullptr;
+    layout_info.pushConstantRangeCount = uniform_layout_.value_size != 0u ? 1u : 0u;
+    layout_info.pPushConstantRanges = uniform_layout_.value_size != 0u ? &uniform_range : nullptr;
     OC_VK_CHECK(vkCreatePipelineLayout(device, &layout_info, nullptr, &target.layout));
 
     target.pipeline = create_graphics_pipeline(device, desc_, vertex_module_, fragment_module_,
@@ -417,6 +455,20 @@ void VkRasterPipeline::launch(handle_ty stream, RasterDrawCommand *cmd) noexcept
             VkDescriptorSet bindless = device_->global_desc_set();
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, target.layout, 0u, 1u,
                                     &bindless, 0u, nullptr);
+        }
+        if (resource_set_ != VK_NULL_HANDLE && !cmd->resources().empty()) {
+            if (uploaded_resources_ != cmd->resources()) {
+                void *mapped = nullptr;
+                OC_VK_CHECK(vmaMapMemory(device_->vma_allocator(), resource_buffer_.alloc, &mapped));
+                memcpy(mapped, cmd->resources().data(),
+                       std::min<size_t>(cmd->resources().size(), uniform_layout_.resource_size));
+                OC_VK_CHECK(vmaFlushAllocation(device_->vma_allocator(), resource_buffer_.alloc, 0, VK_WHOLE_SIZE));
+                vmaUnmapMemory(device_->vma_allocator(), resource_buffer_.alloc);
+                uploaded_resources_ = cmd->resources();
+            }
+            const uint32_t resource_offset = 0u;
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, target.layout, 1u, 1u,
+                                    &resource_set_, 1u, &resource_offset);
         }
         if (!cmd->uniforms().empty()) {
             vkCmdPushConstants(cb, target.layout,

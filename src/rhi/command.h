@@ -432,6 +432,7 @@ private:
     float4 clear_color_{};
     float clear_depth_{};
     ocarina::vector<uint8_t> uniforms_;
+    ocarina::vector<uint8_t> resources_;
     uint32_t first_index_{0};
     int32_t vertex_offset_{0};
 
@@ -441,13 +442,14 @@ public:
                       bool index_32bit, bool clear,
                       float4 clear_color = {0.f, 0.f, 0.f, 1.f}, float clear_depth = 1.f,
                       ocarina::vector<uint8_t> uniforms = {},
+                      ocarina::vector<uint8_t> resources = {},
                       uint32_t first_index = 0, int32_t vertex_offset = 0, bool async = true)
         : Command(async),
           pipeline_(pipeline), color_(color), depth_(depth),
           vertices_(vertices), indices_(indices),
           index_count_(index_count), index_32bit_(index_32bit), clear_(clear),
           clear_color_(clear_color), clear_depth_(clear_depth),
-          uniforms_(ocarina::move(uniforms)),
+          uniforms_(ocarina::move(uniforms)), resources_(ocarina::move(resources)),
           first_index_(first_index), vertex_offset_(vertex_offset) {}
 
     [[nodiscard]] handle_ty pipeline() const noexcept { return pipeline_; }
@@ -466,6 +468,8 @@ public:
     [[nodiscard]] float clear_depth() const noexcept { return clear_depth_; }
     // Packed value uniforms of the draw, laid out like OcarinaUniforms.
     [[nodiscard]] const ocarina::vector<uint8_t> &uniforms() const noexcept { return uniforms_; }
+    // Captured resource descriptors, laid out like OcarinaResources (set 1 UBO).
+    [[nodiscard]] const ocarina::vector<uint8_t> &resources() const noexcept { return resources_; }
     // Sub-range of the shared index/vertex buffers this draw covers.
     [[nodiscard]] uint32_t first_index() const noexcept { return first_index_; }
     [[nodiscard]] int32_t vertex_offset() const noexcept { return vertex_offset_; }
