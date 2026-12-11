@@ -50,7 +50,10 @@ enum struct PixelStorage : uint {
     BC7_UNORM,
     BC7_SRGB,
     // Depth attachment storage. Never sampled by compute kernels.
-    D32F
+    D32F,
+    // sRGB-encoded 8-bit colour: sampling converts to linear, so a colour
+    // texture displays at the same brightness as an sRGB reference path.
+    BYTE4_SRGB
 };
 
 enum struct ImageWrap : uint8_t {
@@ -98,6 +101,7 @@ OC_NDSC_INLINE size_t pixel_size(PixelStorage pixel_storage) noexcept {
         case PixelStorage::BYTE1: return sizeof(uchar);
         case PixelStorage::BYTE2: return sizeof(uchar2);
         case PixelStorage::BYTE4: return sizeof(uchar4);
+    case PixelStorage::BYTE4_SRGB: return sizeof(uchar4);
         case PixelStorage::FLOAT1: return sizeof(float);
         case PixelStorage::FLOAT2: return sizeof(float2);
         case PixelStorage::FLOAT4: return sizeof(float4);
