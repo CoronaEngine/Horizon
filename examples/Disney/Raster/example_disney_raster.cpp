@@ -1,6 +1,7 @@
 #include "DisneyRaster.h"
 
-#include <glm/gtc/matrix_transform.hpp>
+#include <ktm/ktm.h>
+#include "math/ktm_bridge.h"
 
 #include <cmath>
 #include <cstdint>
@@ -13,7 +14,7 @@
 namespace {
 
 struct Material {
-    glm::vec3 base_color;
+    ktm::fvec3 base_color;
     float metallic = 0.f;
     float roughness = 0.5f;
     float specular = 0.5f;
@@ -58,7 +59,7 @@ DisneyRaster::DisneyRaster(void *native_window)
     indices.reserve(static_cast<size_t>(instance_count) * indices_per_instance);
     materials.reserve(static_cast<size_t>(instance_count) * 4u);
 
-    const float yaw = glm::pi<float>(), pitch = 0.42f * glm::pi<float>();
+    const float yaw = ktm::pi<float>, pitch = 0.42f * ktm::pi<float>;
     for (int column = 0; column < columns; ++column) {
         const float x = (static_cast<float>(column) - (columns - 1) * 0.5f) * spacing;
         for (int row = 0; row < rows; ++row) {
@@ -73,12 +74,12 @@ DisneyRaster::DisneyRaster(void *native_window)
             materials.push_back(ocarina::make_float4(x, y, radius, material.clearcoat_gloss));
 
             for (int stack = 0; stack <= stacks; ++stack) {
-                const float phi = static_cast<float>(stack) / stacks * glm::pi<float>();
+                const float phi = static_cast<float>(stack) / stacks * ktm::pi<float>;
                 for (int slice = 0; slice <= slices; ++slice) {
-                    const float theta = static_cast<float>(slice) / slices * glm::two_pi<float>();
-                    const glm::vec3 local(std::sin(phi) * std::cos(theta), std::cos(phi),
+                    const float theta = static_cast<float>(slice) / slices * ktm::two_pi<float>;
+                    const ktm::fvec3 local(std::sin(phi) * std::cos(theta), std::cos(phi),
                                           std::sin(phi) * std::sin(theta));
-                    const glm::vec3 world = glm::vec3(x, y, 0.f) + radius * local;
+                    const ktm::fvec3 world = ktm::fvec3(x, y, 0.f) + radius * local;
                     vertices.push_back(ocarina::make_float4(world.x, world.y, world.z, 1.f));
                 }
             }
@@ -98,19 +99,19 @@ DisneyRaster::DisneyRaster(void *native_window)
     }
     index_count_ = static_cast<uint32_t>(indices.size());
 
-    const glm::vec3 eye = 13.5f * glm::vec3(std::sin(pitch) * std::sin(yaw), std::cos(pitch),
+    const ktm::fvec3 eye = 13.5f * ktm::fvec3(std::sin(pitch) * std::sin(yaw), std::cos(pitch),
                                             std::sin(pitch) * std::cos(yaw));
-    const glm::mat4 view = glm::lookAtLH(eye, glm::vec3(0.f), glm::vec3(0.f, 1.f, 0.f));
-    const glm::mat4 projection = raster_example::perspective_lh(
+    const ktm::fmat4x4 view = ktm::look_at_lh(eye, ktm::fvec3(0.f), ktm::fvec3(0.f, 1.f, 0.f));
+    const ktm::fmat4x4 projection = raster_example::perspective_lh(
         45.f, static_cast<float>(raster_example::width) / static_cast<float>(raster_example::height), 0.1f, 100.f);
-    const glm::mat4 view_projection = projection * view;
+    const ktm::fmat4x4 view_projection = projection * view;
     view_projection_value_ = ocarina::float4x4{
         ocarina::make_float4(view_projection[0].x, view_projection[0].y, view_projection[0].z, view_projection[0].w),
         ocarina::make_float4(view_projection[1].x, view_projection[1].y, view_projection[1].z, view_projection[1].w),
         ocarina::make_float4(view_projection[2].x, view_projection[2].y, view_projection[2].z, view_projection[2].w),
         ocarina::make_float4(view_projection[3].x, view_projection[3].y, view_projection[3].z, view_projection[3].w)};
     cam_pos_value_ = ocarina::make_float4(eye.x, eye.y, eye.z, 1.f);
-    const glm::vec3 light = glm::normalize(glm::vec3(-0.35f, 0.55f, -0.75f));
+    const ktm::fvec3 light = ktm::normalize(ktm::fvec3(-0.35f, 0.55f, -0.75f));
     light_dir_value_ = ocarina::make_float4(light.x, light.y, light.z, 0.f);
 
     // Pack the six faces of each DDS mip into a 2D atlas, exactly like the

@@ -21,7 +21,7 @@
 #include "rhi/raster_pipeline.h"
 #include "rhi/swapchain.h"
 
-#include <glm/glm.hpp>
+#include <ktm/ktm.h>
 
 #include <cmath>
 #include <cstdint>
@@ -132,35 +132,26 @@ inline void present(Host &host, const RasterPipeline &pipeline,
     finish_frame(host);
 }
 
-// Left-handed variant used by the Disney and DrawStress examples: looks along
-// +Z with clip z in [0, w], matching what those examples' pipelines use.
-[[nodiscard]] inline glm::mat4 perspective_lh(float fov_y_degrees, float aspect,
-                                              float near_z, float far_z) noexcept {
-    const float f = 1.f / std::tan(glm::radians(fov_y_degrees) * 0.5f);
-    glm::mat4 projection(0.f);
-    projection[0][0] = f / aspect;
-    projection[1][1] = -f;
-    projection[2][2] = far_z / (far_z - near_z);
-    projection[2][3] = 1.f;
-    projection[3][2] = -(near_z * far_z) / (far_z - near_z);
-    return projection;
-}
-// Vulkan clip space: z in [0, w] and y pointing down.
-[[nodiscard]] inline glm::mat4 perspective(float fov_y_degrees, float aspect,
-                                           float near_z, float far_z) noexcept {
-    const float f = 1.f / std::tan(glm::radians(fov_y_degrees) * 0.5f);
-    glm::mat4 projection(0.f);
-    projection[0][0] = f / aspect;
-    projection[1][1] = -f;
-    projection[2][2] = far_z / (near_z - far_z);
-    projection[2][3] = -1.f;
-    projection[3][2] = (near_z * far_z) / (near_z - far_z);
+// Right-handed perspective for Vulkan clip space: z in [0, w] and y down.
+[[nodiscard]] inline ktm::fmat4x4 perspective_rh(float fov_y_degrees, float aspect,
+                                                float near_z, float far_z) noexcept {
+    const float top = near_z * ktm::tan(ktm::radians(fov_y_degrees) * 0.5f);
+    const float right = top * aspect;
+    ktm::fmat4x4 projection = ktm::frustum_rh(-right, right, top, -top, near_z, far_z);
+    projection[1][1] *= -1.f; // Vulkan clip-space Y.
     return projection;
 }
 
-[[nodiscard]] inline float4 to_clip(const glm::mat4 &transform, const glm::vec3 &position) noexcept {
-    const glm::vec4 clip = transform * glm::vec4(position, 1.f);
+// Left-handed perspective used by the Disney and DrawStress examples.
+[[nodiscard]] inline ktm::fmat4x4 perspective_lh(float fov_y_degrees, float aspect,
+                                                float near_z, float far_z) noexcept {
+    ktm::fmat4x4 projection = ktm::perspective_lh(ktm::radians(fov_y_degrees), aspect, near_z, far_z);
+    projection[1][1] *= -1.f; // Vulkan clip-space Y.
+    return projection;
+}
+
+[[nodiscard]] inline float4 to_clip(const ktm::fmat4x4 &transform, const ktm::fvec3 &position) noexcept {
+    const ktm::fvec4 clip = transform * ktm::fvec4(position, 1.f);
     return ocarina::make_float4(clip.x, clip.y, clip.z, clip.w);
 }
-
 }// namespace raster_example
