@@ -172,7 +172,10 @@ int main(int argc, char **argv) {
                                                            PixelStorage::BYTE4);
         // A storage buffer captured by the same kernel: identical automatic
         // binding, only the descriptor type differs.
-        stream << albedo_texture.upload(texels.data()) << commit();
+        Buffer<float4> tint_palette = device.create_buffer<float4>(1u, "tint_palette");
+        const float4 palette_entry = make_float4(1.f, 0.96f, 0.88f, 1.f);
+        stream << albedo_texture.upload(texels.data())
+               << tint_palette.upload(&palette_entry) << commit();
 
         // Both stages are plain Kernels. position() writes SV_SV_Position and the
         // returned value is the varying handed to the fragment stage.
@@ -195,7 +198,8 @@ int main(int argc, char **argv) {
             shader_library::lighting_hlsl::Material material{albedo, 0.35f};
             // sample() records the texture as a captured resource; the draw
             // packs its descriptor with the uniforms automatically.
-            Float3 texel = albedo_texture.sample(4, uv).as_vec4().xyz();
+            Float4 palette = tint_palette.read(0u, false);
+            Float3 texel = albedo_texture.sample(4, uv).as_vec4().xyz() * palette.xyz();
             Float3 shaded = shader_library::lighting_hlsl::shadeMaterial(material, normal) +
                             shader_library::lighting_hlsl::gAmbient;
             target() = make_float4(shaded * (0.45f + 0.55f * texel), 1.f);
