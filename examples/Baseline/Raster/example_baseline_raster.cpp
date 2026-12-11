@@ -90,9 +90,11 @@ BaselineRaster::BaselineRaster(void *native_window)
         ocarina::position() = clip;
         return uv_shade;
     };
-    ocarina::Kernel fragment = [&](ocarina::Float4 uv_shade) {
-        const ocarina::Float3 texel = albedo_texture_.sample(4, uv_shade.xy()).as_vec4().xyz();
-        ocarina::target() = ocarina::make_float4(texel * uv_shade.z, 1.f) * tint_;
+    // Unlit texture sample: the Slang/EDSL baselines show the model's material
+    // unchanged, so the raster version must not shade it either.
+    ocarina::Kernel fragment = [&](ocarina::Float4 uv) {
+        const ocarina::Float3 texel = albedo_texture_.sample(4, uv.xy()).as_vec4().xyz();
+        ocarina::target() = ocarina::make_float4(texel, 1.f);
     };
 
     index_count_ = static_cast<uint32_t>(indices_.size());
@@ -103,23 +105,19 @@ BaselineRaster::BaselineRaster(void *native_window)
 }
 
 void BaselineRaster::run(float seconds) {
-    const float angle = glm::radians(45.f) - seconds * glm::half_pi<float>();
-    const float radius = std::sqrt(8.f);
-    const glm::vec3 eye(radius * std::cos(angle), radius * std::sin(angle), 2.f);
-    const glm::mat4 view = glm::lookAt(eye, glm::vec3(0.f), glm::vec3(0.f, 0.f, 1.f));
+    // Same fixed camera as the Slang/EDSL baselines and the same Z rotation of
+    // the model, so the two versions present the same image.
+    const glm::mat4 model = glm::rotate(glm::mat4(1.f), seconds * glm::radians(90.f), glm::vec3(0.f, 0.f, 1.f));
+    const glm::mat4 view = glm::lookAtRH(glm::vec3(2.f, 2.f, 2.f), glm::vec3(0.f), glm::vec3(0.f, 0.f, 1.f));
     const glm::mat4 transform = raster_example::perspective(45.f,
                                                             static_cast<float>(raster_example::width) /
                                                                 static_cast<float>(raster_example::height),
-                                                            0.1f, 100.f) * view;
-    const glm::vec3 light = glm::normalize(glm::vec3(0.4f, 0.7f, 0.6f));
+                                                            0.1f, 10.f) * view * model;
 
     frame_vertices_.resize(positions_.size() * 2);
     for (size_t i = 0; i < positions_.size(); ++i) {
-        const float diffuse = std::max(glm::dot(normals_[i], light), 0.f);
         frame_vertices_[2 * i] = raster_example::to_clip(transform, positions_[i]);
-        frame_vertices_[2 * i + 1] = ocarina::make_float4(texcoords_[i].x, texcoords_[i].y,
-                                                          0.25f + 0.75f * diffuse, 1.f);
+        frame_vertices_[2 * i + 1] = ocarina::make_float4(texcoords_[i].x, texcoords_[i].y, 0.f, 1.f);
     }
-    pipeline_.set(tint_, ocarina::make_float4(1.f, 0.98f, 0.95f, 1.f));
     raster_example::render(host_, pipeline_, position_buffer_, frame_vertices_, index_buffer_, index_count_);
 }

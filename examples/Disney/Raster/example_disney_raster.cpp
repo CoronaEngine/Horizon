@@ -8,8 +8,8 @@
 
 namespace {
 
-constexpr int kStacks = 20;
-constexpr int kSlices = 40;
+constexpr int kStacks = 24;
+constexpr int kSlices = 48;
 constexpr int kRows = 10;
 constexpr int kColumns = 11;
 constexpr float kRadius = 0.42f;
@@ -69,13 +69,14 @@ DisneyRaster::DisneyRaster(void *native_window)
     }
 
     // Static camera and light, matching the ray-traced example's view direction.
+    // Same left-handed camera as the Slang/EDSL Disney examples.
     const float yaw = glm::pi<float>();
     const float pitch = 0.42f * glm::pi<float>();
-    const glm::vec3 eye = 16.5f * glm::vec3(std::sin(pitch) * std::sin(yaw),
+    const glm::vec3 eye = 13.5f * glm::vec3(std::sin(pitch) * std::sin(yaw),
                                             std::cos(pitch),
                                             std::sin(pitch) * std::cos(yaw));
-    const glm::mat4 view = glm::lookAt(eye, glm::vec3(0.f), glm::vec3(0.f, 1.f, 0.f));
-    const glm::mat4 projection = raster_example::perspective(
+    const glm::mat4 view = glm::lookAtLH(eye, glm::vec3(0.f), glm::vec3(0.f, 1.f, 0.f));
+    const glm::mat4 projection = raster_example::perspective_lh(
         45.f, static_cast<float>(raster_example::width) / static_cast<float>(raster_example::height), 0.1f, 100.f);
     const glm::mat4 view_projection = projection * view;
     const glm::vec3 light = glm::normalize(glm::vec3(-0.35f, 0.55f, -0.75f));
@@ -126,5 +127,10 @@ DisneyRaster::DisneyRaster(void *native_window)
 void DisneyRaster::run(float) {
     // The scene is static: the geometry and its shading were baked once.
     pipeline_.set(tint_, ocarina::make_float4(1.f, 0.98f, 0.92f, 1.f));
-    raster_example::present(host_, pipeline_, vertex_buffer_, index_buffer_, index_count_);
+    // The Slang and EDSL versions clear to mid grey.
+    const ocarina::Texture2D &target = host_.swapchain.begin_frame(host_.stream);
+    host_.stream << pipeline_.draw(target, host_.depth, vertex_buffer_, index_buffer_, index_count_,
+                                   true, true, ocarina::make_float4(0.5f, 0.5f, 0.5f, 1.f))
+                 << ocarina::commit();
+    raster_example::finish_frame(host_);
 }
