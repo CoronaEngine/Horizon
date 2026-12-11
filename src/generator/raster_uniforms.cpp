@@ -58,7 +58,9 @@ RasterUniformLayout raster_uniform_layout(const Function &vertex, const Function
     offset = 0u;
     for (RasterUniformField &field : layout.fields) {
         if (!field.resource) continue;
-        offset = static_cast<uint32_t>(mem_offset(offset, field.type->alignment()));
+        // Slang pads each struct member to 16 bytes inside a constant buffer, so
+        // the host mirrors that with fixed 16-byte resource slots.
+        offset = static_cast<uint32_t>(mem_offset(offset, 16u));
         field.offset = offset;
         offset += static_cast<uint32_t>(field.type->size());
     }

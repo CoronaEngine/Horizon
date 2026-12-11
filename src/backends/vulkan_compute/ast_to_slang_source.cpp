@@ -1991,9 +1991,6 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
         _emit_newline();
         indent_inc();
         for (const Variable &var : *raster_pipeline_resources_) {
-            OC_ERROR_IF(var.type()->tag() == Type::Tag::BUFFER || var.type()->tag() == Type::Tag::BYTE_BUFFER,
-                        "Raster stage '", var.final_name(),
-                        "' captures a storage buffer; raster stages cannot read buffers yet, use a texture");
             _emit_indent();
             _emit_type_name(var.type());
             _emit_space();
