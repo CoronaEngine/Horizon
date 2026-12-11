@@ -156,9 +156,9 @@ $examples = Resolve-Path build/conan/examples/release/bin/Release/HorizonExample
 | `baseline_ocarina` | 载入 Viking Room，建立三角形加速结构，为每个像素发出相机射线。命中后插值 UV、采样模型纹理，与 Tutorial 显示相同的无光照材质。[源码](examples/Baseline/Ocarina/example_baseline_ocarina.cpp) |
 | `disney_ocarina` | 110 个实例共用一个球体，用命中的实例编号选择 Disney 材质。三个 Disney 模式都使用同一束方向光，并从两张 DDS 环境贴图采样漫反射和镜面光照。相机固定在材质球阵列前。[源码](examples/Disney/Ocarina/example_disney_ocarina.cpp) |
 | `drawstress_ocarina` | 默认 40³ 个立方体共用一份底层加速结构（BLAS）。每帧更新变换并更新顶层加速结构（TLAS）。三个 DrawStress 示例各自的类头文件中都有 `dim` 常量，可将网格边长设为 2 到 40。[源码](examples/DrawStress/Ocarina/example_drawstress_ocarina.cpp) |
-| `baseline_raster` | 同一份 Viking Room 改用光栅管线呈现：顶点/片元 Kernel、深度测试和 swapchain 直接输出。光栅 ABI 还没有每帧 uniform 和纹理绑定，因此模型变换与纹理采样在 CPU 侧完成并烘焙进顶点属性。[源码](examples/Baseline/Raster/example_baseline_raster.cpp) |
-| `disney_raster` | Disney 材质球阵列的光栅版本：110 个球体合并为一次索引绘制，CPU 侧按 Disney 风格烘焙漫反射和高光到逐顶点颜色。[源码](examples/Disney/Raster/example_disney_raster.cpp) |
-| `drawstress_raster` | 40³ 个立方体合并为一次索引绘制（约 150 万三角形），压测光栅化和索引绘制路径；场景为静态，避免每帧重传顶点。[源码](examples/DrawStress/Raster/example_drawstress_raster.cpp) |
+| `baseline_raster` | 同一份 Viking Room 改用光栅管线呈现：顶点/片元 Kernel、深度测试和 swapchain 直接输出。albedo 纹理由片元 Kernel 直接捕获采样，着色用逐帧 bound 的 tint uniform，顶点只携带 clip 位置、UV 和顶点光照系数。[源码](examples/Baseline/Raster/example_baseline_raster.cpp) |
+| `disney_raster` | Disney 材质球阵列的光栅版本：110 个球体合并为一次索引绘制，CPU 侧按 Disney 风格烘焙漫反射和高光到逐顶点颜色，再乘以逐帧的 tint uniform。[源码](examples/Disney/Raster/example_disney_raster.cpp) |
+| `drawstress_raster` | 40³ 个立方体合并为一次索引绘制（约 150 万三角形），压测光栅化和索引绘制路径；场景为静态，避免每帧重传顶点，颜色经 tint uniform 调制。[源码](examples/DrawStress/Raster/example_drawstress_raster.cpp) |
 
 三个 `*_raster` 模式共用 [RasterExampleSupport.h](examples/RasterExamples/RasterExampleSupport.h) 中的脚手架（设备、队列、swapchain、深度目标和帧循环）。设置 `OCARINA_RASTER_SNAPSHOT=<file.png>` 会在渲染数帧后截图退出，便于无显示环境验证。
 
