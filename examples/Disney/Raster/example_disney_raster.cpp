@@ -27,8 +27,9 @@ struct Material {
 };
 
 Material material_at(int column, int row) {
-    const float t = static_cast<float>(row) / 9.f;
-    switch (column) {
+    // Materials vary by row; the parameter that the column sweeps is `t`.
+    const float t = static_cast<float>(column) / 10.f;
+    switch (row) {
         case 0: return {{1.00f, 1.00f, 1.00f}, 0.f, 0.5f, 0.5f, 0.f, t};
         case 1: return {{1.00f, 0.86f, 0.12f}, t, 0.5f, 0.5f, 0.f, 0.f};
         case 2: return {{0.92f, 0.12f, 0.12f}, 0.f, 0.5f, t, 0.f, 0.f};
@@ -41,7 +42,6 @@ Material material_at(int column, int row) {
         default: return {{0.10f, 0.34f, 0.40f}, 0.f, 0.5f, 0.5f, 0.f, 0.f, 0.f, 0.5f, 0.f, 1.f, t};
     }
 }
-
 }// namespace
 
 DisneyRaster::DisneyRaster(void *native_window)
