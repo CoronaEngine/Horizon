@@ -286,7 +286,7 @@ DisneyRaster::DisneyRaster(void *native_window)
             const ocarina::Float lo = floor(level);
             const ocarina::Float3 first = sample_level(lo);
             const ocarina::Float3 second = sample_level(min(lo + 1.f, levels - 1.f));
-            return pow(abs(mix(level - lo, first, second)), ocarina::make_float3(2.2f));
+            return pow(abs(mix(first, second, level - lo)), ocarina::make_float3(2.2f));
         };
         const ocarina::Float env_mip = roughness * 5.f;
         const ocarina::Float3 reflected = normalize(2.f * n_dot_v * normal - view);
