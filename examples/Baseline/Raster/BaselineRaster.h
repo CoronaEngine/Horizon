@@ -6,7 +6,7 @@
 #include "rhi/resources/buffer.h"
 #include "rhi/resources/texture.h"
 
-#include <glm/glm.hpp>
+#include <ktm/ktm.h>
 
 #include <cstdint>
 #include <vector>
@@ -27,9 +27,9 @@ private:
     ocarina::Texture2D albedo_texture_;
     ocarina::Float4 tint_;
 
-    std::vector<glm::vec3> positions_;
-    std::vector<glm::vec3> normals_;
-    std::vector<glm::vec2> texcoords_;
+    std::vector<ktm::fvec3> positions_;
+    std::vector<ktm::fvec3> normals_;
+    std::vector<ktm::fvec2> texcoords_;
     std::vector<uint32_t> indices_;
     std::vector<ocarina::float4> frame_vertices_;
     uint32_t index_count_{0};

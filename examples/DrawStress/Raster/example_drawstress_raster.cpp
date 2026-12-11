@@ -1,6 +1,7 @@
 #include "DrawStressRaster.h"
 
-#include <glm/gtc/matrix_transform.hpp>
+#include <ktm/ktm.h>
+#include "math/ktm_bridge.h"
 
 #include <array>
 #include <cmath>
@@ -9,7 +10,7 @@
 
 namespace {
 
-ocarina::float4x4 to_ocarina(const glm::mat4 &matrix) {
+ocarina::float4x4 to_ocarina(const ktm::fmat4x4 &matrix) {
     return ocarina::float4x4{ocarina::make_float4(matrix[0].x, matrix[0].y, matrix[0].z, matrix[0].w),
                              ocarina::make_float4(matrix[1].x, matrix[1].y, matrix[1].z, matrix[1].w),
                              ocarina::make_float4(matrix[2].x, matrix[2].y, matrix[2].z, matrix[2].w),
@@ -52,14 +53,14 @@ DrawStressRaster::DrawStressRaster(void *native_window)
 
     // Left-handed camera at (0, 0, -35) looking at the origin, as in the Slang
     // and EDSL versions, including their Vulkan Y flip.
-    const glm::mat4 view = glm::lookAtLH(glm::vec3(0.f, 0.f, -35.f), glm::vec3(0.f), glm::vec3(0.f, 1.f, 0.f));
-    const glm::mat4 projection = raster_example::perspective_lh(
+    const ktm::fmat4x4 view = ktm::look_at_lh(ktm::fvec3(0.f, 0.f, -35.f), ktm::fvec3(0.f), ktm::fvec3(0.f, 1.f, 0.f));
+    const ktm::fmat4x4 projection = raster_example::perspective_lh(
         60.f, static_cast<float>(raster_example::width) / static_cast<float>(raster_example::height), 0.1f, 100.f);
     view_projection_ = projection * view;
-    const glm::vec3 base(-spacing * dim / 2.f, -spacing * dim / 2.f, -15.f);
+    const ktm::fvec3 base(-spacing * dim / 2.f, -spacing * dim / 2.f, -15.f);
     translations_.resize(dim);
     for (int i = 0; i < dim; ++i) {
-        translations_[i] = view_projection_ * glm::vec4(base + float(i) * spacing, 1.f);
+        translations_[i] = view_projection_ * ktm::fvec4(base + float(i) * spacing, 1.f);
     }
 
     matrices_.resize(static_cast<size_t>(draw_count), ocarina::make_float4x4(1.f));
@@ -84,16 +85,16 @@ DrawStressRaster::DrawStressRaster(void *native_window)
 void DrawStressRaster::run(float seconds) {
     // Per-axis angles: every cube on a given axis shares sin/cos, exactly like
     // the Slang version, so the two grids animate in lockstep.
-    std::array<glm::vec3, dim> sine{}, cosine{};
+    std::array<ktm::fvec3, dim> sine{}, cosine{};
     for (int i = 0; i < dim; ++i) {
-        const glm::vec3 angles = glm::vec3(seconds) + float(i) * glm::vec3(0.21f, 0.37f, 0.13f);
-        sine[i] = glm::vec3(std::sin(angles.x), std::sin(angles.y), std::sin(angles.z));
-        cosine[i] = glm::vec3(std::cos(angles.x), std::cos(angles.y), std::cos(angles.z));
+        const ktm::fvec3 angles = ktm::fvec3(seconds) + float(i) * ktm::fvec3(0.21f, 0.37f, 0.13f);
+        sine[i] = ktm::fvec3(std::sin(angles.x), std::sin(angles.y), std::sin(angles.z));
+        cosine[i] = ktm::fvec3(std::cos(angles.x), std::cos(angles.y), std::cos(angles.z));
     }
-    const glm::vec4 axis_projection(view_projection_[0].x, view_projection_[1].y,
+    const ktm::fvec4 axis_projection(view_projection_[0].x, view_projection_[1].y,
                                     view_projection_[2].z, view_projection_[2].w);
     const auto project_axis = [&](float x, float y, float z) {
-        return axis_projection * (0.25f * glm::vec4(x, y, z, z));
+        return axis_projection * (0.25f * ktm::fvec4(x, y, z, z));
     };
 
     size_t index = 0;
@@ -101,17 +102,16 @@ void DrawStressRaster::run(float seconds) {
         const float sz = sine[z].z, cz = cosine[z].z;
         for (int y = 0; y < dim; ++y) {
             const float sy = sine[y].y, cy = cosine[y].y;
-            const glm::vec4 axis_x = project_axis(cz * cy, cy * sz, -sy);
-            glm::vec4 translation = translations_[z];
+            const ktm::fvec4 axis_x = project_axis(cz * cy, cy * sz, -sy);
+            ktm::fvec4 translation = translations_[z];
             translation.y = translations_[y].y;
             for (int x = 0; x < dim; ++x) {
                 const float sx = sine[x].x, cx = cosine[x].x;
                 translation.x = translations_[x].x;
-                glm::mat4 matrix(1.f);
-                matrix[0] = axis_x;
-                matrix[1] = project_axis(cz * sy * sx - cx * sz, cz * cx + sz * sy * sx, cy * sx);
-                matrix[2] = project_axis(sz * sx + cz * cx * sy, cx * sz * sy - cz * sx, cy * cx);
-                matrix[3] = translation;
+                const ktm::fmat4x4 matrix(axis_x,
+                                           project_axis(cz * sy * sx - cx * sz, cz * cx + sz * sy * sx, cy * sx),
+                                           project_axis(sz * sx + cz * cx * sy, cx * sz * sy - cz * sx, cy * cx),
+                                           translation);
                 matrices_[index++] = to_ocarina(matrix);
             }
         }
