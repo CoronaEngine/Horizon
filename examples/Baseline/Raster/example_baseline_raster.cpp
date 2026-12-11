@@ -79,7 +79,7 @@ BaselineRaster::BaselineRaster(void *native_window)
     if (unsigned char *pixels = stbi_load((assets / "textures/viking_room.png").string().c_str(),
                                           &tex_width, &tex_height, &channels, 4)) {
         albedo_texture_ = host_.device.create_texture2d(ocarina::make_uint2(tex_width, tex_height),
-                                                        ocarina::PixelStorage::BYTE4, {}, "viking_room");
+                                                        ocarina::PixelStorage::BYTE4_SRGB, {}, "viking_room");
         host_.stream << albedo_texture_.upload(pixels) << ocarina::commit();
         stbi_image_free(pixels);
     }

@@ -13,6 +13,7 @@ VkFormat pixel_storage_to_vk_format(PixelStorage ps) noexcept {
         case PixelStorage::BYTE1:   return VK_FORMAT_R8_UNORM;
         case PixelStorage::BYTE2:   return VK_FORMAT_R8G8_UNORM;
         case PixelStorage::BYTE4:   return VK_FORMAT_R8G8B8A8_UNORM;
+    case PixelStorage::BYTE4_SRGB: return VK_FORMAT_R8G8B8A8_SRGB;
         case PixelStorage::UINT1:    return VK_FORMAT_R32_UINT;
         case PixelStorage::UINT2:    return VK_FORMAT_R32G32_UINT;
         case PixelStorage::UINT4:    return VK_FORMAT_R32G32B32A32_UINT;
@@ -38,6 +39,7 @@ uint32_t pixel_storage_bytes(PixelStorage ps) noexcept {
         case PixelStorage::BYTE1:  return 1;
         case PixelStorage::BYTE2:  return 2;
         case PixelStorage::BYTE4:  return 4;
+    case PixelStorage::BYTE4_SRGB: return 4;
         case PixelStorage::UINT1:   return 4;
         case PixelStorage::UINT2:   return 8;
         case PixelStorage::UINT4:   return 16;
