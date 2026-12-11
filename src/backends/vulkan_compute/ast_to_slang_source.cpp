@@ -2151,6 +2151,15 @@ void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
         _emit_newline();
     });
     _emit_indent();
+    // Compute helpers that take storage references also take the dispatch
+    // domain for out-of-bounds reporting. A raster stage has no dispatch, so
+    // hand them a single-texel domain; bounds-checked reads are not valid here.
+    _emit_indent();
+    current_scratch() << "uint3 d_dim = uint3(1u, 1u, 1u);";
+    _emit_newline();
+    _emit_indent();
+    current_scratch() << "uint3 d_idx = uint3(0u, 0u, 0u);";
+    _emit_newline();
     current_scratch() << output_struct << " oc_output;";
     _emit_newline();
 }
