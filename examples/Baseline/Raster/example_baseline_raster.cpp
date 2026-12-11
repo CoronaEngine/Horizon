@@ -1,7 +1,5 @@
 #include "BaselineRaster.h"
 
-#include "math/ktm_bridge.h"
-
 #include <glm/gtc/matrix_transform.hpp>
 
 #define STB_IMAGE_STATIC
@@ -18,11 +16,10 @@
 #include <cmath>
 #include <filesystem>
 #include <map>
+#include <vector>
 
 namespace {
 
-// Accumulates the face normal on every corner so the shading below can use
-// smooth vertex normals.
 void accumulate_normal(glm::vec3 &normal, const glm::vec3 &a, const glm::vec3 &b, const glm::vec3 &c) {
     const glm::vec3 face = glm::cross(b - a, c - a);
     if (glm::length(face) > 0.f) normal += glm::normalize(face);
@@ -34,7 +31,6 @@ BaselineRaster::BaselineRaster(void *native_window)
     : ExampleBase(native_window), host_(native_window) {
     const auto assets = std::filesystem::path(__FILE__).parent_path().parent_path() / "assets";
 
-    std::vector<glm::vec2> texcoords;
     {
         tinyobj::attrib_t attrib;
         std::vector<tinyobj::shape_t> shapes;
@@ -61,17 +57,15 @@ BaselineRaster::BaselineRaster(void *native_window)
                     const auto [found, inserted] = unique.emplace(key, static_cast<uint32_t>(positions_.size()));
                     if (inserted) {
                         positions_.emplace_back(key[0], key[1], key[2]);
-                        texcoords.emplace_back(key[3], key[4]);
+                        texcoords_.emplace_back(key[3], key[4]);
                         normals_.emplace_back(0.f);
                     }
                     corners[corner] = found->second;
                 }
-                accumulate_normal(normals_[corners[0]], positions_[corners[0]], positions_[corners[1]], positions_[corners[2]]);
-                accumulate_normal(normals_[corners[1]], positions_[corners[0]], positions_[corners[1]], positions_[corners[2]]);
-                accumulate_normal(normals_[corners[2]], positions_[corners[0]], positions_[corners[1]], positions_[corners[2]]);
-                indices_.push_back(corners[0]);
-                indices_.push_back(corners[1]);
-                indices_.push_back(corners[2]);
+                for (const uint32_t corner : corners) {
+                    accumulate_normal(normals_[corner], positions_[corners[0]], positions_[corners[1]], positions_[corners[2]]);
+                }
+                indices_.insert(indices_.end(), corners.begin(), corners.end());
             }
         }
     }
@@ -79,57 +73,53 @@ BaselineRaster::BaselineRaster(void *native_window)
         if (glm::length(normal) > 0.f) normal = glm::normalize(normal);
     }
 
-    // Raster shading samples the albedo texture on the host and keeps it as a
-    // per-vertex colour: the raster ABI has no texture binding yet.
-    albedo_.resize(positions_.size(), ocarina::make_float4(0.8f, 0.8f, 0.8f, 1.f));
+    // The albedo texture is sampled by the fragment kernel: the kernel captures
+    // the RHI texture and the draw packs its descriptor automatically.
     int tex_width = 0, tex_height = 0, channels = 0;
     if (unsigned char *pixels = stbi_load((assets / "textures/viking_room.png").string().c_str(),
-                                          &tex_width, &tex_height, &channels, 3)) {
-        for (size_t i = 0; i < positions_.size(); ++i) {
-            const int x = std::clamp(static_cast<int>(texcoords[i].x * static_cast<float>(tex_width)), 0, tex_width - 1);
-            const int y = std::clamp(static_cast<int>(texcoords[i].y * static_cast<float>(tex_height)), 0, tex_height - 1);
-            const int index = (y * tex_width + x) * 3;
-            albedo_[i] = ocarina::make_float4(pixels[index] / 255.f, pixels[index + 1] / 255.f,
-                                              pixels[index + 2] / 255.f, 1.f);
-        }
+                                          &tex_width, &tex_height, &channels, 4)) {
+        albedo_texture_ = host_.device.create_texture2d(ocarina::make_uint2(tex_width, tex_height),
+                                                        ocarina::PixelStorage::BYTE4, {}, "viking_room");
+        host_.stream << albedo_texture_.upload(pixels) << ocarina::commit();
         stbi_image_free(pixels);
     }
 
+    // Clip-space position plus (u, v, shade, 1) in one varying: the fragment
+    // samples the captured texture and applies the per-frame tint uniform.
+    ocarina::Kernel vertex = [](ocarina::Float4 clip, ocarina::Float4 uv_shade) -> ocarina::Float4 {
+        ocarina::position() = clip;
+        return uv_shade;
+    };
+    ocarina::Kernel fragment = [&](ocarina::Float4 uv_shade) {
+        const ocarina::Float3 texel = albedo_texture_.sample(4, uv_shade.xy()).as_vec4().xyz();
+        ocarina::target() = ocarina::make_float4(texel * uv_shade.z, 1.f) * tint_;
+    };
+
     index_count_ = static_cast<uint32_t>(indices_.size());
-    vertex_buffer_ = host_.device.create_buffer<ocarina::float4>(positions_.size() * 2, "baseline_raster_vertices");
+    position_buffer_ = host_.device.create_buffer<ocarina::float4>(positions_.size() * 2, "baseline_raster_vertices");
     index_buffer_ = host_.device.create_buffer<uint32_t>(indices_.size(), "baseline_raster_indices");
     host_.stream << index_buffer_.upload(indices_.data()) << ocarina::commit();
-    pipeline_ = host_.device.compile_raster(raster_example::vertex_kernel(),
-                                            raster_example::fragment_kernel(), {},
-                                            "baseline_raster");
+    pipeline_ = host_.device.compile_raster(vertex, fragment, {}, "baseline_raster");
 }
 
 void BaselineRaster::run(float seconds) {
-    // The raster ABI has no per-draw uniform block yet, so the model/view and
-    // the lighting are applied on the host and uploaded as vertex attributes.
-    // The viking room asset is Z-up; the ray-traced Baseline example orbits the
-    // camera in the XY plane at z = 2, so the raster version matches it.
     const float angle = glm::radians(45.f) - seconds * glm::half_pi<float>();
     const float radius = std::sqrt(8.f);
     const glm::vec3 eye(radius * std::cos(angle), radius * std::sin(angle), 2.f);
-    const glm::mat4 model(1.f);
     const glm::mat4 view = glm::lookAt(eye, glm::vec3(0.f), glm::vec3(0.f, 0.f, 1.f));
     const glm::mat4 transform = raster_example::perspective(45.f,
                                                             static_cast<float>(raster_example::width) /
                                                                 static_cast<float>(raster_example::height),
-                                                            0.1f, 100.f) *
-                                view * model;
-    const glm::mat3 normal_matrix(model);
+                                                            0.1f, 100.f) * view;
     const glm::vec3 light = glm::normalize(glm::vec3(0.4f, 0.7f, 0.6f));
 
     frame_vertices_.resize(positions_.size() * 2);
     for (size_t i = 0; i < positions_.size(); ++i) {
-        const glm::vec3 normal = glm::normalize(normal_matrix * normals_[i]);
-        const float diffuse = std::max(glm::dot(normal, light), 0.f);
-        const float shade = 0.25f + 0.75f * diffuse;
+        const float diffuse = std::max(glm::dot(normals_[i], light), 0.f);
         frame_vertices_[2 * i] = raster_example::to_clip(transform, positions_[i]);
-        frame_vertices_[2 * i + 1] = ocarina::make_float4(albedo_[i].x * shade, albedo_[i].y * shade,
-                                                          albedo_[i].z * shade, 1.f);
+        frame_vertices_[2 * i + 1] = ocarina::make_float4(texcoords_[i].x, texcoords_[i].y,
+                                                          0.25f + 0.75f * diffuse, 1.f);
     }
-    raster_example::render(host_, pipeline_, vertex_buffer_, frame_vertices_, index_buffer_, index_count_);
+    pipeline_.set(tint_, ocarina::make_float4(1.f, 0.98f, 0.95f, 1.f));
+    raster_example::render(host_, pipeline_, position_buffer_, frame_vertices_, index_buffer_, index_count_);
 }
