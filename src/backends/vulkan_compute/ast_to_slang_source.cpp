@@ -324,9 +324,12 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     merge_resources(vertex);
     merge_resources(fragment);
     const RasterUniformLayout uniform_layout = raster_uniform_layout(vertex, fragment);
-    OC_ERROR_IF(uniform_layout.size > 128u,
-                "Raster uniforms need ", uniform_layout.size,
+    OC_ERROR_IF(uniform_layout.value_size > 128u,
+                "Raster value uniforms need ", uniform_layout.value_size,
                 " bytes, more than the 128-byte push constant limit");
+    OC_ERROR_IF(uniform_layout.resource_size > 65536u,
+                "Raster resource descriptors need ", uniform_layout.resource_size,
+                " bytes, more than a Vulkan uniform buffer allows");
 
     static std::mutex emission_mutex;
     std::lock_guard lock(emission_mutex);
@@ -1961,7 +1964,7 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
     };
 
     const bool has_resources = raster_pipeline_resources_ != nullptr && !raster_pipeline_resources_->empty();
-    if (!raster_pipeline_uniforms_->empty() || has_resources) {
+    if (!raster_pipeline_uniforms_->empty()) {
         current_scratch() << "struct OcarinaUniforms {";
         _emit_newline();
         indent_inc();
@@ -1974,25 +1977,33 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
             current_scratch() << ";";
             _emit_newline();
         }
-        // Captured textures/buffers travel in the same block, so a kernel that
-        // samples a texture binds it by capturing the resource, like compute.
-        if (has_resources) {
-            for (const Variable &var : *raster_pipeline_resources_) {
-                _emit_indent();
-                _emit_type_name(var.type());
-                _emit_space();
-                _emit_variable_name(var);
-                current_scratch() << ";";
-                _emit_newline();
-            }
-        }
         indent_dec();
         current_scratch() << "};";
         _emit_newline();
         current_scratch() << "[[vk::push_constant]] ConstantBuffer<OcarinaUniforms> oc_uniforms;";
         _emit_newline();
     }
-
+    // Captured textures/buffers keep their descriptors in a uniform buffer at
+    // set 1, mirroring the compute API's read-only parameter block, so the
+    // number of resources is not limited by the push-constant budget.
+    if (has_resources) {
+        current_scratch() << "struct OcarinaResources {";
+        _emit_newline();
+        indent_inc();
+        for (const Variable &var : *raster_pipeline_resources_) {
+            _emit_indent();
+            _emit_type_name(var.type());
+            _emit_space();
+            _emit_variable_name(var);
+            current_scratch() << ";";
+            _emit_newline();
+        }
+        indent_dec();
+        current_scratch() << "};";
+        _emit_newline();
+        current_scratch() << "[[vk::binding(0, 1)]] ConstantBuffer<OcarinaResources> oc_resources;";
+        _emit_newline();
+    }
     const auto inputs = f.input_vars();
     if (is_pipeline_vertex()) {
         if (!inputs.empty()) {
@@ -2134,7 +2145,7 @@ void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
         _emit_type_name(var.type());
         _emit_space();
         _emit_variable_name(var);
-        current_scratch() << " = oc_uniforms.";
+        current_scratch() << " = oc_resources.";
         _emit_variable_name(var);
         current_scratch() << ";";
         _emit_newline();
