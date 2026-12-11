@@ -175,6 +175,40 @@ not matter and a uniform the pipeline does not use reports an error. Layout is
 shared with the generated shader struct. Texture and buffer uniforms are the
 next step; today the block only carries scalars, vectors and matrices.
 
+## Captured resources
+
+A texture or buffer the kernel captures from outside is bound automatically,
+exactly like the compute examples:
+
+```cpp
+Texture2D albedo = device.create_texture2d({64, 64}, PixelStorage::BYTE4);
+Kernel fragment = [&](Float2 uv) {
+    target() = make_float4(albedo.sample(4, uv).as_vec4().xyz(), 1.f);
+};
+```
+
+The RHI packs the captured descriptor (bindless slot) into the same block as the
+value uniforms, so there is no `set()` call for resources. Set 0 of the pipeline
+layout is the device's global bindless set.
+
+## Multiple objects from shared buffers
+
+`draw(..., first_index, vertex_offset)` addresses a sub-range of the shared index
+and vertex buffers, and `set()` before each `draw()` rebinds that command's
+uniforms:
+
+```cpp
+pipeline.set(view_projection, matrix_a);
+stream << pipeline.draw(target, depth, vertices, indices, index_count);
+pipeline.set(view_projection, matrix_b);
+stream << pipeline.draw(target, depth, vertices, indices, index_count,
+                        true, false, {}, 1.f, first_index, vertex_offset);
+```
+
+Value uniforms and captured descriptors share the 128-byte push-constant budget:
+a matrix plus two resources is about the practical limit. Moving resources to a
+dedicated uniform buffer is the next step.
+
 ## Render targets
 
 A render target is an ordinary `Texture2D` created with attachment usage:

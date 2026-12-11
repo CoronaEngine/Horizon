@@ -26,16 +26,16 @@ RasterUniformLayout raster_uniform_layout(const Function &vertex, const Function
     };
     merge(vertex);
     merge(fragment);
+    // Dedup by descriptor address: the same resource can be captured once per
+    // stage or once per child function, with different generated names.
+    ocarina::vector<const void *> seen_resources;
     const auto merge_resource = [&](const Function &function) {
         function.for_each_captured_resource([&](const CapturedResource &resource) {
+            const void *handle = resource.handle_ptr();
+            if (std::find(seen_resources.begin(), seen_resources.end(), handle) != seen_resources.end()) return;
+            seen_resources.push_back(handle);
             const Variable &variable = resource.expression()->variable();
-            const auto found = std::find_if(layout.fields.begin(), layout.fields.end(),
-                                            [&](const RasterUniformField &field) {
-                                                return field.name == variable.final_name();
-                                            });
-            if (found == layout.fields.end()) {
-                layout.fields.push_back({variable.type(), variable.final_name(), 0u});
-            }
+            layout.fields.push_back({variable.type(), variable.final_name(), 0u});
         });
     };
     merge_resource(vertex);

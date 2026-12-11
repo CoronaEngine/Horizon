@@ -157,7 +157,6 @@ int main(int argc, char **argv) {
         // Value uniforms: Vars the kernels capture from outside. They form the
         // shader's uniform block and are bound per draw with pipeline.set(...).
         Float4x4 view_projection;
-        Float4 tint;
 
         // A sampled texture: the fragment kernel captures it like the compute
         // examples do, so there is no binding call for it.
@@ -171,6 +170,8 @@ int main(int argc, char **argv) {
         }
         Texture2D albedo_texture = device.create_texture2d(make_uint2(texture_size, texture_size),
                                                            PixelStorage::BYTE4);
+        // A storage buffer captured by the same kernel: identical automatic
+        // binding, only the descriptor type differs.
         stream << albedo_texture.upload(texels.data()) << commit();
 
         // Both stages are plain Kernels. position() writes SV_SV_Position and the
@@ -197,7 +198,7 @@ int main(int argc, char **argv) {
             Float3 texel = albedo_texture.sample(4, uv).as_vec4().xyz();
             Float3 shaded = shader_library::lighting_hlsl::shadeMaterial(material, normal) +
                             shader_library::lighting_hlsl::gAmbient;
-            target() = make_float4(shaded * (0.45f + 0.55f * texel), 1.f) * tint;
+            target() = make_float4(shaded * (0.45f + 0.55f * texel), 1.f);
         };
 
         // The vertex ABI comes from the vertex kernel's parameter list
@@ -245,11 +246,17 @@ int main(int argc, char **argv) {
 
         const auto source_vertices = cube_vertices();
         const auto indices = cube_indices();
-        Buffer<Vertex> vertex_buffer = device.create_buffer<Vertex>(source_vertices.size(), "cube_vertices");
-        Buffer<uint32_t> index_buffer = device.create_buffer<uint32_t>(indices.size(), "cube_indices");
-        stream << vertex_buffer.upload(source_vertices.data())
-               << index_buffer.upload(indices.data())
-               << commit();
+        // Two cubes share one vertex and one index buffer. The second draw
+        // addresses the second copy with first_index/vertex_offset instead of
+        // needing its own buffers.
+        constexpr uint32_t cube_vertex_count = 24u;
+        // Both copies keep local indices; the second draw shifts them with
+        // vertex_offset instead of baking the offset into the index buffer.
+        std::vector<uint32_t> both_indices(indices.begin(), indices.end());
+        both_indices.insert(both_indices.end(), indices.begin(), indices.end());
+        Buffer<Vertex> vertex_buffer = device.create_buffer<Vertex>(source_vertices.size() * 2, "cube_vertices");
+        Buffer<uint32_t> index_buffer = device.create_buffer<uint32_t>(both_indices.size(), "cube_indices");
+        stream << index_buffer.upload(both_indices.data()) << commit();
 
         const auto benchmark_start = std::chrono::steady_clock::now();
         uint32_t benchmark_count = 0u;
@@ -268,18 +275,30 @@ int main(int argc, char **argv) {
 
             // Snapshots use a fixed pose so two runs are comparable.
             const float animation_time = snapshot_path.empty() ? static_cast<float>(now) : 1.f;
-            const auto vertices = rotate_cube(source_vertices, animation_time);
+            const auto rotated = rotate_cube(source_vertices, animation_time);
+            std::vector<Vertex> vertices(rotated.begin(), rotated.end());
+            vertices.insert(vertices.end(), rotated.begin(), rotated.end());
 
-            // Value uniforms are rebound per frame, exactly like compute's
-            // shader(args...) binds its arguments.
-            pipeline.set(view_projection, projection_matrix);
-            pipeline.set(tint, make_float4(1.f, 1.f, 1.f, 1.f));
+            // Uniforms are per draw: set(...) before each draw rebinds the block
+            // the next command carries, like compute's shader(args...).
+            const ocarina::float4x4 translated{
+                make_float4(1.f, 0.f, 0.f, 0.f),
+                make_float4(0.f, 1.f, 0.f, 0.f),
+                make_float4(0.f, 0.f, 0.5f, 0.f),
+                make_float4(0.45f, 0.f, 0.5f, 1.f)};
 
             // begin_frame acquires the presentation image for this frame;
             // end_frame waits for the queued work and presents it.
             const Texture2D *target = use_swapchain ? &swapchain.begin_frame(stream) : &color;
-            stream << vertex_buffer.upload(vertices.data())
-                   << pipeline.draw(*target, depth, vertex_buffer, index_buffer, kIndexCount)
+            stream << vertex_buffer.upload(vertices.data());
+            pipeline.set(view_projection, projection_matrix);
+            stream << pipeline.draw(*target, depth, vertex_buffer, index_buffer, kIndexCount);
+            // Same buffers, second range, no clear: first_index skips the first
+            // copy's indices and vertex_offset adds its 24 vertices.
+            pipeline.set(view_projection, translated);
+            stream << pipeline.draw(*target, depth, vertex_buffer, index_buffer, kIndexCount,
+                                    true, false, make_float4(0.f, 0.f, 0.f, 1.f), 1.f,
+                                    kIndexCount, static_cast<int32_t>(cube_vertex_count))
                    << commit();
 
             if (use_swapchain) {
