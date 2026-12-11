@@ -47,7 +47,7 @@ public:
     void set(const Var<T> &uniform, const T &value) noexcept {
         const auto *reference = dynamic_cast<const VariableExpr *>(uniform.expression());
         OC_ERROR_IF(reference == nullptr, "A raster uniform must be a variable reference");
-        const string_view name = reference->variable().final_name();
+        const string name = reference->variable().final_name();
         for (const RasterUniformField &field : uniform_layout_.fields) {
             if (field.name != name) continue;
             OC_ERROR_IF(field.type->size() != sizeof(T),
@@ -68,7 +68,9 @@ public:
                                           uint32_t index_count, bool index_32bit = true,
                                           bool clear = true,
                                           float4 clear_color = {0.f, 0.f, 0.f, 1.f},
-                                          float clear_depth = 1.f) const noexcept;
+                                          float clear_depth = 1.f,
+                                          uint32_t first_index = 0u,
+                                          int32_t vertex_offset = 0) const noexcept;
 
     // Typed overload: the buffers already carry their device addresses.
     template<typename TV, typename TI>
@@ -77,9 +79,11 @@ public:
                                           uint32_t index_count, bool index_32bit = true,
                                           bool clear = true,
                                           float4 clear_color = {0.f, 0.f, 0.f, 1.f},
-                                          float clear_depth = 1.f) const noexcept {
+                                          float clear_depth = 1.f,
+                                          uint32_t first_index = 0u,
+                                          int32_t vertex_offset = 0) const noexcept {
         return draw(color, depth, vertices.handle(), indices.handle(), index_count,
-                    index_32bit, clear, clear_color, clear_depth);
+                    index_32bit, clear, clear_color, clear_depth, first_index, vertex_offset);
     }
 
 private:

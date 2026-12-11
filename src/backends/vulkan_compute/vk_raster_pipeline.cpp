@@ -428,7 +428,7 @@ void VkRasterPipeline::launch(handle_ty stream, RasterDrawCommand *cmd) noexcept
             vkCmdBindVertexBuffers(cb, 0u, 1u, &vertex_buffer, &vertex_offset);
         }
         vkCmdBindIndexBuffer(cb, index_buffer, index_offset, index_type);
-        vkCmdDrawIndexed(cb, cmd->index_count(), 1u, 0u, 0, 0u);
+        vkCmdDrawIndexed(cb, cmd->index_count(), 1u, cmd->first_index(), cmd->vertex_offset(), 0u);
         vkCmdEndRenderPass(cb);
 
         // The compute side addresses every image in GENERAL layout.

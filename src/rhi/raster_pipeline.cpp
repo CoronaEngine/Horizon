@@ -83,7 +83,8 @@ RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D 
                                         handle_ty vertex_buffer, handle_ty index_buffer,
                                         uint32_t index_count, bool index_32bit,
                                         bool clear, float4 clear_color,
-                                        float clear_depth) const noexcept {
+                                        float clear_depth, uint32_t first_index,
+                                        int32_t vertex_offset) const noexcept {
     // Captured textures/buffers live in the same block as the value uniforms and
     // are bound by capturing the resource, exactly like compute kernels: no
     // explicit set() call is needed.
@@ -91,7 +92,7 @@ RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D 
     const auto pack_resources = [&](const ocarina::shared_ptr<Function> &function) {
         if (function == nullptr) return;
         function->for_each_captured_resource([&](const CapturedResource &resource) {
-            const string_view name = resource.expression()->variable().final_name();
+            const string name = resource.expression()->variable().final_name();
             for (const RasterUniformField &field : uniform_layout_.fields) {
                 if (field.name != name) continue;
                 const MemoryBlock &block = resource.block();
@@ -108,7 +109,7 @@ RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D 
     return RasterDrawCommand::create(handle(), color.handle(), depth.handle(),
                                      vertex_buffer, index_buffer, index_count,
                                      index_32bit, clear, clear_color, clear_depth,
-                                     ocarina::move(uniforms));
+                                     ocarina::move(uniforms), first_index, vertex_offset);
 }
 
 }// namespace ocarina
