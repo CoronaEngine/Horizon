@@ -3,6 +3,10 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <utility>
 #include <cstring>
 #include <vector>
 
@@ -108,6 +112,34 @@ DisneyRaster::DisneyRaster(void *native_window)
     cam_pos_value_ = ocarina::make_float4(eye.x, eye.y, eye.z, 1.f);
     const glm::vec3 light = glm::normalize(glm::vec3(-0.35f, 0.55f, -0.75f));
     light_dir_value_ = ocarina::make_float4(light.x, light.y, light.z, 0.f);
+
+    // Pack the six faces of each DDS mip into a 2D atlas, exactly like the
+    // compute and ray traced Disney examples.
+    const auto assets = std::filesystem::path(__FILE__).parent_path().parent_path() / "assets" / "env";
+    struct EnvironmentLoad { const char *name; unsigned face_size, levels; ocarina::Texture2D *atlas; };
+    for (auto [filename, face_size, levels, atlas] : {
+             EnvironmentLoad{"bolonga_lod.dds", 256u, 9u, &radiance_atlas_},
+             EnvironmentLoad{"bolonga_irr.dds", 128u, 1u, &irradiance_atlas_}}) {
+        std::ifstream file(assets / filename, std::ios::binary);
+        file.seekg(148);// Skip the DX10 DDS header to the first RGBA16F face.
+        const unsigned side = face_size;
+        const unsigned atlas_width = 6 * side, atlas_height = 2 * side;
+        std::vector<uint64_t> texels(size_t(atlas_width) * atlas_height);
+        for (unsigned face = 0; face < 6; ++face) {
+            for (unsigned mip = 0; mip < levels; ++mip) {
+                const unsigned mip_side = side >> mip;
+                const unsigned top = 2 * (side - mip_side);
+                const size_t row_bytes = size_t(mip_side) * sizeof(uint64_t);
+                for (unsigned y = 0; y < mip_side; ++y) {
+                    auto *row = texels.data() + size_t(top + y) * atlas_width + face * mip_side;
+                    file.read(reinterpret_cast<char *>(row), row_bytes);
+                }
+            }
+        }
+        *atlas = host_.device.create_texture2d(ocarina::make_uint2(atlas_width, atlas_height),
+                                               ocarina::PixelStorage::HALF4);
+        host_.stream << atlas->upload(texels.data()) << ocarina::commit();
+    }
 
     vertex_buffer_ = host_.device.create_buffer<ocarina::float4>(vertices.size(), "disney_vertices");
     index_buffer_ = host_.device.create_buffer<uint32_t>(indices.size(), "disney_indices");
@@ -220,9 +252,54 @@ DisneyRaster::DisneyRaster(void *native_window)
         const ocarina::Float3 specular_part = g_spec * f_spec * d_spec + 0.25f * clearcoat * g_clear * f_clear * d_clear;
         const ocarina::Float3 direct = (diffuse + specular_part) * ocarina::clamp(n_dot_l, 0.f, 1.f) * 2.f;
 
-        // Constant environment stand-in: the reference samples prefiltered cube
-        // maps here; the BRDF itself is identical.
-        const ocarina::Float3 indirect = cd_lin * ((1.f - metallic) * 0.35f) + c_spec0 * 0.12f;
+        // Cubemap sampling from the packed atlases: pick the face, then blend
+        // the two neighbouring mip levels, like the ray traced example.
+        const auto sample_environment = [&](const ocarina::Texture2D &atlas, ocarina::Float face_size,
+                                            ocarina::Float levels, ocarina::Float3 d,
+                                            ocarina::Float mip) -> ocarina::Float3 {
+            const ocarina::Float3 axis = abs(d);
+            const ocarina::Float major = max(axis.x, max(axis.y, axis.z));
+            ocarina::Float face;
+            ocarina::Float2 uv;
+            $if (axis.x == major) {
+                face = select(d.x > 0.f, 0.f, 1.f);
+                uv = ocarina::make_float2(select(d.x > 0.f, -d.z, d.z), -d.y);
+            }
+            $else {
+                $if (axis.y == major) {
+                    face = select(d.y > 0.f, 2.f, 3.f);
+                    uv = ocarina::make_float2(d.x, select(d.y > 0.f, d.z, -d.z));
+                }
+                $else {
+                    face = select(d.z > 0.f, 4.f, 5.f);
+                    uv = ocarina::make_float2(select(d.z > 0.f, d.x, -d.x), -d.y);
+                };
+            };
+            uv = .5f * (uv / major + 1.f);
+            const auto sample_level = [&](ocarina::Float level) -> ocarina::Float3 {
+                const ocarina::Float side = face_size * exp2(-level);
+                ocarina::Float2 xy = clamp(uv * side, ocarina::make_float2(.5f), ocarina::make_float2(side - .5f));
+                xy += ocarina::make_float2(face * side, 2.f * (face_size - side));
+                return atlas.sample(4, xy / ocarina::make_float2(6.f * face_size, 2.f * face_size)).as_vec4().xyz();
+            };
+            const ocarina::Float level = clamp(mip, 0.f, levels - 1.f);
+            const ocarina::Float lo = floor(level);
+            const ocarina::Float3 first = sample_level(lo);
+            const ocarina::Float3 second = sample_level(min(lo + 1.f, levels - 1.f));
+            return pow(abs(mix(level - lo, first, second)), ocarina::make_float3(2.2f));
+        };
+        const ocarina::Float env_mip = roughness * 5.f;
+        const ocarina::Float3 reflected = normalize(2.f * n_dot_v * normal - view);
+        const ocarina::Float3 reflect_axis = abs(reflected);
+        const ocarina::Float reflect_major = max(reflect_axis.x, max(reflect_axis.y, reflect_axis.z));
+        const ocarina::Float lookup_scale = 1.f - exp2(env_mip) / 256.f;
+        const ocarina::Float3 lookup = reflected * ocarina::make_float3(
+            select(reflect_axis.x == reflect_major, 1.f, lookup_scale),
+            select(reflect_axis.y == reflect_major, 1.f, lookup_scale),
+            select(reflect_axis.z == reflect_major, 1.f, lookup_scale));
+        const ocarina::Float env_fresnel = pow(1.f - clamp(n_dot_v, 0.f, 1.f), 5.f);
+        const ocarina::Float3 indirect = cd_lin * (1.f - metallic) * sample_environment(irradiance_atlas_, 128.f, 1.f, normal, 0.f) +
+                                         c_spec0 * mix(env_fresnel, c_spec0.x, 1.f) * sample_environment(radiance_atlas_, 256.f, 9.f, lookup, env_mip);
         ocarina::target() = ocarina::make_float4(to_filmic(direct + indirect), 1.f);
     };
     pipeline_ = host_.device.compile_raster(vertex, fragment, {}, "disney_raster");
