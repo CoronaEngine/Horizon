@@ -128,6 +128,19 @@ inline void present(Host &host, const RasterPipeline &pipeline,
     finish_frame(host);
 }
 
+// Left-handed variant used by the Disney and DrawStress examples: looks along
+// +Z with clip z in [0, w], matching what those examples' pipelines use.
+[[nodiscard]] inline glm::mat4 perspective_lh(float fov_y_degrees, float aspect,
+                                              float near_z, float far_z) noexcept {
+    const float f = 1.f / std::tan(glm::radians(fov_y_degrees) * 0.5f);
+    glm::mat4 projection(0.f);
+    projection[0][0] = f / aspect;
+    projection[1][1] = -f;
+    projection[2][2] = far_z / (far_z - near_z);
+    projection[2][3] = 1.f;
+    projection[3][2] = -(near_z * far_z) / (far_z - near_z);
+    return projection;
+}
 // Vulkan clip space: z in [0, w] and y pointing down.
 [[nodiscard]] inline glm::mat4 perspective(float fov_y_degrees, float aspect,
                                            float near_z, float far_z) noexcept {
