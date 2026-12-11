@@ -16,7 +16,7 @@ RasterUniformLayout raster_uniform_layout(const Function &vertex, const Function
                                                 return field.name == uniform.final_name();
                                             });
             if (found == layout.fields.end()) {
-                layout.fields.push_back({uniform.type(), uniform.final_name(), 0u});
+                layout.fields.push_back({uniform.type(), uniform.final_name(), 0u, false});
             } else {
                 OC_ERROR_IF(found->type->hash() != uniform.type()->hash(),
                             "Raster stages use conflicting uniform types for '",
@@ -26,30 +26,43 @@ RasterUniformLayout raster_uniform_layout(const Function &vertex, const Function
     };
     merge(vertex);
     merge(fragment);
-    // Dedup by descriptor address: the same resource can be captured once per
-    // stage or once per child function, with different generated names.
-    ocarina::vector<const void *> seen_resources;
+
+    // Match the emitted struct exactly: every capture a stage declares gets a
+    // field, so the local loads and the block layout always agree.
     const auto merge_resource = [&](const Function &function) {
         function.for_each_captured_resource([&](const CapturedResource &resource) {
-            const void *handle = resource.handle_ptr();
-            if (std::find(seen_resources.begin(), seen_resources.end(), handle) != seen_resources.end()) return;
-            seen_resources.push_back(handle);
             const Variable &variable = resource.expression()->variable();
-            layout.fields.push_back({variable.type(), variable.final_name(), 0u});
+            const auto found = std::find_if(layout.fields.begin(), layout.fields.end(),
+                                            [&](const RasterUniformField &field) {
+                                                return field.resource && field.name == variable.final_name();
+                                            });
+            if (found == layout.fields.end()) {
+                layout.fields.push_back({variable.type(), variable.final_name(), 0u, true});
+            }
         });
     };
     merge_resource(vertex);
     merge_resource(fragment);
 
+    // Values live in the push-constant block, resources in the set 1 UBO, so a
+    // scene is not limited by the 128-byte push-constant budget.
     uint32_t offset = 0u;
     for (RasterUniformField &field : layout.fields) {
+        if (field.resource) continue;
         offset = static_cast<uint32_t>(mem_offset(offset, field.type->alignment()));
         field.offset = offset;
         offset += static_cast<uint32_t>(field.type->size());
     }
-    // Push constants are byte-addressed; keep the range a multiple of 16 so a
-    // matrix uniform never straddles the rounded end.
-    layout.size = static_cast<uint32_t>(mem_offset(offset, 16u));
+    layout.value_size = static_cast<uint32_t>(mem_offset(offset, 16u));
+
+    offset = 0u;
+    for (RasterUniformField &field : layout.fields) {
+        if (!field.resource) continue;
+        offset = static_cast<uint32_t>(mem_offset(offset, field.type->alignment()));
+        field.offset = offset;
+        offset += static_cast<uint32_t>(field.type->size());
+    }
+    layout.resource_size = static_cast<uint32_t>(mem_offset(offset, 16u));
     return layout;
 }
 

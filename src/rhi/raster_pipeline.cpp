@@ -76,7 +76,8 @@ RasterPipeline::RasterPipeline(Device::Impl *device, ocarina::shared_ptr<Functio
     vertex_ = ocarina::move(vertex);
     fragment_ = ocarina::move(fragment);
     uniform_layout_ = raster_uniform_layout(*vertex_, *fragment_);
-    uniform_bytes_.assign(uniform_layout_.size, uint8_t{0});
+    uniform_bytes_.assign(uniform_layout_.value_size, uint8_t{0});
+    resource_bytes_.assign(uniform_layout_.resource_size, uint8_t{0});
 }
 
 RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D &depth,
@@ -89,15 +90,16 @@ RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D 
     // are bound by capturing the resource, exactly like compute kernels: no
     // explicit set() call is needed.
     ocarina::vector<uint8_t> uniforms = uniform_bytes_;
+    ocarina::vector<uint8_t> resources = resource_bytes_;
     const auto pack_resources = [&](const ocarina::shared_ptr<Function> &function) {
         if (function == nullptr) return;
         function->for_each_captured_resource([&](const CapturedResource &resource) {
             const string name = resource.expression()->variable().final_name();
             for (const RasterUniformField &field : uniform_layout_.fields) {
-                if (field.name != name) continue;
+                if (!field.resource || field.name != name) continue;
                 const MemoryBlock &block = resource.block();
-                if (block.address != nullptr && field.offset + block.size <= uniforms.size()) {
-                    oc_memcpy(uniforms.data() + field.offset, block.address, block.size);
+                if (block.address != nullptr && field.offset + block.size <= resources.size()) {
+                    oc_memcpy(resources.data() + field.offset, block.address, block.size);
                 }
                 break;
             }
@@ -109,7 +111,8 @@ RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D 
     return RasterDrawCommand::create(handle(), color.handle(), depth.handle(),
                                      vertex_buffer, index_buffer, index_count,
                                      index_32bit, clear, clear_color, clear_depth,
-                                     ocarina::move(uniforms), first_index, vertex_offset);
+                                     ocarina::move(uniforms), ocarina::move(resources),
+                                     first_index, vertex_offset);
 }
 
 }// namespace ocarina

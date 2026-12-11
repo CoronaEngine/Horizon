@@ -49,6 +49,12 @@ private:
     VkShaderModule fragment_module_{VK_NULL_HANDLE};
     // Value uniforms shared by both stages: range of the push constant block.
     RasterUniformLayout uniform_layout_;
+    // Set 1: captured resource descriptors (uniform buffer, dynamic offset).
+    VkDescriptorSetLayout resource_layout_{VK_NULL_HANDLE};
+    VkDescriptorPool resource_pool_{VK_NULL_HANDLE};
+    VkDescriptorSet resource_set_{VK_NULL_HANDLE};
+    VkBufferAllocation resource_buffer_{};
+    ocarina::vector<uint8_t> uploaded_resources_;
     std::map<std::pair<handle_ty, handle_ty>, Target> targets_;
 
     [[nodiscard]] Target &target_for(handle_ty color, handle_ty depth) noexcept;
