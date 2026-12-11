@@ -1,6 +1,7 @@
 #include "BaselineRaster.h"
 
-#include <glm/gtc/matrix_transform.hpp>
+#include <ktm/ktm.h>
+#include "math/ktm_bridge.h"
 
 #define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
@@ -20,9 +21,9 @@
 
 namespace {
 
-void accumulate_normal(glm::vec3 &normal, const glm::vec3 &a, const glm::vec3 &b, const glm::vec3 &c) {
-    const glm::vec3 face = glm::cross(b - a, c - a);
-    if (glm::length(face) > 0.f) normal += glm::normalize(face);
+void accumulate_normal(ktm::fvec3 &normal, const ktm::fvec3 &a, const ktm::fvec3 &b, const ktm::fvec3 &c) {
+    const ktm::fvec3 face = ktm::cross(b - a, c - a);
+    if (ktm::length(face) > 0.f) normal += ktm::normalize(face);
 }
 
 }// namespace
@@ -69,8 +70,8 @@ BaselineRaster::BaselineRaster(void *native_window)
             }
         }
     }
-    for (glm::vec3 &normal : normals_) {
-        if (glm::length(normal) > 0.f) normal = glm::normalize(normal);
+    for (ktm::fvec3 &normal : normals_) {
+        if (ktm::length(normal) > 0.f) normal = ktm::normalize(normal);
     }
 
     // The albedo texture is sampled by the fragment kernel: the kernel captures
@@ -107,9 +108,9 @@ BaselineRaster::BaselineRaster(void *native_window)
 void BaselineRaster::run(float seconds) {
     // Same fixed camera as the Slang/EDSL baselines and the same Z rotation of
     // the model, so the two versions present the same image.
-    const glm::mat4 model = glm::rotate(glm::mat4(1.f), seconds * glm::radians(90.f), glm::vec3(0.f, 0.f, 1.f));
-    const glm::mat4 view = glm::lookAtRH(glm::vec3(2.f, 2.f, 2.f), glm::vec3(0.f), glm::vec3(0.f, 0.f, 1.f));
-    const glm::mat4 transform = raster_example::perspective(45.f,
+    const ktm::fmat4x4 model = ktm::rotate3d_z(seconds * ktm::radians(90.f));
+    const ktm::fmat4x4 view = ktm::look_at_rh(ktm::fvec3(2.f, 2.f, 2.f), ktm::fvec3(0.f), ktm::fvec3(0.f, 0.f, 1.f));
+    const ktm::fmat4x4 transform = raster_example::perspective_rh(45.f,
                                                             static_cast<float>(raster_example::width) /
                                                                 static_cast<float>(raster_example::height),
                                                             0.1f, 10.f) * view * model;

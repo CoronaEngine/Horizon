@@ -27,7 +27,7 @@ private:
     ocarina::Buffer<uint32_t> index_buffer_;
     ocarina::Buffer<ocarina::float4x4> matrix_buffer_;
     std::vector<ocarina::float4x4> matrices_;
-    glm::mat4 view_projection_{};
-    std::vector<glm::vec4> translations_;
+    ktm::fmat4x4 view_projection_{};
+    std::vector<ktm::fvec4> translations_;
     uint32_t index_count_{0};
 };

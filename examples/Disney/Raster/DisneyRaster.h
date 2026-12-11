@@ -6,7 +6,7 @@
 #include "rhi/resources/buffer.h"
 #include "rhi/resources/texture.h"
 
-#include <glm/glm.hpp>
+#include <ktm/ktm.h>
 
 #include <cstdint>
 #include <vector>
