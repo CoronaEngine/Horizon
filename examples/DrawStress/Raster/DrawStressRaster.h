@@ -22,5 +22,6 @@ private:
     ocarina::RasterPipeline pipeline_;
     ocarina::Buffer<ocarina::float4> vertex_buffer_;
     ocarina::Buffer<uint32_t> index_buffer_;
+    ocarina::Float4 tint_;
     uint32_t index_count_{0};
 };

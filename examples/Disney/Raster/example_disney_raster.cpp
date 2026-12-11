@@ -114,12 +114,17 @@ DisneyRaster::DisneyRaster(void *native_window)
     host_.stream << vertex_buffer_.upload(vertices.data())
                  << index_buffer_.upload(indices.data())
                  << ocarina::commit();
-    pipeline_ = host_.device.compile_raster(raster_example::vertex_kernel(),
-                                            raster_example::fragment_kernel(), {},
+    ocarina::Kernel vertex = [](ocarina::Float4 clip, ocarina::Float4 color) -> ocarina::Float4 {
+        ocarina::position() = clip;
+        return color;
+    };
+    ocarina::Kernel fragment = [&](ocarina::Float4 color) { ocarina::target() = color * tint_; };
+    pipeline_ = host_.device.compile_raster(vertex, fragment, {},
                                             "disney_raster");
 }
 
 void DisneyRaster::run(float) {
     // The scene is static: the geometry and its shading were baked once.
+    pipeline_.set(tint_, ocarina::make_float4(1.f, 0.98f, 0.92f, 1.f));
     raster_example::present(host_, pipeline_, vertex_buffer_, index_buffer_, index_count_);
 }
