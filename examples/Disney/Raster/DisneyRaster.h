@@ -4,6 +4,7 @@
 #include "../../RasterExamples/RasterExampleSupport.h"
 
 #include "rhi/resources/buffer.h"
+#include "rhi/resources/texture.h"
 
 #include <glm/glm.hpp>
 
@@ -33,6 +34,8 @@ private:
     ocarina::Buffer<ocarina::float4> vertex_buffer_;
     ocarina::Buffer<uint32_t> index_buffer_;
     ocarina::Buffer<ocarina::float4> material_buffer_;
+    ocarina::Texture2D radiance_atlas_;
+    ocarina::Texture2D irradiance_atlas_;
 
     ocarina::Float4x4 view_projection_;
     ocarina::Float4 cam_pos_;
