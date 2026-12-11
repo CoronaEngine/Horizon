@@ -128,7 +128,7 @@ VkSwapchain::VkSwapchain(VulkanComputeDevice *device, const SwapchainDesc &desc)
         OC_VK_CHECK(vkCreateImageView(logical, &view_info, nullptr, &views_[index]));
 
         auto *texture = new VkTexture2D(device, VkTexture2D::NonOwning{}, images_[index],
-                                        views_[index], make_uint3(size_.x, size_.y, 1u));
+                                        views_[index], make_uint3(size_.x, size_.y, 1u), format_);
         textures_.emplace_back(device, reinterpret_cast<handle_ty>(texture),
                                PixelStorage::BYTE4);
     }

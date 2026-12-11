@@ -100,6 +100,10 @@ inline void finish_frame(Host &host) {
     host.stream.wait();
     host.swapchain.readback(pixels.data());
     host.swapchain.present();
+    // Swapchain back buffers are BGRA on Windows; Image writes RGBA bytes, so
+    // swap red and blue to keep the snapshot identical to the presented frame.
+    auto *bytes = reinterpret_cast<uint8_t *>(pixels.data());
+    for (size_t i = 0; i + 3u < pixels.size() * 4u; i += 4u) std::swap(bytes[i], bytes[i + 2u]);
     ocarina::Image image(ocarina::PixelStorage::BYTE4,
                          reinterpret_cast<const std::byte *>(pixels.data()),
                          ocarina::make_uint2(width, height));

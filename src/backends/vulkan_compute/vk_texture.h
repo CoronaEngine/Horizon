@@ -26,6 +26,7 @@ protected:
     uint3               res_{};
     VkImageAllocation   image_{};
     VkImageView uint_storage_view_{};
+    VkFormat            vk_format_{VK_FORMAT_UNDEFINED};
 
     // Descriptor-array slot indices written into TextureDesc.
     uint32_t sample_slot_{0u};
@@ -49,6 +50,9 @@ public:
     [[nodiscard]] const void *handle_ptr() const noexcept override { return &descriptor_; }
     [[nodiscard]] handle_ty array_handle() const noexcept override { return reinterpret_cast<handle_ty>(image_.image); }
     [[nodiscard]] PixelStorage pixel_storage() const noexcept override { return descriptor_.pixel_storage; }
+    // Real image format; differs from pixel_storage() for wrapped images such as
+    // swapchain back buffers, which may be BGRA.
+    [[nodiscard]] VkFormat vk_format() const noexcept { return vk_format_; }
     [[nodiscard]] size_t data_size() const noexcept override { return sizeof(TextureDesc); }
     [[nodiscard]] size_t data_alignment() const noexcept override { return alignof(TextureDesc); }
     [[nodiscard]] size_t max_member_size() const noexcept override { return sizeof(handle_ty); }
@@ -68,7 +72,8 @@ class VkTexture2D final : public VkTexture {
 public:
     // Wraps an existing image owned by someone else (swapchain images).
     struct NonOwning {};
-    VkTexture2D(VulkanComputeDevice *device, NonOwning, VkImage image, VkImageView view, uint3 res);
+    VkTexture2D(VulkanComputeDevice *device, NonOwning, VkImage image, VkImageView view, uint3 res,
+                 VkFormat format);
 
     VkTexture2D(VulkanComputeDevice *device, uint3 res, PixelStorage ps, uint level_num);
     // Render-target variant: adds the attachment usage bits of `usage`.

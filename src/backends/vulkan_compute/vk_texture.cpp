@@ -66,6 +66,7 @@ VkTexture::VkTexture(VulkanComputeDevice *device, uint3 res,
     OC_ERROR_IF(is_block_compressed(ps) && !device_->supports_bc7_textures(),
                 "This Vulkan device does not support sampled, filterable BC7 textures");
     descriptor_.pixel_storage = ps;
+    vk_format_ = pixel_storage_to_vk_format(ps);
 }
 
 void VkTexture::register_descriptors(bool is_3d) noexcept {
@@ -180,7 +181,7 @@ VkTexture2D::VkTexture2D(VulkanComputeDevice *device, uint3 res,
 }
 
 VkTexture2D::VkTexture2D(VulkanComputeDevice *device, NonOwning, VkImage image,
-                         VkImageView view, uint3 res)
+                         VkImageView view, uint3 res, VkFormat format)
     : VkTexture(device) {
     res_ = res;
     level_num_ = 1u;
@@ -190,6 +191,7 @@ VkTexture2D::VkTexture2D(VulkanComputeDevice *device, NonOwning, VkImage image,
     image_.image = image;
     image_.view = view;
     descriptor_.pixel_storage = PixelStorage::BYTE4;
+    vk_format_ = format;
 }
 
 VkTexture2D::VkTexture2D(VulkanComputeDevice *device, uint external_handle)
