@@ -419,6 +419,10 @@ public:
 // Handles are RHI implementation handles: the pipeline is a RasterPipeline
 // handle, the targets are Texture2D handles, and the geometry buffers are their
 // device addresses (Buffer::handle()).
+// One indexed draw of a raster pipeline. The command snapshots the pipeline's
+// bound value uniforms and captured-resource descriptors, the clear values and
+// the index range, so recording several draws with different state in between is
+// safe.
 class OC_RHI_API RasterDrawCommand final : public Command {
 private:
     handle_ty pipeline_{};

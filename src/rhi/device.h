@@ -324,6 +324,10 @@ public:
     [[nodiscard]] Texture2D create_texture2d(uint2 res, PixelStorage storage, const string &desc = "") const noexcept;
     // Texture usable as a raster attachment. `usage` adds RenderTarget or
     // DepthStencil to the backend image usage flags.
+    // Sugar for create_texture2d with an attachment usage: any texture whose
+    // usage includes RenderTarget/DepthStencil can be drawn into.
+    // Sugar for create_texture2d with an attachment usage; any texture whose usage
+    // includes RenderTarget or DepthStencil can be drawn into.
     [[nodiscard]] Texture2D create_render_target(uint2 res, PixelStorage storage,
                                                  TextureUsageFlags usage,
                                                  const string &desc = "") const noexcept;
@@ -361,11 +365,19 @@ public:
 
     // Compile a raster pipeline, mirroring compile() for compute shaders. The
     // vertex ABI is derived from the vertex kernel unless desc spells it out.
+    // Build a raster pipeline from a vertex and a fragment kernel, the raster
+    // counterpart of compile(kernel). The vertex ABI is derived from the vertex
+    // kernel's parameter list unless desc overrides it.
+    // Build a raster pipeline from a vertex and a fragment kernel: the raster counterpart
+    // of compile(kernel). The vertex ABI is derived from the vertex kernel's parameter
+    // list unless desc overrides it.
     template<typename V, typename F>
     [[nodiscard]] RasterPipeline compile_raster(const Kernel<V> &vertex, const Kernel<F> &fragment,
                                                 RasterPipelineDesc desc = {},
                                                 const string &description = "") const noexcept;
 
+    // Asynchronous compile_raster; the task produces the same pipeline.
+    // Asynchronous compile_raster; the task yields the same pipeline.
     template<typename V, typename F>
     [[nodiscard]] auto async_compile_raster(Kernel<V> &&vertex, Kernel<F> &&fragment,
                                             RasterPipelineDesc desc = {},
