@@ -2,39 +2,39 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 
-#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace {
 
-constexpr int kStacks = 24;
-constexpr int kSlices = 48;
-constexpr int kRows = 10;
-constexpr int kColumns = 11;
-constexpr float kRadius = 0.42f;
-constexpr float kSpacing = 1.12f;
-
 struct Material {
     glm::vec3 base_color;
-    float roughness;
+    float metallic = 0.f;
+    float roughness = 0.5f;
+    float specular = 0.5f;
+    float specular_tint = 0.f;
+    float subsurface = 0.f;
+    float anisotropic = 0.f;
+    float sheen = 0.f;
+    float sheen_tint = 0.5f;
+    float clearcoat = 0.f;
+    float clearcoat_gloss = 1.f;
 };
 
-// The same Disney material test grid as the ray-traced example: each column
-// changes one parameter, each row varies it from 0 to 1.
 Material material_at(int column, int row) {
-    const float t = static_cast<float>(row) / static_cast<float>(kRows - 1);
+    const float t = static_cast<float>(row) / 9.f;
     switch (column) {
-        case 0: return {{1.00f, 1.00f, 1.00f}, 0.5f};
-        case 1: return {{1.00f, 0.86f, 0.12f}, 0.5f};
-        case 2: return {{0.92f, 0.12f, 0.12f}, 0.5f};
-        case 3: return {{0.92f, 0.12f, 0.12f}, 0.5f};
-        case 4: return {{0.42f, 0.32f, 0.92f}, 0.15f + 0.75f * t};
-        case 5: return {{0.92f, 0.18f, 0.78f}, 0.5f};
-        case 6: return {{0.62f, 0.18f, 0.14f}, 0.5f};
-        case 7: return {{0.62f, 0.18f, 0.14f}, 0.5f};
-        case 8: return {{0.10f, 0.34f, 0.40f}, 0.5f};
-        default: return {{0.10f, 0.34f, 0.40f}, 0.5f};
+        case 0: return {{1.00f, 1.00f, 1.00f}, 0.f, 0.5f, 0.5f, 0.f, t};
+        case 1: return {{1.00f, 0.86f, 0.12f}, t, 0.5f, 0.5f, 0.f, 0.f};
+        case 2: return {{0.92f, 0.12f, 0.12f}, 0.f, 0.5f, t, 0.f, 0.f};
+        case 3: return {{0.92f, 0.12f, 0.12f}, 0.f, 0.5f, 0.5f, t, 0.f};
+        case 4: return {{0.42f, 0.32f, 0.92f}, 0.f, 0.15f + 0.75f * t, 0.5f, 0.f, 0.f};
+        case 5: return {{0.92f, 0.18f, 0.78f}, 0.f, 0.5f, 0.5f, 0.f, 0.f, t};
+        case 6: return {{0.62f, 0.18f, 0.14f}, 0.f, 0.5f, 0.5f, 0.f, 0.f, 0.f, t};
+        case 7: return {{0.62f, 0.18f, 0.14f}, 0.f, 0.5f, 0.5f, 0.f, 0.f, 0.f, 0.5f, t};
+        case 8: return {{0.10f, 0.34f, 0.40f}, 0.f, 0.5f, 0.5f, 0.f, 0.f, 0.f, 0.5f, 0.f, t};
+        default: return {{0.10f, 0.34f, 0.40f}, 0.f, 0.5f, 0.5f, 0.f, 0.f, 0.f, 0.5f, 0.f, 1.f, t};
     }
 }
 
@@ -42,95 +42,205 @@ Material material_at(int column, int row) {
 
 DisneyRaster::DisneyRaster(void *native_window)
     : ExampleBase(native_window), host_(native_window) {
-    // Unit sphere in object space, Y up; every instance is a uniform scale of it.
-    std::vector<glm::vec3> sphere_positions;
-    std::vector<glm::vec3> sphere_normals;
-    std::vector<uint32_t> sphere_indices;
-    for (int y = 0; y <= kStacks; ++y) {
-        const float phi = static_cast<float>(y) / static_cast<float>(kStacks) * glm::pi<float>();
-        for (int x = 0; x <= kSlices; ++x) {
-            const float theta = static_cast<float>(x) / static_cast<float>(kSlices) * glm::two_pi<float>();
-            const glm::vec3 normal(std::sin(phi) * std::cos(theta), std::cos(phi), std::sin(phi) * std::sin(theta));
-            sphere_positions.push_back(normal);
-            sphere_normals.push_back(normal);
-        }
-    }
-    for (int y = 0; y < kStacks; ++y) {
-        for (int x = 0; x < kSlices; ++x) {
-            const uint32_t top = static_cast<uint32_t>(y * (kSlices + 1) + x);
-            const uint32_t bottom = top + static_cast<uint32_t>(kSlices + 1);
-            sphere_indices.push_back(top);
-            sphere_indices.push_back(bottom);
-            sphere_indices.push_back(top + 1);
-            sphere_indices.push_back(top + 1);
-            sphere_indices.push_back(bottom);
-            sphere_indices.push_back(bottom + 1);
-        }
-    }
+    constexpr float radius = 0.42f, spacing = 1.12f;
 
-    // Static camera and light, matching the ray-traced example's view direction.
-    // Same left-handed camera as the Slang/EDSL Disney examples.
-    const float yaw = glm::pi<float>();
-    const float pitch = 0.42f * glm::pi<float>();
-    const glm::vec3 eye = 13.5f * glm::vec3(std::sin(pitch) * std::sin(yaw),
-                                            std::cos(pitch),
+    // Bake every instance into world space: the vertex kernel only needs the
+    // final world position, and the fragment kernel reconstructs the normal from
+    // the instance centre stored with the material.
+    std::vector<ocarina::float4> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<ocarina::float4> materials;
+    vertices.reserve(static_cast<size_t>(instance_count) * vertices_per_instance);
+    indices.reserve(static_cast<size_t>(instance_count) * indices_per_instance);
+    materials.reserve(static_cast<size_t>(instance_count) * 4u);
+
+    const float yaw = glm::pi<float>(), pitch = 0.42f * glm::pi<float>();
+    for (int column = 0; column < columns; ++column) {
+        const float x = (static_cast<float>(column) - (columns - 1) * 0.5f) * spacing;
+        for (int row = 0; row < rows; ++row) {
+            const float y = ((rows - 1) * 0.5f - static_cast<float>(row)) * spacing;
+            const Material material = material_at(column, row);
+            materials.push_back(ocarina::make_float4(material.base_color.r, material.base_color.g,
+                                                     material.base_color.b, material.metallic));
+            materials.push_back(ocarina::make_float4(material.roughness, material.specular,
+                                                     material.specular_tint, material.subsurface));
+            materials.push_back(ocarina::make_float4(material.anisotropic, material.sheen,
+                                                     material.sheen_tint, material.clearcoat));
+            materials.push_back(ocarina::make_float4(x, y, radius, material.clearcoat_gloss));
+
+            for (int stack = 0; stack <= stacks; ++stack) {
+                const float phi = static_cast<float>(stack) / stacks * glm::pi<float>();
+                for (int slice = 0; slice <= slices; ++slice) {
+                    const float theta = static_cast<float>(slice) / slices * glm::two_pi<float>();
+                    const glm::vec3 local(std::sin(phi) * std::cos(theta), std::cos(phi),
+                                          std::sin(phi) * std::sin(theta));
+                    const glm::vec3 world = glm::vec3(x, y, 0.f) + radius * local;
+                    vertices.push_back(ocarina::make_float4(world.x, world.y, world.z, 1.f));
+                }
+            }
+            for (int stack = 0; stack < stacks; ++stack) {
+                for (int slice = 0; slice < slices; ++slice) {
+                    const uint32_t top = static_cast<uint32_t>(stack * (slices + 1) + slice);
+                    const uint32_t bottom = top + static_cast<uint32_t>(slices + 1);
+                    indices.push_back(top);
+                    indices.push_back(bottom);
+                    indices.push_back(top + 1);
+                    indices.push_back(top + 1);
+                    indices.push_back(bottom);
+                    indices.push_back(bottom + 1);
+                }
+            }
+        }
+    }
+    index_count_ = static_cast<uint32_t>(indices.size());
+
+    const glm::vec3 eye = 13.5f * glm::vec3(std::sin(pitch) * std::sin(yaw), std::cos(pitch),
                                             std::sin(pitch) * std::cos(yaw));
     const glm::mat4 view = glm::lookAtLH(eye, glm::vec3(0.f), glm::vec3(0.f, 1.f, 0.f));
     const glm::mat4 projection = raster_example::perspective_lh(
         45.f, static_cast<float>(raster_example::width) / static_cast<float>(raster_example::height), 0.1f, 100.f);
     const glm::mat4 view_projection = projection * view;
+    view_projection_value_ = ocarina::float4x4{
+        ocarina::make_float4(view_projection[0].x, view_projection[0].y, view_projection[0].z, view_projection[0].w),
+        ocarina::make_float4(view_projection[1].x, view_projection[1].y, view_projection[1].z, view_projection[1].w),
+        ocarina::make_float4(view_projection[2].x, view_projection[2].y, view_projection[2].z, view_projection[2].w),
+        ocarina::make_float4(view_projection[3].x, view_projection[3].y, view_projection[3].z, view_projection[3].w)};
+    cam_pos_value_ = ocarina::make_float4(eye.x, eye.y, eye.z, 1.f);
     const glm::vec3 light = glm::normalize(glm::vec3(-0.35f, 0.55f, -0.75f));
+    light_dir_value_ = ocarina::make_float4(light.x, light.y, light.z, 0.f);
 
-    std::vector<ocarina::float4> vertices;
-    std::vector<uint32_t> indices;
-    for (int column = 0; column < kColumns; ++column) {
-        const float x = (static_cast<float>(column) - (kColumns - 1) * 0.5f) * kSpacing;
-        for (int row = 0; row < kRows; ++row) {
-            const float y = ((kRows - 1) * 0.5f - static_cast<float>(row)) * kSpacing;
-            const Material material = material_at(column, row);
-            const uint32_t base = static_cast<uint32_t>(vertices.size() / 2);
-            for (size_t i = 0; i < sphere_positions.size(); ++i) {
-                const glm::vec3 world = glm::vec3(x, y, 0.f) + kRadius * sphere_positions[i];
-                const glm::vec3 normal = sphere_normals[i];
-                const glm::vec3 view_direction = glm::normalize(eye - world);
-                const float diffuse = std::max(glm::dot(normal, light), 0.f);
-                const glm::vec3 half_vector = glm::normalize(light + view_direction);
-                const float shininess = 8.f + (1.f - material.roughness) * 120.f;
-                const float specular = std::pow(std::max(glm::dot(normal, half_vector), 0.f), shininess) *
-                                       (1.f - material.roughness);
-                const glm::vec3 color = material.base_color * (0.15f + 0.85f * diffuse) +
-                                        0.8f * specular * glm::vec3(1.f);
-                vertices.push_back(raster_example::to_clip(view_projection, world));
-                vertices.push_back(ocarina::make_float4(color.x, color.y, color.z, 1.f));
-            }
-            for (const uint32_t index : sphere_indices) {
-                indices.push_back(base + index);
-            }
-        }
-    }
-
-    index_count_ = static_cast<uint32_t>(indices.size());
-    vertex_buffer_ = host_.device.create_buffer<ocarina::float4>(vertices.size(), "disney_raster_vertices");
-    index_buffer_ = host_.device.create_buffer<uint32_t>(indices.size(), "disney_raster_indices");
+    vertex_buffer_ = host_.device.create_buffer<ocarina::float4>(vertices.size(), "disney_vertices");
+    index_buffer_ = host_.device.create_buffer<uint32_t>(indices.size(), "disney_indices");
+    material_buffer_ = host_.device.create_buffer<ocarina::float4>(materials.size(), "disney_materials");
     host_.stream << vertex_buffer_.upload(vertices.data())
                  << index_buffer_.upload(indices.data())
-                 << ocarina::commit();
-    ocarina::Kernel vertex = [](ocarina::Float4 clip, ocarina::Float4 color) -> ocarina::Float4 {
-        ocarina::position() = clip;
-        return color;
+                 << material_buffer_.upload(materials.data()) << ocarina::commit();
+
+    // The buffer stores one float4 per vertex, so the kernel takes a Float3
+    // plus a padding Float to make the derived stride 16 bytes.
+    ocarina::Kernel vertex = [&](ocarina::Float3 world, ocarina::Float pad) -> ocarina::Float3 {
+        ocarina::position() = view_projection_ * ocarina::make_float4(world, 1.f);
+        return world;
     };
-    ocarina::Kernel fragment = [&](ocarina::Float4 color) { ocarina::target() = color * tint_; };
-    pipeline_ = host_.device.compile_raster(vertex, fragment, {},
-                                            "disney_raster");
+    ocarina::Kernel fragment = [&](ocarina::Float3 world) {
+        const auto schlick = [](auto u) {
+            const ocarina::Float m = ocarina::clamp(1.f - u, 0.f, 1.f);
+            return m * m * m * m * m;
+        };
+        const auto mix = [](auto a, auto b, auto t) { return a + (b - a) * t; };
+        const auto gtr1 = [&](ocarina::Float n_dot_h, ocarina::Float a) {
+            const ocarina::Float a2 = a * a;
+            const ocarina::Float t = 1.f + (a2 - 1.f) * n_dot_h * n_dot_h;
+            return (a2 - 1.f) / (3.14159265f * ocarina::log(a2) * t);
+        };
+        const auto gtr2 = [&](ocarina::Float n_dot_h, ocarina::Float h_dot_x, ocarina::Float h_dot_y,
+                              ocarina::Float ax, ocarina::Float ay) {
+            const ocarina::Float c = h_dot_x / ax;
+            const ocarina::Float s = h_dot_y / ay;
+            const ocarina::Float d = c * c + s * s + n_dot_h * n_dot_h;
+            return 1.f / (3.14159265f * ax * ay * d * d);
+        };
+        const auto smith = [&](ocarina::Float n_dot_v, ocarina::Float v_dot_x, ocarina::Float v_dot_y,
+                               ocarina::Float ax, ocarina::Float ay) {
+            const ocarina::Float a = v_dot_x * ax;
+            const ocarina::Float b = v_dot_y * ay;
+            return 1.f / (n_dot_v + ocarina::sqrt(a * a + b * b + n_dot_v * n_dot_v));
+        };
+        const auto smith_iso = [&](ocarina::Float n_dot_v, ocarina::Float alpha) {
+            const ocarina::Float a = alpha * alpha;
+            const ocarina::Float b = n_dot_v * n_dot_v;
+            return 1.f / (n_dot_v + ocarina::sqrt(a + b - a * b));
+        };
+        const auto to_filmic = [](ocarina::Float3 c) {
+            c = ocarina::max(ocarina::make_float3(0.f), c - ocarina::make_float3(0.004f));
+            return (c * (6.2f * c + ocarina::make_float3(0.5f))) / (c * (6.2f * c + ocarina::make_float3(1.7f)) + ocarina::make_float3(0.06f));
+        };
+        const ocarina::Uint base = material_index_ * 4u;
+        const ocarina::Float4 mat0 = material_buffer_.read(base, false);
+        const ocarina::Float4 mat1 = material_buffer_.read(base + 1u, false);
+        const ocarina::Float4 mat2 = material_buffer_.read(base + 2u, false);
+        const ocarina::Float4 mat3 = material_buffer_.read(base + 3u, false);
+
+        const ocarina::Float3 centre = ocarina::make_float3(mat3.x, mat3.y, 0.f);
+        const ocarina::Float radius = mat3.z;
+        const ocarina::Float3 normal = ocarina::normalize(world - centre);
+        const ocarina::Float3 view = ocarina::normalize(cam_pos_.xyz() - world);
+        const ocarina::Float3 light = ocarina::normalize(light_dir_.xyz());
+
+        const ocarina::Float metallic = mat0.w;
+        const ocarina::Float roughness = ocarina::clamp(mat1.x, 0.001f, 1.f);
+        const ocarina::Float specular = mat1.y;
+        const ocarina::Float specular_tint = mat1.z;
+        const ocarina::Float subsurface = mat1.w;
+        const ocarina::Float anisotropic = mat2.x;
+        const ocarina::Float sheen = mat2.y;
+        const ocarina::Float sheen_tint = mat2.z;
+        const ocarina::Float clearcoat = mat2.w;
+        const ocarina::Float clearcoat_gloss = mat3.w;
+
+        const ocarina::Float3 cd_lin = ocarina::pow(ocarina::abs(mat0.xyz()), ocarina::make_float3(2.2f));
+        const ocarina::Float cd_lum = ocarina::dot(cd_lin, ocarina::make_float3(0.3f, 0.6f, 0.1f));
+        const ocarina::Float3 c_tint = cd_lin / ocarina::max(cd_lum, 1e-5f);
+        const ocarina::Float3 c_spec0 = mix(specular * 0.08f * mix(ocarina::make_float3(1.f), c_tint, specular_tint),
+                                             cd_lin, metallic);
+        const ocarina::Float3 c_sheen = mix(ocarina::make_float3(1.f), c_tint, sheen_tint);
+
+        const ocarina::Float n_dot_l = ocarina::dot(normal, light);
+        const ocarina::Float n_dot_v = ocarina::dot(normal, view);
+        const ocarina::Float3 half_dir = ocarina::normalize(light + view);
+        const ocarina::Float n_dot_h = ocarina::dot(normal, half_dir);
+        const ocarina::Float l_dot_h = ocarina::dot(light, half_dir);
+        const ocarina::Float3 aniso_x = ocarina::normalize(ocarina::cross(normal, ocarina::make_float3(0.f, 1.f, 0.f)));
+        const ocarina::Float3 aniso_y = ocarina::normalize(ocarina::cross(normal, aniso_x));
+
+        const ocarina::Float f_l = schlick(n_dot_l);
+        const ocarina::Float f_v = schlick(n_dot_v);
+        const ocarina::Float fd90 = 0.5f + 2.f * l_dot_h * l_dot_h * roughness;
+        const ocarina::Float fd = mix(1.f, fd90, f_l) * mix(1.f, fd90, f_v);
+        const ocarina::Float fss90 = l_dot_h * l_dot_h * roughness;
+        const ocarina::Float fss = mix(1.f, fss90, f_l) * mix(1.f, fss90, f_v);
+        const ocarina::Float ss = 1.25f * (fss * (1.f / (n_dot_l + n_dot_v) - 0.5f) + 0.5f);
+
+        const ocarina::Float aspect = ocarina::sqrt(1.f - anisotropic * 0.9f);
+        const ocarina::Float ax = ocarina::max(0.001f, roughness * roughness / aspect);
+        const ocarina::Float ay = ocarina::max(0.001f, roughness * roughness * aspect);
+        const ocarina::Float d_spec = gtr2(n_dot_h, ocarina::dot(half_dir, aniso_x), ocarina::dot(half_dir, aniso_y), ax, ay);
+        const ocarina::Float f_h = schlick(l_dot_h);
+        const ocarina::Float3 f_spec = mix(c_spec0, ocarina::make_float3(1.f), f_h);
+        ocarina::Float g_spec = smith(n_dot_l, ocarina::dot(light, aniso_x), ocarina::dot(light, aniso_y), ax, ay);
+        g_spec = g_spec * smith(n_dot_v, ocarina::dot(view, aniso_x), ocarina::dot(view, aniso_y), ax, ay);
+        const ocarina::Float3 f_sheen = f_h * sheen * c_sheen;
+
+        const ocarina::Float d_clear = gtr1(n_dot_h, mix(0.1f, 0.001f, clearcoat_gloss));
+        const ocarina::Float f_clear = mix(0.04f, 1.f, f_h);
+        const ocarina::Float g_clear = smith_iso(n_dot_l, 0.25f) * smith_iso(n_dot_v, 0.25f);
+
+        const ocarina::Float3 diffuse = ((1.f / 3.14159265f) * mix(fd, ss, subsurface) * cd_lin + f_sheen) *
+                                        (1.f - metallic);
+        const ocarina::Float3 specular_part = g_spec * f_spec * d_spec + 0.25f * clearcoat * g_clear * f_clear * d_clear;
+        const ocarina::Float3 direct = (diffuse + specular_part) * ocarina::clamp(n_dot_l, 0.f, 1.f) * 2.f;
+
+        // Constant environment stand-in: the reference samples prefiltered cube
+        // maps here; the BRDF itself is identical.
+        const ocarina::Float3 indirect = cd_lin * ((1.f - metallic) * 0.35f) + c_spec0 * 0.12f;
+        ocarina::target() = ocarina::make_float4(to_filmic(direct + indirect), 1.f);
+    };
+    pipeline_ = host_.device.compile_raster(vertex, fragment, {}, "disney_raster");
 }
 
 void DisneyRaster::run(float) {
-    // The scene is static: the geometry and its shading were baked once.
-    pipeline_.set(tint_, ocarina::make_float4(1.f, 0.98f, 0.92f, 1.f));
-    // The Slang and EDSL versions clear to mid grey.
     const ocarina::Texture2D &target = host_.swapchain.begin_frame(host_.stream);
-    host_.stream << pipeline_.draw(target, host_.depth, vertex_buffer_, index_buffer_, index_count_,
-                                   true, true, ocarina::make_float4(0.5f, 0.5f, 0.5f, 1.f))
-                 << ocarina::commit();
+    pipeline_.set(view_projection_, view_projection_value_);
+    pipeline_.set(cam_pos_, cam_pos_value_);
+    pipeline_.set(light_dir_, light_dir_value_);
+    for (int instance = 0; instance < instance_count; ++instance) {
+        pipeline_.set(material_index_, static_cast<uint32_t>(instance));
+        host_.stream << pipeline_.draw(target, host_.depth, vertex_buffer_, index_buffer_, indices_per_instance,
+                                       true, instance == 0,
+                                       ocarina::make_float4(0.5f, 0.5f, 0.5f, 1.f), 1.f,
+                                       static_cast<uint32_t>(instance) * indices_per_instance,
+                                       static_cast<int32_t>(instance) * static_cast<int32_t>(vertices_per_instance));
+    }
+    host_.stream << ocarina::commit();
     raster_example::finish_frame(host_);
 }
