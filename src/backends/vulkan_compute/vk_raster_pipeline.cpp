@@ -335,7 +335,10 @@ VkRasterPipeline::Target &VkRasterPipeline::target_for(handle_ty color, handle_t
     }
 
     Target target;
-    target.color_format = pixel_storage_to_vk_format(color_texture->pixel_storage());
+    // The image view may use a different format than its pixel storage (a
+    // swapchain back buffer is usually BGRA), so use the real format to keep the
+    // render pass and pipeline compatible, otherwise red and blue swap.
+    target.color_format = color_texture->vk_format();
     target.depth_format = depth_texture != nullptr
                               ? pixel_storage_to_vk_format(depth_texture->pixel_storage())
                               : VK_FORMAT_UNDEFINED;
