@@ -65,6 +65,7 @@ class HorizonConan(ConanFile):
         self.requires("quill/11.0.2", transitive_headers=True, transitive_libs=True)
         self.requires("fmt/12.1.0")
         if self._build_ocarina:
+            self.requires("tinybvh/1.9.2")
             self.requires("xxhash/0.8.3")
             self.requires("tinyexr/1.0.7")
             self.requires("stb/cci.20240531")

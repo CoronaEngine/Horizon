@@ -258,7 +258,7 @@ public:
     [[nodiscard]] TraceCapabilities trace_capabilities() const noexcept { return impl_->trace_capabilities(); }
     [[nodiscard]] bool supports_raytracing() const noexcept {
         const auto capabilities = trace_capabilities();
-        return capabilities.ray_query || capabilities.ray_tracing_pipeline;
+        return capabilities.ray_query || capabilities.ray_tracing_pipeline || capabilities.software;
     }
     [[nodiscard]] bool supports_int64_atomics() const noexcept { return impl_->supports_int64_atomics(); }
     [[nodiscard]] bool supports_native_float32_fma() const noexcept { return impl_->supports_native_float32_fma(); }

@@ -96,6 +96,7 @@ void VkAccel::reallocate_tlas(uint32_t instance_count) noexcept {
 // ── build_tlas ────────────────────────────────────────────────────────────────
 
 void VkAccel::build_tlas(VkComputeCommandVisitor *visitor) noexcept {
+    if (device_->uses_software_trace()) { build_software_tlas(false); return; }
     const auto &functions = device_->acceleration_structure_functions();
 
     uint32_t instance_count = static_cast<uint32_t>(mesh_num());
@@ -175,6 +176,7 @@ void VkAccel::build_tlas(VkComputeCommandVisitor *visitor) noexcept {
 // ── update_tlas ───────────────────────────────────────────────────────────────
 
 void VkAccel::update_tlas(VkComputeCommandVisitor *visitor) noexcept {
+    if (device_->uses_software_trace()) { build_software_tlas(true); return; }
     if (mesh_num() == 0) { clear(); return; }
     bool topology_changed = built_blas_.size() != mesh_num();
     if (!topology_changed) {

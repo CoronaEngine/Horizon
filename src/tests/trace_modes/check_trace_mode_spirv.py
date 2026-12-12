@@ -50,12 +50,16 @@ def check(mode, cache):
                 if ("SPV_KHR_ray_tracing" in extensions or not {4473, 4477} <= ops or
                         4472 not in caps or 4479 in caps or TRACE in ops):
                     raise ValueError(f"invalid ray query compute module {path.name}")
+            elif mode == "software":
+                if (stage != "compute" or caps & {4472, 4479} or ops & (QUERY_OPS | {TRACE}) or
+                        extensions & {"SPV_KHR_ray_query", "SPV_KHR_ray_tracing"}):
+                    raise ValueError(f"software module requires native tracing: {path.name}")
             elif ("SPV_KHR_ray_query" in extensions or 4472 in caps or ops & QUERY_OPS or 4479 not in caps or
                   (TRACE in ops) != (stage == "raygen")):
                 raise ValueError(f"invalid native module {path.name}")
         elif "_compute_" not in program or stage != "compute" or caps & {4472, 4479} or ops & (QUERY_OPS | {TRACE}):
             raise ValueError(f"unexpected tracing module {path.name}")
-    expected = {"compute"} if mode == "query" else {"raygen", "miss", "closesthit"}
+    expected = {"compute"} if mode in {"query", "software"} else {"raygen", "miss", "closesthit"}
     if not programs or any(stages != expected for stages in programs.values()):
         raise ValueError(f"expected {mode} programs with stages {sorted(expected)}, found {programs}")
     print(f"Verified {len(programs)} {mode} program(s) and their SPIR-V entry points and instructions")

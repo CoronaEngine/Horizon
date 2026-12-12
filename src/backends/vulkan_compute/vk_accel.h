@@ -31,6 +31,7 @@ private:
 
     [[nodiscard]] VkBuildAccelerationStructureFlagsKHR vk_build_flags() const noexcept;
     void reallocate_tlas(uint32_t instance_count) noexcept;
+    void build_software_tlas(bool update) noexcept;
 
 public:
     explicit VkAccel(VulkanComputeDevice *device, AccelUsageTag usage_tag)
