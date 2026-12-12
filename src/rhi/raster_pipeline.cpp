@@ -75,7 +75,7 @@ RasterPipeline::RasterPipeline(Device::Impl *device, ocarina::shared_ptr<Functio
                                                  description)) {
     vertex_ = ocarina::move(vertex);
     fragment_ = ocarina::move(fragment);
-    uniform_layout_ = raster_uniform_layout(*vertex_, *fragment_);
+    uniform_layout_ = pipeline_uniform_layout(*vertex_, *fragment_);
     uniform_bytes_.assign(uniform_layout_.value_size, uint8_t{0});
     resource_bytes_.assign(uniform_layout_.resource_size, uint8_t{0});
 }
@@ -95,7 +95,7 @@ RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D 
         if (function == nullptr) return;
         function->for_each_captured_resource([&](const CapturedResource &resource) {
             const string name = resource.expression()->variable().final_name();
-            for (const RasterUniformField &field : uniform_layout_.fields) {
+            for (const UniformField &field : uniform_layout_.fields) {
                 if (!field.resource || field.name != name) continue;
                 const MemoryBlock &block = resource.block();
                 if (block.address != nullptr && field.offset + block.size <= resources.size()) {

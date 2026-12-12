@@ -132,18 +132,18 @@ DisneyOcarina::DisneyOcarina(void* native_window)
     stream << materials.upload(material_data.data()) << chart.build_bvh() << ocarina::synchronize() << ocarina::commit();
 
     // Each invocation traces one camera ray and shades the surface it hits.
-    ocarina::Kernel trace = [&](Float3 eye, Float3 light, ocarina::BufferVar<unsigned> output) {
+    ocarina::Kernel trace = [&](ocarina::BufferVar<unsigned> output) {
         ocarina::Uint2 xy = ocarina::dispatch_idx().xy();
         ocarina::Uint2 extent = ocarina::dispatch_dim().xy();
         auto pixel = xy.y * extent.x + xy.x;
-        Float3 forward = normalize(-eye);
+        Float3 forward = normalize(-eye_uniform);
         Float3 right = normalize(cross(make_float3(0.f, 1.f, 0.f), forward));
         Float3 up = cross(forward, right);
         Float screen_x = (ocarina::cast<float>(xy.x) + .5f) / ocarina::cast<float>(extent.x) * 2.f - 1.f;
         Float screen_y = 1.f - (ocarina::cast<float>(xy.y) + .5f) / ocarina::cast<float>(extent.y) * 2.f;
         ocarina::Float aspect = ocarina::cast<float>(extent.x) / ocarina::cast<float>(extent.y);
         constexpr float half_fov = .41421356f; // tan(45 degrees / 2)
-        auto ray = make_ray(eye, normalize(forward + half_fov * (right * screen_x * aspect + up * screen_y)));
+        auto ray = make_ray(eye_uniform, normalize(forward + half_fov * (right * screen_x * aspect + up * screen_y)));
         auto hit = chart.trace_closest(ray);
         Float3 color = make_float3(.5f);
         $if (hit->is_hit()) {
@@ -157,15 +157,15 @@ DisneyOcarina::DisneyOcarina(void* native_window)
             Float3 tint = base / max(dot(base, make_float3(.3f, .6f, .1f)), .0001f);
             Float3 spec = lerp(m0.w, m1.y * .08f * lerp(m1.z, make_float3(1.f), tint), base);
             Float3 direct = make_float3(0.f);
-            Float nl = dot(n, light), nv = dot(n, v);
+            Float nl = dot(n, light_uniform), nv = dot(n, v);
             $if ((nl > 0.f) && (nv > 0.f)) {
                 // Disney diffuse, anisotropic reflection and clearcoat under the directional light.
                 Float metallic = m0.w, roughness = max(.001f, m1.x), subsurface = m1.w;
                 Float anisotropy = m2.x, sheen_strength = m2.y, sheen_tint = m2.z, clearcoat = m2.w;
                 constexpr float pi = 3.14159265f;
-                Float3 h = normalize(v + light);
+                Float3 h = normalize(v + light_uniform);
                 Float nh = max(dot(n, h), 0.f);
-                Float lh = clamp(dot(light, h), 0.f, 1.f);
+                Float lh = clamp(dot(light_uniform, h), 0.f, 1.f);
                 Float fl = pow(1.f - nl, 5.f), fv = pow(1.f - nv, 5.f), fh = pow(1.f - lh, 5.f);
                 Float fd90 = .5f + 2.f * lh * lh * roughness;
                 Float fd = lerp(fl, 1.f, fd90) * lerp(fv, 1.f, fd90);
@@ -188,7 +188,7 @@ DisneyOcarina::DisneyOcarina(void* native_window)
                 auto smith = [&](Float3 w, Float nw) {
                     return 1.f / max(.0001f, nw + sqrt(sqr(dot(w, tangent) * ax) + sqr(dot(w, bitangent) * ay) + nw * nw));
                 };
-                Float3 reflection = lerp(fh, spec, make_float3(1.f)) * distribution * smith(v, nv) * smith(light, nl);
+                Float3 reflection = lerp(fh, spec, make_float3(1.f)) * distribution * smith(v, nv) * smith(light_uniform, nl);
 
                 Float a2 = sqr(lerp(clearcoatGloss, .1f, .001f));
                 Float coat_d = (a2 - 1.f) / (pi * log(a2) * (1.f + (a2 - 1.f) * nh * nh));
@@ -259,7 +259,9 @@ DisneyOcarina::DisneyOcarina(void* native_window)
 
 void DisneyOcarina::run(float)
 {
-    stream << shader(camera_position, light_direction, output_buffer).dispatch(width, height)
+    shader.set(eye_uniform, camera_position);
+    shader.set(light_uniform, light_direction);
+    stream << shader(output_buffer).dispatch(width, height)
            << output_buffer.download_sync(pixels.data()) << ocarina::commit();
 
     executor << frame.copyFrom(pixels.data()) << display(frame);

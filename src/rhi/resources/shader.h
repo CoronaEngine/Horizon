@@ -6,6 +6,7 @@
 
 #include "rhi/device.h"
 #include "buffer.h"
+#include "generator/uniforms.h"
 #include "rhi/rtx/accel.h"
 #include "rhi/resources/bindless_array.h"
 #include "stream.h"
@@ -265,11 +266,20 @@ class ShaderInvoke {
 private:
     SP<ShaderArgumentPack> argument_list_;
     handle_ty shader_entry_;
+    // Snapshot of the shader's bound uniform values: the dispatch command owns
+    // them, so later set() calls only affect later invocations.
+    ocarina::vector<std::byte> uniforms_;
 
 public:
     ShaderInvoke(handle_ty entry, SP<ShaderArgumentPack> argument_list)
         : shader_entry_(entry),
           argument_list_(ocarina::move(argument_list)) {}
+
+    ShaderInvoke(handle_ty entry, SP<ShaderArgumentPack> argument_list,
+                 ocarina::vector<std::byte> uniforms)
+        : shader_entry_(entry),
+          argument_list_(ocarina::move(argument_list)),
+          uniforms_(ocarina::move(uniforms)) {}
 
     template<typename T>
     ShaderInvoke &operator<<(T &&arg) {
@@ -278,7 +288,7 @@ public:
     }
     [[nodiscard]] const Function &function() const noexcept { return argument_list_->function(); }
     [[nodiscard]] ShaderDispatchCommand *dispatch(uint x, uint y = 1, uint z = 1) const noexcept {
-        return ShaderDispatchCommand::create(shader_entry_, argument_list_, make_uint3(x, y, z));
+        return ShaderDispatchCommand::create(shader_entry_, argument_list_, make_uint3(x, y, z), uniforms_);
     }
     [[nodiscard]] ShaderDispatchCommand *dispatch(uint2 dim) const noexcept { return dispatch(dim.x, dim.y, 1); }
     [[nodiscard]] ShaderDispatchCommand *dispatch(uint3 dim) const noexcept { return dispatch(dim.x, dim.y, dim.z); }
@@ -321,11 +331,24 @@ private:
     ShaderTag shader_tag_{};
     ocarina::shared_ptr<Function> function_{};
     ShaderCompileOptions requested_options_{};
+    // Uniform block of the entry point: Vars the kernel captured from outside.
+    UniformLayout uniform_layout_{};
+    ocarina::vector<std::byte> uniform_bytes_{};
 
     Shader(Device::Impl *device, ocarina::shared_ptr<Function> function, ShaderTag tag,
            ShaderCompileOptions options, const string &shader_desc) noexcept
         : ShaderBase(device, SHADER, device->create_shader(*function, options, shader_desc)),
-          shader_tag_(tag), function_(ocarina::move(function)), requested_options_(options) {}
+          shader_tag_(tag), function_(ocarina::move(function)), requested_options_(options) {
+        init_uniforms();
+    }
+
+    // The kernel is corrected when its Kernel object is built, so the uniform
+    // list and its layout are final before the shader exists.
+    void init_uniforms() noexcept {
+        if (function_ == nullptr) return;
+        uniform_layout_ = ocarina::uniform_layout(*function_);
+        uniform_bytes_.assign(uniform_layout_.value_size, std::byte{0});
+    }
 
 public:
     Shader() = default;
@@ -335,7 +358,9 @@ public:
     Shader(Device::Impl *device, ocarina::shared_ptr<Function> function, ShaderTag tag,
            ShaderCompileOptions options) noexcept
         : ShaderBase(device, SHADER, device->create_shader(*function, options)),
-          shader_tag_(tag), function_(ocarina::move(function)), requested_options_(options) {}
+          shader_tag_(tag), function_(ocarina::move(function)), requested_options_(options) {
+        init_uniforms();
+    }
 
     [[nodiscard]] const Impl *impl() const noexcept { return reinterpret_cast<const Impl *>(handle_); }
     [[nodiscard]] Impl *impl() noexcept { return reinterpret_cast<Impl *>(handle_); }
@@ -347,6 +372,27 @@ public:
     }
     void compute_fit_size() noexcept { impl()->compute_fit_size(); }
     [[nodiscard]] bool has_function() const noexcept { return function_ != nullptr; }
+
+    // Bind a value uniform: one of the Vars the kernel captured from outside.
+    // The value is packed like the generated OcarinaUniforms block and
+    // snapshotted into every dispatch recorded afterwards, mirroring
+    // RasterPipeline::set. Captured textures/buffers are bound by capturing the
+    // resource and need no call here.
+    template<typename T>
+    void set(const Var<T> &uniform, const T &value) noexcept {
+        const auto *reference = dynamic_cast<const VariableExpr *>(uniform.expression());
+        OC_ERROR_IF(reference == nullptr, "A shader uniform must be a variable reference");
+        const string name = reference->variable().final_name();
+        for (const UniformField &field : uniform_layout_.fields) {
+            if (field.resource || field.name != name) continue;
+            OC_ERROR_IF(field.type->size() != sizeof(T),
+                        "Shader uniform '", name, "' does not match the shader type");
+            oc_memcpy(uniform_bytes_.data() + field.offset, &value, sizeof(T));
+            return;
+        }
+        OC_ERROR("Shader uniform '", name, "' is not used by the shader");
+    }
+
     [[nodiscard]] ShaderInvoke operator()(prototype_to_shader_invocation_t<Args> &&...args) const noexcept {
         auto argument_list = make_shared<ShaderArgumentPack>(function_.get());
         ((void)(*argument_list << OC_FORWARD(args)), ...);
@@ -354,8 +400,7 @@ public:
             argument_list->push_memory_block(var.block(), var.type()->is_accel());
         }
         argument_list->move_argument_data();
-        ShaderInvoke shader_invoke{handle(), ocarina::move(argument_list)};
-        return shader_invoke;
+        return ShaderInvoke{handle(), ocarina::move(argument_list), uniform_bytes_};
     }
 };
 
