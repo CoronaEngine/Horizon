@@ -384,6 +384,11 @@ CPU 测试不初始化 Vulkan；GPU 测试要求 Vulkan 1.4，无相应 loader/d
 
 Linux 窗口 surface 创建尚未实现。
 
+## Vulkan 软件求交
+
+Ocarina Vulkan compute 的自动软件求交 fallback、依赖和验证方法见
+[TinyBVH 软件求交说明](docs/vulkan-software-tracing.md)。
+
 ## tracy用法
 
 1、cmake打开

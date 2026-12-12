@@ -1124,7 +1124,7 @@ void oc_tex3d_write(OCTextureDesc desc, vector<uint8_t, 4> value, uint x, uint y
 
 // ── Ray tracing helpers ───────────────────────────────────────────────────────
 
-#if OC_RAY_QUERY || OC_RAY_PIPELINE
+#if OC_RAY_QUERY || OC_RAY_PIPELINE || OC_SOFTWARE_TRACE
 TriangleHit oc_trace_miss() {
     TriangleHit hit;
     hit.inst_id = 0xffffffffu;
@@ -1134,7 +1134,9 @@ TriangleHit oc_trace_miss() {
 }
 #endif
 
-#if OC_RAY_QUERY
+#if OC_SOFTWARE_TRACE
+#include "slang_software_bvh.slang"
+#elif OC_RAY_QUERY
 
 bool oc_trace_occlusion(uint64_t handle, Ray ray) {
     if (handle == 0) return false;
