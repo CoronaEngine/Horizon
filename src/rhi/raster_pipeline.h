@@ -25,7 +25,7 @@
 #include "core/util/logging.h"
 #include "core/util/util.h"
 #include "device.h"
-#include "generator/raster_uniforms.h"
+#include "generator/uniforms.h"
 #include "graphics_descriptions.h"
 #include "resources/buffer.h"
 #include "resources/texture.h"
@@ -62,7 +62,7 @@ public:
         const auto *reference = dynamic_cast<const VariableExpr *>(uniform.expression());
         OC_ERROR_IF(reference == nullptr, "A raster uniform must be a variable reference");
         const string name = reference->variable().final_name();
-        for (const RasterUniformField &field : uniform_layout_.fields) {
+        for (const UniformField &field : uniform_layout_.fields) {
             if (field.resource || field.name != name) continue;
             OC_ERROR_IF(field.type->size() != sizeof(T),
                         "Raster uniform '", name, "' does not match the shader type");
@@ -108,7 +108,7 @@ public:
 
 private:
     // Layout shared by the generated shader and the host-side packing.
-    RasterUniformLayout uniform_layout_;
+    UniformLayout uniform_layout_;
     // Push-constant block (values) and set 1 block (captured descriptors).
     ocarina::vector<uint8_t> uniform_bytes_;
     ocarina::vector<uint8_t> resource_bytes_;

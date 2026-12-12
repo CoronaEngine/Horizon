@@ -27,7 +27,9 @@ private:
     ocarina::Buffer<ocarina::float4> materials;
     ocarina::Accel chart;
     ocarina::float3 camera_position, light_direction;
-    ocarina::Shader<void(ocarina::float3, ocarina::float3, ocarina::Buffer<uint32_t>)> shader;
+    // Uniforms: Vars declared outside the kernel, bound with shader.set().
+    ocarina::Float3 eye_uniform, light_uniform;
+    ocarina::Shader<void(ocarina::Buffer<uint32_t>)> shader;
     ocarina::Buffer<uint32_t> output_buffer;
     std::vector<uint32_t> pixels;
 };

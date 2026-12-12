@@ -89,18 +89,18 @@ BaselineOcarina::BaselineOcarina(void* native_window)
     stream << scene.build_bvh() << synchronize() << commit();
 
     // Ocarina compiles this function for the GPU. Each invocation writes one pixel.
-    ocarina::Kernel trace = [&](Float3 eye, ocarina::BufferVar<uint32_t> output) {
+    ocarina::Kernel trace = [&](ocarina::BufferVar<uint32_t> output) {
         ocarina::Uint2 xy = ocarina::dispatch_idx().xy();
         ocarina::Uint2 extent = ocarina::dispatch_dim().xy();
         auto pixel = xy.y * extent.x + xy.x;
-        Float3 forward = normalize(-eye);
+        Float3 forward = normalize(-eye_uniform);
         Float3 right = normalize(cross(forward, make_float3(0.f, 0.f, 1.f)));
         Float3 up = cross(right, forward);
         Float screen_x = (cast<float>(xy.x) + .5f) / ocarina::cast<float>(extent.x) * 2.f - 1.f;
         Float screen_y = 1.f - (cast<float>(xy.y) + .5f) / ocarina::cast<float>(extent.y) * 2.f;
         ocarina::Float aspect = ocarina::cast<float>(extent.x) / ocarina::cast<float>(extent.y);
         constexpr float half_fov = .41421356f; // tan(45 degrees / 2)
-        auto ray = make_ray(eye, normalize(forward + half_fov * (right * screen_x * aspect + up * screen_y)));
+        auto ray = make_ray(eye_uniform, normalize(forward + half_fov * (right * screen_x * aspect + up * screen_y)));
         auto hit = scene.trace_closest(ray);
         Float3 color = make_float3(0.f);
         $if (hit->is_hit()) {
@@ -122,7 +122,8 @@ void BaselineOcarina::run(float seconds)
     const float angle = ktm::radians(45.f) - seconds * ktm::half_pi<float>;
     const float radius = ktm::sqrt(8.f); // Start at (2, 2, 2), as in the raster example.
     const ktm::fvec3 eye{radius * ktm::cos(angle), radius * ktm::sin(angle), 2.f};
-    stream << shader(ocarina::bridge::from_ktm(eye), output_buffer).dispatch(width, height)
+    shader.set(eye_uniform, ocarina::bridge::from_ktm(eye));
+    stream << shader(output_buffer).dispatch(width, height)
            << output_buffer.download_sync(pixels.data()) << ocarina::commit();
 
     executor << frame.copyFrom(pixels.data()) << display(frame);

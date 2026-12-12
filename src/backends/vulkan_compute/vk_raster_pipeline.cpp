@@ -258,7 +258,7 @@ VkRasterPipeline::VkRasterPipeline(VulkanComputeDevice *device, const Function &
     vertex_module_ = create_shader_module(device->logical_device(), program.modules[0].spirv);
     fragment_module_ = create_shader_module(device->logical_device(), program.modules[1].spirv);
     // Both stages declare the same uniform block, so one range covers them.
-    uniform_layout_ = raster_uniform_layout(vertex, fragment);
+    uniform_layout_ = pipeline_uniform_layout(vertex, fragment);
     if (uniform_layout_.resource_size != 0u) {
         const VkDevice vk_device = device->logical_device();
         VkDescriptorSetLayoutBinding binding{};

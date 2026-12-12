@@ -9,19 +9,59 @@ namespace ocarina {
 
 VkShaderBase::VkShaderBase(VulkanComputeDevice *device, const Function &function, ShaderExecutionMode mode,
                            const string &description)
-    : mode_(mode), description_(description), device_(device), parameter_layout_(function, description) {
+    : mode_(mode), description_(description), device_(device), parameter_layout_(function, description),
+      uniform_layout_(ocarina::uniform_layout(function)) {
+    const VkDevice vk_device = device_->logical_device();
+    // Value uniforms live in their own dynamic UBO at set 2. Raster keeps them in
+    // push constants; compute and raytracing entries use this block.
+    if (uniform_layout_.value_size != 0u) {
+        VkDescriptorSetLayoutBinding binding{};
+        binding.binding = 0u;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        binding.descriptorCount = 1u;
+        binding.stageFlags = parameter_stage();
+        VkDescriptorSetLayoutCreateInfo set_layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        set_layout.bindingCount = 1u;
+        set_layout.pBindings = &binding;
+        OC_VK_CHECK(vkCreateDescriptorSetLayout(vk_device, &set_layout, nullptr, &uniform_set_layout_));
+        VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1u};
+        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool.maxSets = 1u;
+        pool.poolSizeCount = 1u;
+        pool.pPoolSizes = &pool_size;
+        OC_VK_CHECK(vkCreateDescriptorPool(vk_device, &pool, nullptr, &uniform_pool_));
+        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        allocate.descriptorPool = uniform_pool_;
+        allocate.descriptorSetCount = 1u;
+        allocate.pSetLayouts = &uniform_set_layout_;
+        OC_VK_CHECK(vkAllocateDescriptorSets(vk_device, &allocate, &uniform_set_));
+        uniform_buf_ = device_->allocate_buffer(uniform_layout_.value_size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                                true, "shader_uniforms");
+        VkDescriptorBufferInfo buffer{uniform_buf_.buffer, 0u, uniform_layout_.value_size};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = uniform_set_;
+        write.dstBinding = 0u;
+        write.descriptorCount = 1u;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        write.pBufferInfo = &buffer;
+        vkUpdateDescriptorSets(vk_device, 1u, &write, 0u, nullptr);
+    }
+
     VkPushConstantRange pc_range{};
     pc_range.stageFlags = parameter_stage();
     pc_range.offset     = 0;
     pc_range.size       = parameter_layout_.push_bytes();
 
-    VkDescriptorSetLayout layouts[] = {device_->global_desc_layout(), device_->parameter_uniform_layout()};
+    // Set 1 is the optional read-only parameter block; the uniform block must stay
+    // at set 2, so the parameter layout is included whenever uniforms exist.
+    VkDescriptorSetLayout layouts[] = {device_->global_desc_layout(), device_->parameter_uniform_layout(),
+                                       uniform_set_layout_};
     VkPipelineLayoutCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    ci.setLayoutCount         = parameters_uniform() ? 2u : 1u;
+    ci.setLayoutCount         = uniform_set_layout_ != VK_NULL_HANDLE ? 3u : (parameters_uniform() ? 2u : 1u);
     ci.pSetLayouts            = layouts;
     ci.pushConstantRangeCount = 1u;
     ci.pPushConstantRanges    = &pc_range;
-    OC_VK_CHECK(vkCreatePipelineLayout(device_->logical_device(), &ci, nullptr, &layout_));
+    OC_VK_CHECK(vkCreatePipelineLayout(vk_device, &ci, nullptr, &layout_));
 }
 
 VkShaderBase::~VkShaderBase() noexcept {
@@ -33,6 +73,12 @@ VkShaderBase::~VkShaderBase() noexcept {
         vkDestroyDescriptorPool(device_->logical_device(), params_uniform_pool_, nullptr);
     if (params_buf_.buffer != VK_NULL_HANDLE)
         device_->free_buffer(params_buf_);
+    if (uniform_buf_.buffer != VK_NULL_HANDLE)
+        device_->free_buffer(uniform_buf_);
+    if (uniform_pool_ != VK_NULL_HANDLE)
+        vkDestroyDescriptorPool(device_->logical_device(), uniform_pool_, nullptr);
+    if (uniform_set_layout_ != VK_NULL_HANDLE)
+        vkDestroyDescriptorSetLayout(device_->logical_device(), uniform_set_layout_, nullptr);
 }
 
 VkPipelineBindPoint VkShaderBase::bind_point() const noexcept {
@@ -91,11 +137,14 @@ VkComputeShader::VkComputeShader(VulkanComputeDevice *device, const VkShaderProg
 void VkShaderBase::launch(handle_ty stream, ShaderDispatchCommand *cmd) noexcept {
     const uint3 dim = cmd->dispatch_dim();
     if (!dim.x || !dim.y || !dim.z) return;
-    device_->immediate_submit([&](VkCommandBuffer cb) { dispatch(cb, dim, cmd->argument_data()); });
+    device_->immediate_submit([&](VkCommandBuffer cb) {
+        dispatch(cb, dim, cmd->argument_data(), 0, true, VK_NULL_HANDLE, 0u, cmd->uniforms());
+    });
 }
 
 void VkShaderBase::dispatch(VkCommandBuffer cb, uint3 dim, span<const std::byte> data, VkDeviceAddress params,
-                            bool bind_pipeline, VkDescriptorSet uniform_set, uint32_t uniform_offset) noexcept {
+                            bool bind_pipeline, VkDescriptorSet uniform_set, uint32_t uniform_offset,
+                            span<const std::byte> uniforms) noexcept {
     if (!dim.x || !dim.y || !dim.z) return;
     OC_ERROR_IF(data.size_bytes() < parameter_layout_.extent,
                 "Vulkan shader argument data is smaller than its parameter layout");
@@ -133,6 +182,23 @@ void VkShaderBase::dispatch(VkCommandBuffer cb, uint3 dim, span<const std::byte>
         vkCmdBindPipeline(cb, bind_point(), pipeline_);
         VkDescriptorSet gs = device_->global_desc_set();
         vkCmdBindDescriptorSets(cb, bind_point(), layout_, 0, 1, &gs, 0, nullptr);
+    }
+
+    // Uniform values (set 2): upload when they changed and bind the dynamic block.
+    if (uniform_set_ != VK_NULL_HANDLE && !uniforms.empty()) {
+        const bool changed = uploaded_uniforms_.size() != uniforms.size() ||
+                             std::memcmp(uploaded_uniforms_.data(), uniforms.data(), uniforms.size()) != 0;
+        if (changed) {
+            void *mapped = nullptr;
+            OC_VK_CHECK(vmaMapMemory(device_->vma_allocator(), uniform_buf_.alloc, &mapped));
+            std::memcpy(mapped, uniforms.data(),
+                        std::min<size_t>(uniforms.size(), uniform_layout_.value_size));
+            OC_VK_CHECK(vmaFlushAllocation(device_->vma_allocator(), uniform_buf_.alloc, 0, VK_WHOLE_SIZE));
+            vmaUnmapMemory(device_->vma_allocator(), uniform_buf_.alloc);
+            uploaded_uniforms_.assign(uniforms.begin(), uniforms.end());
+        }
+        const uint32_t offset = 0u;
+        vkCmdBindDescriptorSets(cb, bind_point(), layout_, 2u, 1u, &uniform_set_, 1u, &offset);
     }
 
     if (parameters_uniform()) {

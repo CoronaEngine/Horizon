@@ -130,6 +130,13 @@ ocarina_add_test(test-raster-dsl CATEGORY codegen SOURCES
     ../backends/vulkan_compute/ast_to_slang_source.cpp)
 target_link_libraries(test-codegen-raster-dsl PRIVATE ocarina-generator
     horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+# Compute/raytracing entries bind external Vars as uniforms too (set 2), so the
+# uniform model is the same for every stage.
+ocarina_add_test(test-compute-uniforms CATEGORY codegen SOURCES
+    codegen/test_compute_uniforms.cpp
+    ../backends/vulkan_compute/ast_to_slang_source.cpp)
+target_link_libraries(test-codegen-compute-uniforms PRIVATE ocarina-generator
+    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
 ocarina_add_test(test-raster-pipeline CATEGORY codegen SOURCES
     codegen/test_raster_pipeline.cpp
     ../backends/vulkan_compute/ast_to_slang_source.cpp)

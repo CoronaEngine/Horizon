@@ -24,7 +24,9 @@ private:
     ocarina::Buffer<ocarina::float3> vertices;
     ocarina::Buffer<ocarina::uint3> indices;
     ocarina::Accel grid;
-    ocarina::Shader<void(ocarina::float3, ocarina::Buffer<uint32_t>)> shader;
+    // Camera position: a Var declared outside the kernel, i.e. a uniform.
+    ocarina::Float3 eye_uniform;
+    ocarina::Shader<void(ocarina::Buffer<uint32_t>)> shader;
     ocarina::Buffer<uint32_t> output_buffer;
     std::vector<uint32_t> pixels;
 };

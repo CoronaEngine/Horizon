@@ -2,7 +2,7 @@
 //
 
 #include "ast_to_slang_source.h"
-#include "generator/raster_uniforms.h"
+#include "generator/uniforms.h"
 #include "ast/expression.h"
 #include "ast/function_requirements.h"
 #include "core/util/util.h"
@@ -323,7 +323,7 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     };
     merge_resources(vertex);
     merge_resources(fragment);
-    const RasterUniformLayout uniform_layout = raster_uniform_layout(vertex, fragment);
+    const UniformLayout uniform_layout = pipeline_uniform_layout(vertex, fragment);
     OC_ERROR_IF(uniform_layout.value_size > 128u,
                 "Raster value uniforms need ", uniform_layout.value_size,
                 " bytes, more than the 128-byte push constant limit");
@@ -1834,11 +1834,10 @@ void AstToSlangSource::_emit_function_body(const Function &f) noexcept {
         _emit_newline();
         return;
     }
-    // Compute and raytracing entries have no uniform block in their ABI.
-    OC_ERROR_IF(!f.uniform_vars().empty(),
-                "Compute entry point reads a variable declared outside the kernel; only raster "
-                "entry points bind those as uniforms, so pass the value as a kernel argument");
     _emit_kernel_params(f);
+    // Values declared outside the kernel are uniforms for every entry kind; a
+    // compute/raytracing entry reads them from the set 2 block emitted here.
+    _emit_uniform_block(f);
     for (const auto &var : f.shared_vars()) {
         current_scratch() << "groupshared ";
         _emit_variable_define(var);
@@ -2296,6 +2295,31 @@ void AstToSlangSource::_emit_parameter_load(const Type *type, size_t offset) noe
     }
 }
 
+void AstToSlangSource::_emit_uniform_block(const Function &f) noexcept {
+    const auto uniforms = f.uniform_vars();
+    if (uniforms.empty()) return;
+    current_scratch() << "struct OcarinaUniforms {";
+    _emit_newline();
+    indent_inc();
+    for (const Variable &var : uniforms) {
+        OC_ERROR_IF(!var.type()->is_basic(),
+                    "Uniform '", var.final_name(), "' must be a scalar/vector/matrix value");
+        _emit_indent();
+        _emit_type_name(var.type());
+        _emit_space();
+        _emit_variable_name(var);
+        current_scratch() << ";";
+        _emit_newline();
+    }
+    indent_dec();
+    current_scratch() << "};";
+    _emit_newline();
+    // set 0 is the global bindless set, set 1 the device parameter block; set 2
+    // carries the uniform values for compute and raytracing entries.
+    current_scratch() << "[[vk::binding(0, 2)]] ConstantBuffer<OcarinaUniforms> oc_uniforms;";
+    _emit_newline();
+}
+
 void AstToSlangSource::_emit_kernel_argument_loads(const Function &f) noexcept {
     lazy_parameter_function_ = &f;
     lazy_parameter_offsets_.clear();
@@ -2334,6 +2358,18 @@ void AstToSlangSource::_emit_kernel_argument_loads(const Function &f) noexcept {
     f.for_each_captured_resource([&](const CapturedResource &uniform) {
         load(uniform.expression()->variable());
     });
+    // Uniforms are not part of the argument blob: their values sit in the set 2
+    // block, so read them by name once at entry.
+    for (const Variable &uniform : f.uniform_vars()) {
+        _emit_indent();
+        _emit_type_name(uniform.type());
+        _emit_space();
+        _emit_variable_name(uniform);
+        current_scratch() << " = oc_uniforms.";
+        _emit_variable_name(uniform);
+        current_scratch() << ";";
+        _emit_newline();
+    }
 }
 
 void AstToSlangSource::_emit_builtin_var(Variable v) noexcept {

@@ -98,6 +98,10 @@ protected:
     // Emit the push-constant block, argument-blob accessors and workgroup
     // statics for one kernel. Called once per kernel from _emit_function().
     void _emit_kernel_params(const Function &f) noexcept;
+    // Uniform block of a compute/raytracing entry: the Vars the kernel captured
+    // from outside are bound as values at set 2, mirroring raster's push-constant
+    // block. Resources still travel with the argument blob.
+    void _emit_uniform_block(const Function &f) noexcept;
     // Declare eager arguments; defer proven read-only aggregate leaf accesses.
     void _emit_kernel_argument_loads(const Function &f) noexcept;
     void _emit_parameter_load(const Type *type, size_t offset) noexcept;

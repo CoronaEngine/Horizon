@@ -536,7 +536,8 @@ void VkComputeStream::dispatch_shader(VkShaderBase *shader, ShaderDispatchComman
             vkCmdWriteTimestamp(batch.cb, starts_edsl_filter || starts_intervals ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT :
                 shader->access_stage(), queries->pool, query);
     }
-    shader->dispatch(batch.cb, command->dispatch_dim(), data, address, bind_pipeline, parameter_uniform_set, parameter_uniform_offset);
+    shader->dispatch(batch.cb, command->dispatch_dim(), data, address, bind_pipeline, parameter_uniform_set,
+                     parameter_uniform_offset, command->uniforms());
     if (ends_interval_nrd) {
         OC_ERROR_IF(!queries || !queries->filter_open || queries->interval_phase != 1u,
             "REBLUR interval GPU profiling encountered an unmatched NRD end");
