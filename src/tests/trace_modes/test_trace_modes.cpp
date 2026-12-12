@@ -2,6 +2,7 @@
 #include "trace_mode_images.h"
 #include "backends/vulkan_compute/vulkan_interop.h"
 #include "tests/runtime/trace_scene_oracle.h"
+#include "large_trace_scene.h"
 
 #include <algorithm>
 #include <chrono>
@@ -25,6 +26,7 @@ double elapsed_ms(Clock::time_point start) {
 }
 
 ShaderExecutionMode expected_mode(TraceMode mode, TraceCapabilities caps) {
+    if (mode == TraceMode::Auto && caps.software) return ShaderExecutionMode::ComputeSoftwareTrace;
     if (mode == TraceMode::RayTracingPipeline || (mode == TraceMode::Auto && !caps.ray_query))
         return ShaderExecutionMode::RayTracingPipeline;
     return ShaderExecutionMode::ComputeRayQuery;
@@ -75,7 +77,7 @@ int transformed_scene(Device &device, std::string_view which) {
     const bool both = which == "concurrent" || which == "performance";
     if (((which == "query" || both) && !caps.ray_query) ||
         ((which == "pipeline" || both) && !caps.ray_tracing_pipeline) ||
-        (!caps.ray_query && !caps.ray_tracing_pipeline)) return 77;
+        (!caps.ray_query && !caps.ray_tracing_pipeline && !caps.software)) return 77;
     device.init_rtx();
     test::Scene scene;
     const uint3 dim = make_uint3(16u, 11u, 2u);
@@ -150,7 +152,7 @@ int transformed_scene(Device &device, std::string_view which) {
             }
         };
         verify();
-        if (which == "query" || which == "pipeline") {
+        if (which == "query" || which == "pipeline" || which == "software") {
             scene.transforms[1][3].x -= 1.4f;
             scene.transforms[1][3].z += .6f;
             scene.transforms[2][0].x = -.6f;
@@ -213,7 +215,7 @@ int transformed_scene(Device &device, std::string_view which) {
         auto p = compile(TraceMode::RayTracingPipeline);
         run(q, TraceMode::RayQuery);
         run(p, TraceMode::RayTracingPipeline);
-    } else if (which == "auto") {
+    } else if (which == "auto" || which == "software") {
         auto future = device.async_compile(ocarina::move(kernel), "trace-local-auto");
         run(future.get(), TraceMode::Auto);
     } else {
@@ -296,11 +298,19 @@ int reject(Device &device, std::string_view reason) {
 int main(int argc, char **argv) {
     require(argc >= 2, "expected a trace-mode case");
     const auto which = std::string_view(argv[1]);
-    if (argc > 2) RHIContext::instance().init(argv[0], argv[2]);
+    if (argc > 2) test::RHIContextTestAccess::set_cache_directory(argv[2]);
     auto device = create_test_device();
     const auto caps = device.trace_capabilities();
     std::cout << "trace capabilities ray_query=" << caps.ray_query << " ray_tracing_pipeline="
-              << caps.ray_tracing_pipeline << std::endl;
+              << caps.ray_tracing_pipeline << " software=" << caps.software << std::endl;
+    if (which == "large" || which == "large-performance" || which == "large-performance-shuffled")
+        return test::large_trace_scene(device, which != "large", which == "large-performance-shuffled");
+    if (which == "software") {
+        require(!caps.ray_query && !caps.ray_tracing_pipeline,
+                "software device must not enable Vulkan ray tracing extensions");
+        require(device.supports_raytracing(), "software tracing must satisfy the public tracing capability");
+        return transformed_scene(device, which);
+    }
     if (which == "query-images") return test::trace_mode_images(device, TraceMode::RayQuery);
     if (which == "pipeline-images") return test::trace_mode_images(device, TraceMode::RayTracingPipeline);
     if (which == "compute") { plain_compute(device); return 0; }

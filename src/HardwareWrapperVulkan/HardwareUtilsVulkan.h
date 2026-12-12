@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <corona/pal/cfw_platform.h>
 
@@ -11,14 +11,38 @@
 #include <Windows.h>
 #define VK_USE_PLATFORM_WIN32_KHR
 #elif defined(CFW_PLATFORM_APPLE)
-#define VK_USE_PLATFORM_MACOS_MVK
-#elif !defined(CFW_PLATFORM_LINUX) && !defined(CFW_PLATFORM_UNIX)
+// VK_EXT_metal_surface is the supported window-surface path on Apple platforms.
+// VK_MVK_macos_surface is deprecated and is not exposed by conformant drivers
+// such as KosmicKrisp.
+#define VK_USE_PLATFORM_METAL_EXT
+#elif defined(CFW_PLATFORM_LINUX)
+// The engine's SDL window exposes an X11 window id on Linux, so the presentation
+// path uses Xlib. Wayland would need its own surface type and is not wired up.
+#define VK_USE_PLATFORM_XLIB_KHR
+#elif !defined(CFW_PLATFORM_UNIX)
 #error "Platform not supported by this example."
 #endif
 
 #define VK_NO_PROTOTYPES
 #include <vk_mem_alloc.h>
 #include <volk.h>
+
+#if defined(CFW_PLATFORM_LINUX)
+// vulkan_xlib.h pulls in X11/Xlib.h and X11/X.h, whose object-like macros shadow
+// ordinary identifiers the engine uses (`Raster::Compare::Always` becomes
+// `Raster::Compare::2`, `None`, `Bool`, `Success`, ...). Drop them again right
+// after the include chain; the Xlib types and functions stay declared, which is
+// all the presentation code needs.
+#undef None
+#undef Bool
+#undef Status
+#undef Always
+#undef Never
+#undef Success
+#undef Complex
+#undef Convex
+#undef Nonconvex
+#endif
 
 static inline const char *coronaHardwareResultStr(VkResult ret)
 {

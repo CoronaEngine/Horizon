@@ -1,7 +1,13 @@
-﻿#include "ResourceManager.h"
+#include "ResourceAccess.h"
+#include "ResourceManager.h"
 
 #include "HardwareWrapperVulkan/HardwareContext.h"
-#include "HardwareWrapperVulkan/ResourcePool.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <initializer_list>
+#include <numeric>
+#include <utility>
 
 #define VK_NO_PROTOTYPES
 #define VMA_IMPLEMENTATION
@@ -68,7 +74,14 @@ void ResourceManager::cleanUpResourceManager()
             vkDestroyDescriptorSetLayout(logicalDevice, bindlessDesc.descriptorSetLayout, nullptr);
             bindlessDesc.descriptorSetLayout = VK_NULL_HANDLE;
         }
+        bindlessDesc.descriptorSet = VK_NULL_HANDLE;
+        bindlessDesc.capacity = bindlessDesc.nextIndex = 0;
+        bindlessDesc.slots.clear();
+        bindlessDesc.freeIndices.clear();
+        bindlessDesc.retiredIndices.clear();
     }
+
+    descriptorWaits.clear();
 
     // 清理纹理采样器
     if (textureSampler != VK_NULL_HANDLE)
@@ -76,6 +89,8 @@ void ResourceManager::cleanUpResourceManager()
         vkDestroySampler(logicalDevice, textureSampler, nullptr);
         textureSampler = VK_NULL_HANDLE;
     }
+
+    if (linearSampler) vkDestroySampler(logicalDevice, std::exchange(linearSampler, VK_NULL_HANDLE), nullptr);
 
     // 清理外部内存池（必须在 VMA allocator 之前销毁）
     if (exportBufferPool != VK_NULL_HANDLE)
@@ -188,16 +203,15 @@ void ResourceManager::createTextureSampler()
     samplerInfo.maxLod = static_cast<float>(5.0);
 
     coronaHardwareCheck(vkCreateSampler(device->getLogicalDevice(), &samplerInfo, nullptr, &textureSampler));
+    samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_LINEAR;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
+    samplerInfo.anisotropyEnable = device->getFeaturesUtils().featuresChain.getChainHead()->features.samplerAnisotropy;
+    coronaHardwareCheck(vkCreateSampler(device->getLogicalDevice(), &samplerInfo, nullptr, &linearSampler));
 }
 
 void ResourceManager::createBindlessDescriptorSet()
 {
-    struct DescriptorTypeConfig
-    {
-        VkDescriptorType type;
-        std::function<uint32_t(const VkPhysicalDeviceDescriptorIndexingProperties &)> computeMaxCount;
-    };
-
     #ifdef CABBAGE_ENGINE_DEBUG
     // CFW_LOG_DEBUG("[ResourceManager] Descriptor Indexing Properties:\n"
     //               "  maxUpdateAfterBindDescriptorsInAllPools: {}\n"
@@ -214,71 +228,101 @@ void ResourceManager::createBindlessDescriptorSet()
     //               cachedIndexingProperties.maxPerStageDescriptorUpdateAfterBindStorageImages);
 #endif
 
-    constexpr uint32_t PREFERRED_MAX_RESOURCES = 10000u;
+    // Bindless capacities are derived from the device's descriptor-indexing
+    // properties, so one code path scales from a desktop GPU to a portability
+    // driver such as MoltenVK without per-device tuning.
+    constexpr uint32_t kPreferredMaxResources = 10000u;
+    constexpr uint32_t kBindlessArrayCount = 3u;
+    // Pools are provisioned with headroom over the layout size. Over-provisioning
+    // is legal, and implementations do not account descriptor counts identically.
+    constexpr uint32_t kPoolHeadroom = 2u;
+    constexpr uint32_t kMinRecommendedCapacity = 1024u;
 
-    const DescriptorTypeConfig configs[3] =
-        {
-            // Uniform Buffer
-            // 目前限制为总数的四分之一，以避免单一类型耗尽资源
-            // 现在更新为三分之一
-            /*{
-                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                [](const auto &props) {
-                    return std::min({PREFERRED_MAX_RESOURCES,
-                                     props.maxUpdateAfterBindDescriptorsInAllPools / 4,
-                                     props.maxPerStageUpdateAfterBindResources / 4,
-                                     props.maxPerStageDescriptorUpdateAfterBindUniformBuffers,
-                                     props.maxDescriptorSetUpdateAfterBindUniformBuffers});
-                }},*/
-            // Combined Image Sampler
-            {
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                [](const auto &props) {
-                    return std::min({PREFERRED_MAX_RESOURCES,
-                                     props.maxUpdateAfterBindDescriptorsInAllPools / 3,
-                                     props.maxPerStageUpdateAfterBindResources / 3,
-                                     props.maxPerStageDescriptorUpdateAfterBindSampledImages,
-                                     props.maxDescriptorSetUpdateAfterBindSampledImages});
-                }},
-            // Storage Buffer
-            {
-                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                [](const auto &props) {
-                    return std::min({PREFERRED_MAX_RESOURCES,
-                                     props.maxUpdateAfterBindDescriptorsInAllPools / 3,
-                                     props.maxPerStageUpdateAfterBindResources / 3,
-                                     props.maxPerStageDescriptorUpdateAfterBindStorageBuffers,
-                                     props.maxDescriptorSetUpdateAfterBindStorageBuffers});
-                }},
-            // Storage Image
-            {
-                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                [](const auto &props) {
-                    return std::min({PREFERRED_MAX_RESOURCES,
-                                     props.maxUpdateAfterBindDescriptorsInAllPools / 3,
-                                     props.maxPerStageUpdateAfterBindResources / 3,
-                                     props.maxPerStageDescriptorUpdateAfterBindStorageImages,
-                                     props.maxDescriptorSetUpdateAfterBindStorageImages});
-                }}};
-
-    std::array<uint32_t, 3> maxResourceCounts;
-    for (size_t i = 0; i < 3; ++i)
+    // Descriptor-indexing limits report 0 for "not supported" rather than "no
+    // descriptors", so only non-zero limits take part in the minimum.
+    const auto nonzeroMin = [](std::initializer_list<uint64_t> values, uint64_t fallback)
     {
-        maxResourceCounts[i] = configs[i].computeMaxCount(cachedIndexingProperties);
+        uint64_t result = fallback;
+        for (uint64_t value : values)
+            if (value != 0u) result = std::min(result, value);
+        return result;
+    };
+
+    const auto &props = cachedIndexingProperties;
+    if (props.maxUpdateAfterBindDescriptorsInAllPools == 0u &&
+        props.maxPerStageUpdateAfterBindResources == 0u)
+    {
+        throw std::runtime_error(
+            "Device does not support update-after-bind descriptor indexing: "
+            "maxUpdateAfterBindDescriptorsInAllPools and maxPerStageUpdateAfterBindResources are both 0");
     }
 
-    constexpr VkDescriptorBindingFlags bindingFlags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT 
-                                                    | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT 
-                                                    | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+    // The three bindless arrays share the aggregate budgets while every pool is
+    // provisioned kPoolHeadroom times its layout size, so a single array may only
+    // claim aggregate / (kBindlessArrayCount * kPoolHeadroom).
+    const uint64_t aggregateBudget =
+        nonzeroMin({props.maxUpdateAfterBindDescriptorsInAllPools,
+                    props.maxPerStageUpdateAfterBindResources},
+                   // The preferred limit is per array, not the shared pool budget.
+                   // Apply it after reserving all arrays and their pool headroom.
+                   uint64_t{kPreferredMaxResources} * kBindlessArrayCount * kPoolHeadroom) /
+        (kBindlessArrayCount * kPoolHeadroom);
+
+    const auto deriveCapacity = [&](uint64_t perStageTypeLimit, uint64_t perSetTypeLimit)
+    {
+        return static_cast<uint32_t>(nonzeroMin({perStageTypeLimit, perSetTypeLimit, aggregateBudget},
+                                                kPreferredMaxResources));
+    };
+
+    constexpr VkDescriptorType kBindlessTypes[kBindlessArrayCount] = {
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+
+    std::array<uint32_t, kBindlessArrayCount> maxResourceCounts{};
+    maxResourceCounts[0] = deriveCapacity(props.maxPerStageDescriptorUpdateAfterBindSampledImages,
+                                          props.maxDescriptorSetUpdateAfterBindSampledImages);
+    maxResourceCounts[1] = deriveCapacity(props.maxPerStageDescriptorUpdateAfterBindStorageBuffers,
+                                          props.maxDescriptorSetUpdateAfterBindStorageBuffers);
+    maxResourceCounts[2] = deriveCapacity(props.maxPerStageDescriptorUpdateAfterBindStorageImages,
+                                          props.maxDescriptorSetUpdateAfterBindStorageImages);
+
+    for (uint32_t capacity : maxResourceCounts)
+    {
+        if (capacity == 0u)
+            throw std::runtime_error("Device reported a zero bindless descriptor capacity");
+        if (capacity < kMinRecommendedCapacity)
+            std::fprintf(stderr,
+                         "[Horizon] bindless capacity %u is below the recommended minimum %u\n",
+                         capacity, kMinRecommendedCapacity);
+    }
+    std::fprintf(stderr,
+                 "[Horizon] bindless capacity: sampled=%u storage-buffer=%u storage-image=%u "
+                 "(preferred=%u headroom=%u aggregateBudget=%llu)\n",
+                 maxResourceCounts[0], maxResourceCounts[1], maxResourceCounts[2],
+                 kPreferredMaxResources, kPoolHeadroom,
+                 static_cast<unsigned long long>(aggregateBudget));
+
+    // Fixed-size bindings with PARTIALLY_BOUND behave like a variable descriptor
+    // count for this single descriptor set, while keeping pool sizing exact and
+    // avoiding the optional variable-count path that portability drivers
+    // implement unevenly.
+    constexpr VkDescriptorBindingFlags bindingFlags =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
 
     VkDevice logicalDevice = device->getLogicalDevice();
 
-    for (size_t i = 0; i < 3; ++i)
+    for (uint32_t i = 0; i < kBindlessArrayCount; ++i)
     {
         const uint32_t maxCount = maxResourceCounts[i];
-        const VkDescriptorType descriptorType = configs[i].type;
+        const VkDescriptorType descriptorType = kBindlessTypes[i];
+        auto &table = bindlessDescriptors[i];
+        table.capacity = table.nextIndex = maxCount;
+        table.slots.assign(maxCount, BindlessDescriptorSet::Slot::Free);
+        table.freeIndices.reserve(maxCount);
+        table.retiredIndices.reserve(maxCount);
 
-        // 创建描述符集布局
+        // 创建描述符集布局（固定尺寸 + PARTIALLY_BOUND）
         VkDescriptorSetLayoutBinding binding{};
         binding.binding = 0;
         binding.descriptorType = descriptorType;
@@ -299,10 +343,10 @@ void ResourceManager::createBindlessDescriptorSet()
 
         coronaHardwareCheck(vkCreateDescriptorSetLayout(logicalDevice, &layoutInfo, nullptr, &bindlessDescriptors[i].descriptorSetLayout));
 
-        // 创建描述符池
+        // 创建描述符池：按 headroom 超额供给，避免驱动内部记账差异
         VkDescriptorPoolSize poolSize{};
         poolSize.type = descriptorType;
-        poolSize.descriptorCount = maxCount;
+        poolSize.descriptorCount = maxCount * kPoolHeadroom;
 
         VkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -313,21 +357,27 @@ void ResourceManager::createBindlessDescriptorSet()
 
         coronaHardwareCheck(vkCreateDescriptorPool(logicalDevice, &poolInfo, nullptr, &bindlessDescriptors[i].descriptorPool));
 
-        // 分配描述符集（支持变长）
-        VkDescriptorSetVariableDescriptorCountAllocateInfo variableCountInfo{};
-        variableCountInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
-        variableCountInfo.descriptorSetCount = 1;
-        variableCountInfo.pDescriptorCounts = &maxCount;
+        std::fprintf(stderr, "[Horizon] bindless[%u] type=%d layout=%u pool=%u\n",
+                     static_cast<unsigned>(i), static_cast<int>(descriptorType),
+                     maxCount, poolSize.descriptorCount);
 
         VkDescriptorSetAllocateInfo allocInfo{};
         allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         allocInfo.descriptorPool = bindlessDescriptors[i].descriptorPool;
         allocInfo.descriptorSetCount = 1;
         allocInfo.pSetLayouts = &bindlessDescriptors[i].descriptorSetLayout;
-        allocInfo.pNext = &variableCountInfo;
+        allocInfo.pNext = nullptr;
 
         coronaHardwareCheck(vkAllocateDescriptorSets(logicalDevice, &allocInfo, &bindlessDescriptors[i].descriptorSet));
     }
+    auto addQueues = [this](const auto &queues) {
+        for (const auto &queue : queues)
+            if (queue.timelineSemaphore != VK_NULL_HANDLE)
+                descriptorWaits.push_back({queue.timelineSemaphore, 0});
+    };
+    addQueues(device->graphicsQueues);
+    addQueues(device->computeQueues);
+    addQueues(device->transferQueues);
 }
 
 void ResourceManager::createExternalBufferMemoryPool()
@@ -430,7 +480,7 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
                                                                 VkImageUsageFlags imageUsage,
                                                                 uint32_t arrayLayers,
                                                                 uint32_t mipLevels,
-                                                                VkImageTiling tiling)
+                                                                VkImageTiling tiling, bool cube)
 {
     ImageHardwareWrap resultImage{};
     resultImage.device = device;
@@ -469,6 +519,8 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
 
     VkImageCreateInfo imageInfo{};
     imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageInfo.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+    resultImage.cube = cube;
     imageInfo.imageType = VK_IMAGE_TYPE_2D;
     imageInfo.extent = {imageSize.x, imageSize.y, 1};
     imageInfo.mipLevels = mipLevels;
@@ -508,6 +560,8 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
     resultImage.allocationOwner->allocator = vmaAllocator;
     resultImage.allocationOwner->image = resultImage.imageHandle;
     resultImage.allocationOwner->allocation = resultImage.imageAlloc;
+    resultImage.allocationOwner->mipLevels = mipLevels;
+    resultImage.allocationOwner->layouts.assign(size_t(mipLevels) * arrayLayers, VK_IMAGE_LAYOUT_UNDEFINED);
 
     // 创建图像视图
     resultImage.imageView = createImageView(resultImage);
@@ -609,37 +663,40 @@ VkImageView ResourceManager::createImageView(ImageHardwareWrap &image, uint32_t 
 
     if (is_full_view)
     {
-        viewInfo.subresourceRange.baseMipLevel = 0;
+        if (image.cube) viewInfo.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+        viewInfo.subresourceRange.baseMipLevel = image.baseMipLevel;
         viewInfo.subresourceRange.levelCount = image.mipLevels;
-        viewInfo.subresourceRange.baseArrayLayer = 0;
+        viewInfo.subresourceRange.baseArrayLayer = image.baseArrayLayer;
         viewInfo.subresourceRange.layerCount = image.arrayLayers;
     }
     else if (is_layer_view)
     {
         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        viewInfo.subresourceRange.baseMipLevel = 0;
+        viewInfo.subresourceRange.baseMipLevel = image.baseMipLevel;
         viewInfo.subresourceRange.levelCount = image.mipLevels;
-        viewInfo.subresourceRange.baseArrayLayer = layer;
+        viewInfo.subresourceRange.baseArrayLayer = image.baseArrayLayer + layer;
         viewInfo.subresourceRange.layerCount = 1;
     }
     else if (is_layer_mip_view)
     {
         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        viewInfo.subresourceRange.baseMipLevel = mipLevel;
+        viewInfo.subresourceRange.baseMipLevel = image.baseMipLevel + mipLevel;
         viewInfo.subresourceRange.levelCount = 1;
-        viewInfo.subresourceRange.baseArrayLayer = layer;
+        viewInfo.subresourceRange.baseArrayLayer = image.baseArrayLayer + layer;
         viewInfo.subresourceRange.layerCount = 1;
     }
     else
     {
-        // 无效组合
-        return VK_NULL_HANDLE;
+        // One framebuffer mip across the layers of this wrapper.
+        viewInfo.subresourceRange.baseMipLevel = image.baseMipLevel + mipLevel;
+        viewInfo.subresourceRange.levelCount = 1;
+        viewInfo.subresourceRange.baseArrayLayer = image.baseArrayLayer;
+        viewInfo.subresourceRange.layerCount = image.arrayLayers;
     }
 
     coronaHardwareCheck(vkCreateImageView(device->getLogicalDevice(), &viewInfo, nullptr, &imageView));
     if (image.allocationOwner)
     {
-        std::lock_guard lock(image.allocationOwner->viewsMutex);
         image.allocationOwner->views.push_back(imageView);
     }
     image.allSubViews[cacheKey] = imageView;
@@ -648,6 +705,9 @@ VkImageView ResourceManager::createImageView(ImageHardwareWrap &image, uint32_t 
 
 void ResourceManager::destroyImage(ImageHardwareWrap &image)
 {
+    const uint32_t binding = (image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) ? storageImageBinding : textureBinding;
+    retireDescriptorIndex(binding, image.bindlessIndex);
+    retireDescriptorIndex(textureBinding, image.sampledIndex);
     image.allSubViews.clear();
     image.imageView = VK_NULL_HANDLE;
     image.imageHandle = VK_NULL_HANDLE;
@@ -660,7 +720,8 @@ ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t eleme
                                                                   uint32_t elementSize,
                                                                   VkBufferUsageFlags usage,
                                                                   bool hostVisibleMapped,
-                                                                  bool useDedicated)
+                                                                  bool useDedicated,
+                                                                  bool privateUpload)
 {
     BufferHardwareWrap resultBuffer{};
     resultBuffer.device = device;
@@ -685,7 +746,8 @@ ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t eleme
 
     VkBufferCreateInfo bufferInfo{};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = totalSize;
+    // A packed uint16 index stream may end halfway through a shader word.
+    bufferInfo.size = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? (totalSize + 3) & ~uint64_t(3) : totalSize;
     bufferInfo.usage = usage;
 
     // 配置队列族共享模式
@@ -713,11 +775,24 @@ ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t eleme
     bufferInfo.pNext = &externalMemoryInfo;
 
     VmaAllocationCreateInfo allocInfo{};
-    allocInfo.usage = VMA_MEMORY_USAGE_AUTO;
+    allocInfo.usage = hostVisibleMapped ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 
     if (hostVisibleMapped)
     {
         allocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    }
+
+    if (privateUpload)
+    {
+        // Exportable Win32 buffers can exclude the CPU-visible VRAM heap.
+        // Let VMA suballocate the private upload within budget, including on UMA.
+        auto privateInfo = bufferInfo;
+        privateInfo.pNext = nullptr;
+        auto mapped = allocInfo;
+        mapped.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+        if (vmaCreateBuffer(vmaAllocator, &privateInfo, &mapped, &resultBuffer.bufferHandle,
+                            &resultBuffer.bufferAlloc, &resultBuffer.bufferAllocInfo) == VK_SUCCESS)
+            return resultBuffer;
     }
 
     if (useDedicated)
@@ -895,6 +970,7 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer)
         buffer.bufferAlloc = VK_NULL_HANDLE;
         buffer.elementCount = 0;
     }
+    retireDescriptorIndex(storageBufferBinding, buffer.bindlessIndex);
 }
 
 ResourceManager::ExternalMemoryHandle ResourceManager::exportBufferMemory(BufferHardwareWrap &sourceBuffer)
@@ -931,8 +1007,9 @@ ResourceManager::ExternalMemoryHandle ResourceManager::exportBufferMemory(Buffer
 ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const ExternalMemoryHandle &memHandle,
                                                                         uint32_t elementCount,
                                                                         uint32_t elementSize,
-                                                                        uint32_t allocSize,
-                                                                        VkBufferUsageFlags bufferUsage)
+                                                                        uint64_t allocSize,
+                                                                        VkBufferUsageFlags bufferUsage,
+                                                                        const HardwareBuffer::VulkanImportInfo* imported)
 {
 #if _WIN32 || _WIN64
     if (memHandle.handle == nullptr || memHandle.handle == INVALID_HANDLE_VALUE)
@@ -964,9 +1041,32 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
 
     VkBufferCreateInfo bufferInfo{};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = allocSize;
+    bufferInfo.size = imported ? imported->bufferBytes : allocSize;
     bufferInfo.usage = bufferUsage;
-    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE; // 简化：独占更安全
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (imported) {
+        VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids};
+        vkGetPhysicalDeviceProperties2(device->getPhysicalDevice(), &props);
+        if (!std::ranges::equal(imported->deviceUUID, ids.deviceUUID) ||
+            !std::ranges::equal(imported->driverUUID, ids.driverUUID))
+            throw std::invalid_argument("External buffer GPU or driver UUID mismatch");
+        if (!logicalSize || logicalSize > bufferInfo.size || bufferInfo.size > allocSize || !bufferUsage ||
+            imported->memoryTypeIndex >= 32 || imported->queueFamilies.size() > device->getQueueFamilyNumber())
+            throw std::invalid_argument("Invalid external Vulkan buffer metadata");
+        const auto families = imported->queueFamilies;
+        for (size_t i = 0; i < families.size(); ++i) {
+            if (families[i] >= device->getQueueFamilyNumber() ||
+                std::ranges::find(families.first(i), families[i]) != families.first(i).end())
+                throw std::invalid_argument("Invalid external buffer queue family");
+        }
+        if (imported->queueFamilies.size() > 1) {
+            bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bufferInfo.queueFamilyIndexCount = static_cast<uint32_t>(imported->queueFamilies.size());
+            bufferInfo.pQueueFamilyIndices = imported->queueFamilies.data();
+        }
+        importedBuffer.externalSharing = bufferInfo.sharingMode;
+    }
     bufferInfo.pNext = nullptr;
 
     VkExternalMemoryBufferCreateInfo externalMemoryInfo{};
@@ -974,6 +1074,16 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
     externalMemoryInfo.handleTypes = EXTERNAL_MEMORY_HANDLE_TYPE;
     externalMemoryInfo.pNext = nullptr;
     bufferInfo.pNext = &externalMemoryInfo;
+
+    if (imported) {
+        VkDeviceBufferMemoryRequirements request{VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS};
+        request.pCreateInfo = &bufferInfo;
+        VkMemoryRequirements2 required{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+        vkGetDeviceBufferMemoryRequirements(device->getLogicalDevice(), &request, &required);
+        if (required.memoryRequirements.size != allocSize ||
+            !(required.memoryRequirements.memoryTypeBits & (1u << imported->memoryTypeIndex)))
+            throw std::invalid_argument("External allocation size or memory type does not match the buffer");
+    }
 
     // 查询外部缓冲区特性
     VkPhysicalDeviceExternalBufferInfo extBufInfo{};
@@ -1004,6 +1114,7 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     allocInfo.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // dedicated
+    if (imported) allocInfo.memoryTypeBits = 1u << imported->memoryTypeIndex;
     // 不添加 MAPPED / HOST flags，避免要求 Host 可见
     // 如果 extProps 表示需要 dedicatedOnly，则本路径满足
 
@@ -1015,9 +1126,6 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
                                  &importedBuffer.bufferHandle,
                                  &importedBuffer.bufferAlloc,
                                  &importedBuffer.bufferAllocInfo));
-
-    // 覆盖 size 以便后续 copy 时使用逻辑大小
-    importedBuffer.bufferAllocInfo.size = allocSize;
 
     CFW_LOG_DEBUG(
         "[Import] External buffer memory imported. "
@@ -1155,43 +1263,149 @@ ResourceManager::BufferHardwareWrap ResourceManager::importHostBuffer(void *host
     return bufferWrap;
 }
 
-int32_t ResourceManager::storeDescriptor(horizon::core::Storage<ResourceManager::ImageHardwareWrap>::WriteHandle &image)
+uint32_t ResourceManager::allocateDescriptorIndex(uint32_t binding)
 {
-    if (image->bindlessIndex < 0)
+    reclaimDescriptorIndices();
+    auto &table = bindlessDescriptors[binding];
+    using Slot = BindlessDescriptorSet::Slot;
+    while (!table.freeIndices.empty())
     {
-        image->bindlessIndex = globalImageStorages.seq_id(image);
+        const uint32_t index = table.freeIndices.back();
+        table.freeIndices.pop_back();
+        if (table.slots[index] == Slot::Free)
+        {
+            table.slots[index] = Slot::Automatic;
+            return index;
+        }
     }
-    storeDescriptorAt(image, static_cast<uint32_t>(image->bindlessIndex));
-
-    return image->bindlessIndex;
+    // Allocate from the high end; legacy explicit bindings normally use low slots.
+    // The state check also handles fixed bindings reserved before reaching a slot.
+    while (table.nextIndex > 0)
+    {
+        const uint32_t index = --table.nextIndex;
+        if (table.slots[index] == Slot::Free)
+        {
+            table.slots[index] = Slot::Automatic;
+            return index;
+        }
+    }
+    throw std::runtime_error("Legacy bindless descriptor table exhausted (binding " + std::to_string(binding) + ")");
 }
 
-int32_t ResourceManager::storeDescriptor(horizon::core::Storage<ResourceManager::BufferHardwareWrap>::WriteHandle &buffer)
+void ResourceManager::reserveDescriptorIndex(uint32_t binding, uint32_t index, int32_t automaticIndex)
 {
-    if (buffer->bindlessIndex < 0)
-    {
-        buffer->bindlessIndex = globalBufferStorages.seq_id(buffer);
-    }
-    storeDescriptorAt(buffer, static_cast<uint32_t>(buffer->bindlessIndex));
-
-    return buffer->bindlessIndex;
+    auto &table = bindlessDescriptors[binding];
+    if (index >= table.capacity)
+        throw std::out_of_range("Legacy descriptor index exceeds table capacity");
+    using Slot = BindlessDescriptorSet::Slot;
+    auto &slot = table.slots[index];
+    if (automaticIndex >= 0 && index == static_cast<uint32_t>(automaticIndex) && slot == Slot::Automatic)
+        return;
+    if (slot == Slot::Automatic || slot == Slot::Retired)
+        throw std::runtime_error("Legacy fixed descriptor binding conflicts with an automatic descriptor");
+    slot = Slot::Fixed;
 }
 
-bool ResourceManager::storeDescriptorAt(horizon::core::Storage<ResourceManager::ImageHardwareWrap>::WriteHandle &image, uint32_t descriptorIndex)
+void ResourceManager::retireDescriptorIndex(uint32_t binding, int32_t &index)
+{
+    if (index < 0) return;
+    auto &table = bindlessDescriptors[binding];
+    const uint32_t retired = static_cast<uint32_t>(std::exchange(index, -1));
+    table.slots[retired] = BindlessDescriptorSet::Slot::Retired;
+    table.retiredIndices.push_back(retired);
+    // Shared image allocations can outlive a subview. Its descriptor must not be
+    // overwritten while a submitted shader can still address it.
+    auto capture = [this](const auto &queues) {
+        for (const auto &queue : queues)
+        {
+            if (!queue.timelineValue) continue;
+            for (auto &wait : descriptorWaits)
+                if (wait.semaphore == queue.timelineSemaphore)
+                    wait.value = std::max(wait.value, queue.timelineValue->load(std::memory_order_acquire));
+        }
+    };
+    capture(device->graphicsQueues);
+    capture(device->computeQueues);
+    capture(device->transferQueues);
+}
+
+void ResourceManager::reclaimDescriptorIndices()
+{
+    bool pending = false;
+    for (const auto &table : bindlessDescriptors)
+        pending |= !table.retiredIndices.empty();
+    if (!pending) return;
+    for (const auto &wait : descriptorWaits)
+    {
+        if (!wait.value) continue;
+        uint64_t completed = 0;
+        coronaHardwareCheck(vkGetSemaphoreCounterValue(device->getLogicalDevice(), wait.semaphore, &completed));
+        if (completed < wait.value) return;
+    }
+    for (auto &table : bindlessDescriptors)
+    {
+        for (uint32_t index : table.retiredIndices)
+        {
+            table.slots[index] = BindlessDescriptorSet::Slot::Free;
+            table.freeIndices.push_back(index);
+        }
+        table.retiredIndices.clear();
+    }
+    for (auto &wait : descriptorWaits) wait.value = 0;
+}
+
+int32_t ResourceManager::storeDescriptor(ImageHardwareWrap &image)
+{
+    if (image.bindlessIndex >= 0) return image.bindlessIndex;
+    const uint32_t binding = (image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) ? storageImageBinding : textureBinding;
+    image.bindlessIndex = static_cast<int32_t>(allocateDescriptorIndex(binding));
+    if (!storeDescriptorAt(image, static_cast<uint32_t>(image.bindlessIndex)))
+        throw std::runtime_error("Cannot store image descriptor without an initialized device");
+
+    return image.bindlessIndex;
+}
+
+int32_t ResourceManager::storeDescriptor(BufferHardwareWrap &buffer)
+{
+    if (buffer.bindlessIndex >= 0) return buffer.bindlessIndex;
+    if (!(buffer.bufferUsage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        throw std::invalid_argument("A storage buffer descriptor requires storage buffer usage");
+    buffer.bindlessIndex = static_cast<int32_t>(allocateDescriptorIndex(storageBufferBinding));
+    if (!storeDescriptorAt(buffer, static_cast<uint32_t>(buffer.bindlessIndex)))
+        throw std::runtime_error("Cannot store buffer descriptor without an initialized device");
+
+    return buffer.bindlessIndex;
+}
+
+int32_t ResourceManager::storeSampledDescriptor(ImageHardwareWrap& image)
+{
+    if (!(image.imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT)) throw std::invalid_argument("Image is not sampleable");
+    if (!(image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)) return storeDescriptor(image);
+    if (image.sampledIndex >= 0) return image.sampledIndex;
+    image.sampledIndex = static_cast<int32_t>(allocateDescriptorIndex(textureBinding));
+    if (!storeDescriptorAt(image, static_cast<uint32_t>(image.sampledIndex), true))
+        throw std::runtime_error("Could not store sampled image descriptor");
+    return image.sampledIndex;
+}
+
+bool ResourceManager::storeDescriptorAt(ImageHardwareWrap &image, uint32_t descriptorIndex, bool sampled)
 {
     if (!device || device->getLogicalDevice() == VK_NULL_HANDLE)
     {
         return false;
     }
 
-    VkDescriptorType descriptorType = (image->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)
+    VkDescriptorType descriptorType = !sampled && (image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)
                                           ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                                           : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 
+    const uint32_t binding = descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? storageImageBinding : textureBinding;
+    reserveDescriptorIndex(binding, descriptorIndex, sampled ? image.sampledIndex : image.bindlessIndex);
+
     VkDescriptorImageInfo imageInfo{};
     imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    imageInfo.imageView = image->imageView;
-    imageInfo.sampler = textureSampler;
+    imageInfo.imageView = image.imageView;
+    imageInfo.sampler = image.linearFiltering ? linearSampler : textureSampler;
 
     VkWriteDescriptorSet write{};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1215,15 +1429,17 @@ bool ResourceManager::storeDescriptorAt(horizon::core::Storage<ResourceManager::
     return true;
 }
 
-bool ResourceManager::storeDescriptorAt(horizon::core::Storage<ResourceManager::BufferHardwareWrap>::WriteHandle &buffer, uint32_t descriptorIndex)
+bool ResourceManager::storeDescriptorAt(BufferHardwareWrap &buffer, uint32_t descriptorIndex)
 {
     if (!device || device->getLogicalDevice() == VK_NULL_HANDLE)
     {
         return false;
     }
 
+    reserveDescriptorIndex(storageBufferBinding, descriptorIndex, buffer.bindlessIndex);
+
     VkDescriptorBufferInfo bufferInfo{};
-    bufferInfo.buffer = buffer->bufferHandle;
+    bufferInfo.buffer = buffer.bufferHandle;
     bufferInfo.offset = 0;
     bufferInfo.range = VK_WHOLE_SIZE;
 
@@ -1251,53 +1467,6 @@ ResourceManager &ResourceManager::copyBuffer(VkCommandBuffer &commandBuffer,
         vkCmdCopyBuffer(commandBuffer, srcBuffer.bufferHandle, dstBuffer.bufferHandle, 1, &copyRegion);
     }
 
-    return *this;
-}
-
-ResourceManager &ResourceManager::copyImage(VkCommandBuffer &commandBuffer,
-                                            ImageHardwareWrap &source,
-                                            ImageHardwareWrap &destination,
-                                            uint32_t srcLayer,
-                                            uint32_t dstLayer,
-                                            uint32_t srcMip,
-                                            uint32_t dstMip)
-{
-    if (source.imageFormat == destination.imageFormat &&
-        srcLayer < source.arrayLayers &&
-        dstLayer < destination.arrayLayers &&
-        srcMip < source.mipLevels &&
-        dstMip < destination.mipLevels)
-    {
-        const uint32_t srcWidth = std::max(1u, source.imageSize.x >> srcMip);
-        const uint32_t srcHeight = std::max(1u, source.imageSize.y >> srcMip);
-        const uint32_t dstWidth = std::max(1u, destination.imageSize.x >> dstMip);
-        const uint32_t dstHeight = std::max(1u, destination.imageSize.y >> dstMip);
-    
-        VkImageCopy copyRegion{};
-        copyRegion.srcSubresource.aspectMask = source.aspectMask;
-        //copyRegion.srcSubresource.layerCount = source.arrayLayers;
-        copyRegion.srcSubresource.mipLevel = srcMip;
-        copyRegion.srcSubresource.baseArrayLayer = srcLayer;
-        copyRegion.srcSubresource.layerCount = 1;
-        copyRegion.dstSubresource.aspectMask = destination.aspectMask;
-        //copyRegion.dstSubresource.layerCount = destination.arrayLayers;
-        //copyRegion.extent.width = std::min(source.imageSize.x, destination.imageSize.x);
-        //copyRegion.extent.height = std::min(source.imageSize.y, destination.imageSize.y);
-        copyRegion.dstSubresource.mipLevel = dstMip;
-        copyRegion.dstSubresource.baseArrayLayer = dstLayer;
-        copyRegion.dstSubresource.layerCount = 1;
-        copyRegion.extent.width = std::min(srcWidth, dstWidth);
-        copyRegion.extent.height = std::min(srcHeight, dstHeight);
-        copyRegion.extent.depth = 1;
-
-        vkCmdCopyImage(commandBuffer,
-                       source.imageHandle,
-                       source.imageLayout,
-                       destination.imageHandle,
-                       destination.imageLayout,
-                       1,
-                       &copyRegion);
-    }
     return *this;
 }
 
@@ -1354,8 +1523,8 @@ ResourceManager &ResourceManager::copyBufferToImage(VkCommandBuffer &commandBuff
     region.bufferRowLength = 0;
     region.bufferImageHeight = 0;
     region.imageSubresource.aspectMask = image.aspectMask;
-    region.imageSubresource.mipLevel = mipLevel; // 指定 mip level
-    region.imageSubresource.baseArrayLayer = 0;
+    region.imageSubresource.mipLevel = image.baseMipLevel + mipLevel;
+    region.imageSubresource.baseArrayLayer = image.baseArrayLayer;
     region.imageSubresource.layerCount = layerCount;
     region.imageOffset = {0, 0, 0};
     region.imageExtent = {mipWidth, mipHeight, 1};
@@ -1395,86 +1564,44 @@ ResourceManager &ResourceManager::copyImageToBuffer(VkCommandBuffer &commandBuff
     return *this;
 }
 
-ResourceManager &ResourceManager::blitImage(VkCommandBuffer &commandBuffer,
-                                            ImageHardwareWrap &srcImage,
-                                            ImageHardwareWrap &dstImage)
-{
-    VkImageBlit blitRegion{};
-    blitRegion.srcSubresource.aspectMask = srcImage.aspectMask;
-    blitRegion.srcSubresource.layerCount = 1;
-    blitRegion.srcOffsets[1] = {static_cast<int32_t>(srcImage.imageSize.x),
-                                static_cast<int32_t>(srcImage.imageSize.y), 1};
-    blitRegion.dstSubresource.aspectMask = dstImage.aspectMask;
-    blitRegion.dstSubresource.layerCount = 1;
-    blitRegion.dstOffsets[1] = {static_cast<int32_t>(dstImage.imageSize.x),
-                                static_cast<int32_t>(dstImage.imageSize.y), 1};
-
-    vkCmdBlitImage(commandBuffer,
-                   srcImage.imageHandle,
-                   srcImage.imageLayout,
-                   dstImage.imageHandle,
-                   dstImage.imageLayout,
-                   1,
-                   &blitRegion,
-                   VK_FILTER_LINEAR);
-
-    return *this;
-}
-
 void ResourceManager::copyBufferToHost(BufferHardwareWrap &buffer, void *cpuData, uint64_t size)
 {
     if (buffer.bufferAllocInfo.pMappedData != nullptr)
     {
+        coronaHardwareCheck(vmaInvalidateAllocation(vmaAllocator, buffer.bufferAlloc, 0, size));
         std::memcpy(cpuData, buffer.bufferAllocInfo.pMappedData, size);
     }
 }
 
 // Todo: 有待优化
-void ResourceManager::transitionImageLayout(VkCommandBuffer &commandBuffer,
-                                            ImageHardwareWrap &image,
-                                            VkImageLayout newLayout,
-                                            VkPipelineStageFlags2 dstStageMask,
-                                            VkAccessFlags2 dstAccessMask)
+void ResourceManager::transitionImageLayout(VkCommandBuffer& commandBuffer,
+    ImageHardwareWrap& image, VkImageLayout newLayout,
+    VkPipelineStageFlags2 dstStageMask, VkAccessFlags2 dstAccessMask)
 {
-    std::vector<VkMemoryBarrier2> memoryBarriers;
-    std::vector<VkBufferMemoryBarrier2> bufferBarriers;
-    std::vector<VkImageMemoryBarrier2> imageBarriers;
-
-    VkImageMemoryBarrier2 imageBarrier;
-    imageBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    imageBarrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    imageBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    imageBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    imageBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    imageBarrier.image = image.imageHandle;
-    imageBarrier.dstStageMask = dstStageMask;
-    imageBarrier.dstAccessMask = dstAccessMask;
-    imageBarrier.oldLayout = image.imageLayout;
-    imageBarrier.newLayout = newLayout;
-    imageBarrier.subresourceRange.aspectMask = image.aspectMask;
-    imageBarrier.subresourceRange.baseMipLevel = 0;
-    //imageBarrier.subresourceRange.levelCount = 1;
-    imageBarrier.subresourceRange.levelCount = std::max(1u, image.mipLevels);
-    imageBarrier.subresourceRange.baseArrayLayer = 0;
-    //imageBarrier.subresourceRange.layerCount = 1;
-    imageBarrier.subresourceRange.layerCount = std::max(1u, image.arrayLayers);
-    imageBarrier.pNext = nullptr;
-
-    image.imageLayout = imageBarrier.newLayout;
-
-    imageBarriers.push_back(imageBarrier);
-
-    VkDependencyInfo dependencyInfo{};
-    dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dependencyInfo.memoryBarrierCount = static_cast<uint32_t>(memoryBarriers.size());
-    dependencyInfo.pMemoryBarriers = memoryBarriers.data();
-    dependencyInfo.bufferMemoryBarrierCount = static_cast<uint32_t>(bufferBarriers.size());
-    dependencyInfo.pBufferMemoryBarriers = bufferBarriers.data();
-    dependencyInfo.imageMemoryBarrierCount = static_cast<uint32_t>(imageBarriers.size());
-    dependencyInfo.pImageMemoryBarriers = imageBarriers.data();
-    dependencyInfo.pNext = nullptr;
-
-    vkCmdPipelineBarrier2(commandBuffer, &dependencyInfo);
+    std::vector<VkImageMemoryBarrier2> barriers;
+    const auto range = imageViewRange(image);
+    for (uint32_t layer = range.baseArrayLayer; layer < range.baseArrayLayer + range.layerCount; ++layer)
+        for (uint32_t mip = range.baseMipLevel; mip < range.baseMipLevel + range.levelCount; ++mip)
+        {
+            VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            barrier.dstStageMask = dstStageMask;
+            barrier.dstAccessMask = dstAccessMask;
+            barrier.oldLayout = imageSubresourceLayout(image, mip, layer);
+            if (barrier.oldLayout == newLayout) continue;
+            barrier.newLayout = newLayout;
+            barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = image.imageHandle;
+            barrier.subresourceRange = {range.aspectMask, mip, 1, layer, 1};
+            barriers.push_back(barrier);
+        }
+    setImageSubresourceLayout(image, range, newLayout);
+    if (barriers.empty()) return;
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+    dependency.pImageMemoryBarriers = barriers.data();
+    vkCmdPipelineBarrier2(commandBuffer, &dependency);
 }
 
 VkShaderModule ResourceManager::createShaderModule(const std::vector<uint32_t> &code)
@@ -1488,4 +1615,15 @@ VkShaderModule ResourceManager::createShaderModule(const std::vector<uint32_t> &
     coronaHardwareCheck(vkCreateShaderModule(device->getLogicalDevice(), &createInfo, nullptr, &shaderModule));
 
     return shaderModule;
+}
+
+void ResourceManager::writeMapped(BufferHardwareWrap& buffer, const void* data, size_t bytes)
+{
+    std::memcpy(buffer.bufferAllocInfo.pMappedData, data, bytes);
+    flushMapped(buffer, bytes);
+}
+
+void ResourceManager::flushMapped(BufferHardwareWrap& buffer, size_t bytes)
+{
+    if (buffer.bufferAlloc) coronaHardwareCheck(vmaFlushAllocation(vmaAllocator, buffer.bufferAlloc, 0, bytes));
 }

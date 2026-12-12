@@ -174,6 +174,7 @@ public:
     [[nodiscard]] bool has_ray_query() const noexcept { return enabled_trace_features_.ray_query; }
     [[nodiscard]] bool has_ray_tracing_pipeline() const noexcept { return enabled_trace_features_.ray_tracing_pipeline; }
     [[nodiscard]] bool has_primitive_culling() const noexcept { return enabled_trace_features_.primitive_culling; }
+    [[nodiscard]] bool uses_software_trace() const noexcept { return !has_ray_query() && !has_ray_tracing_pipeline(); }
     [[nodiscard]] VkPipelineStageFlags shader_stages() const noexcept {
         return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                (has_ray_tracing_pipeline() ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0u);
@@ -224,11 +225,12 @@ public:
     [[nodiscard]] VkImageAllocation &get_vk_image(handle_ty handle) noexcept;
 
     // ── Device::Impl interface ───────────────────────────────────────────────
+    [[nodiscard]] bool supports_ray_queries() const noexcept override { return has_ray_query(); }
     [[nodiscard]] bool supports_buffer_export() const noexcept override { return has_external_memory_; }
     [[nodiscard]] bool supports_bc7_textures() const noexcept override { return has_bc7_; }
-    [[nodiscard]] bool supports_raytracing() const noexcept override { return has_ray_query() || has_ray_tracing_pipeline(); }
+    [[nodiscard]] bool supports_raytracing() const noexcept override { return true; }
     [[nodiscard]] TraceCapabilities trace_capabilities() const noexcept override {
-        return enabled_trace_features_.trace_capabilities();
+        return {has_ray_query(), has_ray_tracing_pipeline(), uses_software_trace()};
     }
     [[nodiscard]] bool supports_int64_atomics() const noexcept override { return has_int64_atomics_; }
     [[nodiscard]] bool supports_native_float32_fma() const noexcept override { return native_float32_fma_enabled_; }

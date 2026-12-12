@@ -93,6 +93,14 @@ void VkMesh::init_build_input() noexcept {
 }
 
 void VkMesh::build_bvh(const BLASBuildCommand *cmd) noexcept {
+    if (device_->uses_software_trace()) {
+        // Other streams may still traverse this mesh through an Accel. Retire
+        // their submitted reads before releasing the old device-address buffers.
+        device_->synchronize_streams();
+        clear();
+        build_software_bvh();
+        return;
+    }
     OC_ERROR_IF(!device_->has_acceleration_structure(), "Vulkan acceleration structures are unavailable");
     clear();
     init_build_input();

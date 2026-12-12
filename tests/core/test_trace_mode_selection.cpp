@@ -11,6 +11,7 @@ using enum TraceModeSelectionError;
 constexpr TraceModeSelection compute{ShaderExecutionMode::Compute, None};
 constexpr TraceModeSelection query{ShaderExecutionMode::ComputeRayQuery, None};
 constexpr TraceModeSelection pipeline{ShaderExecutionMode::RayTracingPipeline, None};
+constexpr TraceModeSelection software{ShaderExecutionMode::ComputeSoftwareTrace, None};
 constexpr TraceModeSelection no_path{ShaderExecutionMode::Compute, NoSupportedPath};
 constexpr TraceModeSelection no_query{ShaderExecutionMode::Compute, RayQueryUnavailable};
 constexpr TraceModeSelection no_pipeline{ShaderExecutionMode::Compute, PipelineUnavailable};
@@ -20,6 +21,7 @@ constexpr TraceCapabilities neither{};
 constexpr TraceCapabilities query_only{true, false};
 constexpr TraceCapabilities pipeline_only{false, true};
 constexpr TraceCapabilities both{true, true};
+constexpr TraceCapabilities software_only{false, false, true};
 
 struct TestCase {
     bool uses_trace;
@@ -44,6 +46,11 @@ constexpr TestCase cases[] = {
     {true, false, query_only, {query, query, incompatible}},
     {true, false, pipeline_only, {incompatible, no_query, incompatible}},
     {true, false, both, {query, query, incompatible}},
+    {false, false, software_only, {compute, compute, compute}},
+    {true, true, software_only, {software, no_query, no_pipeline}},
+    {true, false, software_only, {software, no_query, incompatible}},
+    {true, true, {true, true, true}, {query, query, pipeline}},
+    {true, true, {false, true, true}, {pipeline, no_query, pipeline}},
 };
 
 static_assert(ShaderCompileOptions{}.trace_mode == TraceMode::Auto);

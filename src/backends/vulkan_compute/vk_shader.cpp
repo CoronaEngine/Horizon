@@ -174,7 +174,9 @@ void VkComputeShader::record_dispatch(VkCommandBuffer cb, uint3 dim, uint8_t *pc
     // ray tracing launches exactly dispatch_dim rays and ignores compute launch
     // configuration. Ray queries run in a compute pipeline here, so derive
     // enough groups to cover that same raygen domain even for a configured grid.
-    if (execution_mode() == ShaderExecutionMode::ComputeRayQuery || function_.is_raytracing_kernel() || !grid.x || !grid.y || !grid.z)
+    if (execution_mode() == ShaderExecutionMode::ComputeRayQuery ||
+        execution_mode() == ShaderExecutionMode::ComputeSoftwareTrace ||
+        function_.is_raytracing_kernel() || !grid.x || !grid.y || !grid.z)
         grid = make_uint3(dim.x / wgs.x + uint(dim.x % wgs.x != 0u),
                           dim.y / wgs.y + uint(dim.y % wgs.y != 0u),
                           dim.z / wgs.z + uint(dim.z % wgs.z != 0u));

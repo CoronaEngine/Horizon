@@ -133,11 +133,13 @@ void VulkanComputeDevice::init_logical_device() noexcept {
             return strcmp(e.extensionName, name) == 0;
         });
     };
+    const char *software_trace = std::getenv("OC_VULKAN_SOFTWARE_TRACE");
+    const bool force_software = software_trace && strcmp(software_trace, "1") == 0;
     const VulkanTraceExtensions trace_extensions{
-        .acceleration_structure = supports(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME),
-        .ray_query = supports(VK_KHR_RAY_QUERY_EXTENSION_NAME),
-        .ray_tracing_pipeline = supports(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME),
-        .deferred_host_operations = supports(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME),
+        .acceleration_structure = !force_software && supports(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME),
+        .ray_query = !force_software && supports(VK_KHR_RAY_QUERY_EXTENSION_NAME),
+        .ray_tracing_pipeline = !force_software && supports(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME),
+        .deferred_host_operations = !force_software && supports(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME),
     };
     if (const char *path = std::getenv("REBLUR_GPU_PIPELINE_STATS"); path && *path) {
         pipeline_statistics_path_ = path;
@@ -178,9 +180,16 @@ void VulkanComputeDevice::init_logical_device() noexcept {
     const bool shader_fma_extension = supports(VK_KHR_SHADER_FMA_EXTENSION_NAME);
     VkPhysicalDeviceShaderFmaFeaturesKHR shader_fma{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
     if (shader_fma_extension) prepend_feature(shader_fma);
+#if defined(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)
+    // Portability drivers advertise a reduced feature set that has to be queried
+    // and chained explicitly. Khronos deprecated the Portability Initiative and
+    // newer Vulkan-Headers releases no longer define this extension.
     const bool portability_device = supports(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
     VkPhysicalDevicePortabilitySubsetFeaturesKHR portability{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
     if (portability_device) prepend_feature(portability);
+#else
+    constexpr bool portability_device = false;
+#endif
     if (trace_extensions.acceleration_structure) prepend_feature(accel);
     if (trace_extensions.ray_query) prepend_feature(query);
     if (trace_extensions.ray_tracing_pipeline) prepend_feature(rt_pipeline);
@@ -258,12 +267,14 @@ void VulkanComputeDevice::init_logical_device() noexcept {
         prepend_feature(rt_pipeline);
     }
 
+#if defined(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)
     if (portability_device) {
         exts.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
         has_image_view_swizzle_ = portability.imageViewFormatSwizzle != VK_FALSE;
         portability = {.sType = portability.sType, .imageViewFormatSwizzle = portability.imageViewFormatSwizzle};
         prepend_feature(portability);
     }
+#endif
     if (has_pipeline_statistics_)
         exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
 #ifdef _WIN32
@@ -976,7 +987,6 @@ void VulkanComputeDevice::destroy_shader(handle_ty handle) noexcept {
 }
 
 handle_ty VulkanComputeDevice::create_accel(AccelUsageTag usage_tag) noexcept {
-    OC_ERROR_IF(!has_acceleration_structure(), "Vulkan acceleration structures are unavailable");
     auto *accel = new VkAccel(this, usage_tag);
     return reinterpret_cast<handle_ty>(accel);
 }
