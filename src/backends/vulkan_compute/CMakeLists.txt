@@ -2,8 +2,10 @@ file(GLOB_RECURSE HEADER_FILES CONFIGURE_DEPENDS "*.h")
 file(GLOB_RECURSE SOURCE_FILES CONFIGURE_DEPENDS "*.cpp")
 
 ocarina_add_backend(vulkan-compute SOURCES ${HEADER_FILES} ${SOURCE_FILES})
+find_package(tinybvh 1.9.2 CONFIG REQUIRED)
 
 target_link_libraries(ocarina-backend-vulkan-compute PRIVATE
+    tinybvh::tinybvh
     Vulkan::Loader
     slang::slang
     vulkan-memory-allocator::vulkan-memory-allocator

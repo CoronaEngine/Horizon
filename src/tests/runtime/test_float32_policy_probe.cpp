@@ -90,8 +90,8 @@ bool hyperbolic_stability(Device &device) {
         make_float2(0.125f, 0.125f), make_float2(-0.125f, -0.125f),
         make_float2(0.5f, 0.5f), make_float2(-0.5f, -0.5f),
         make_float2(1e19f, 1.f), make_float2(-1e19f, -1.f),
-        make_float2(std::numeric_limits<float>::max(), 1.1f),
-        make_float2(-std::numeric_limits<float>::max(), -1.1f)};
+        make_float2(std::numeric_limits<float>::max(), 0x1.fffffep-1f),
+        make_float2(-std::numeric_limits<float>::max(), -0x1.fffffep-1f)};
     auto source = device.create_buffer<float2>(input.size());
     static constexpr uint rows = 9u;
     auto output = device.create_buffer<float4>(input.size() * rows);
@@ -104,12 +104,15 @@ bool hyperbolic_stability(Device &device) {
         out.write(i * rows + 1u, ocarina::asinh(arguments));
         out.write(i * rows + 2u, ocarina::acosh(abs(arguments) + 1.f));
         out.write(i * rows + 3u, ocarina::tanh(arguments));
-        out.write(i * rows + 4u, ocarina::atanh(arguments));
+        // Keep atanh in its domain while the other functions exercise large inputs.
+        Float4 atanh_arguments = make_float4(v.y, -v.y, v.y * 0.5f, -v.y * 0.5f);
+        out.write(i * rows + 4u, ocarina::atanh(atanh_arguments));
         Float2x2 matrix = make_float2x2(v.x, -v.x, v.y, -v.y);
         auto matrix_asinh = ocarina::asinh(matrix);
         auto matrix_acosh = ocarina::acosh(abs(matrix) + make_float2x2(1.f, 1.f, 1.f, 1.f));
         auto matrix_tanh = ocarina::tanh(matrix);
-        auto matrix_atanh = ocarina::atanh(matrix);
+        auto matrix_atanh = ocarina::atanh(make_float2x2(atanh_arguments.x, atanh_arguments.y,
+                                                      atanh_arguments.z, atanh_arguments.w));
         out.write(i * rows + 5u, make_float4(matrix_asinh[0u], matrix_asinh[1u]));
         out.write(i * rows + 6u, make_float4(matrix_acosh[0u], matrix_acosh[1u]));
         out.write(i * rows + 7u, make_float4(matrix_tanh[0u], matrix_tanh[1u]));
@@ -130,16 +133,17 @@ bool hyperbolic_stability(Device &device) {
         passed &= check_double_reference(actual[i * rows].z, std::tanh(double(input[i].x)), "tanh", input[i].x);
         passed &= check_double_reference(actual[i * rows].w, std::atanh(double(input[i].y)), "atanh", input[i].y);
         const float4 arguments = make_float4(input[i].x, -input[i].x, input[i].y, -input[i].y);
+        const float4 atanh_arguments = make_float4(input[i].y, -input[i].y, input[i].y * 0.5f, -input[i].y * 0.5f);
         for (uint c = 0u; c < 4u; ++c) {
-            const float x = arguments[c], acosh_x = std::abs(x) + 1.f;
+            const float x = arguments[c], acosh_x = std::abs(x) + 1.f, atanh_x = atanh_arguments[c];
             passed &= check_double_reference(actual[i * rows + 1u][c], std::asinh(double(x)), "asinh-vector", x);
             passed &= check_double_reference(actual[i * rows + 2u][c], std::acosh(double(acosh_x)), "acosh-vector", acosh_x);
             passed &= check_double_reference(actual[i * rows + 3u][c], std::tanh(double(x)), "tanh-vector", x);
-            passed &= check_double_reference(actual[i * rows + 4u][c], std::atanh(double(x)), "atanh-vector", x);
+            passed &= check_double_reference(actual[i * rows + 4u][c], std::atanh(double(atanh_x)), "atanh-vector", atanh_x);
             passed &= check_double_reference(actual[i * rows + 5u][c], std::asinh(double(x)), "asinh-matrix", x);
             passed &= check_double_reference(actual[i * rows + 6u][c], std::acosh(double(acosh_x)), "acosh-matrix", acosh_x);
             passed &= check_double_reference(actual[i * rows + 7u][c], std::tanh(double(x)), "tanh-matrix", x);
-            passed &= check_double_reference(actual[i * rows + 8u][c], std::atanh(double(x)), "atanh-matrix", x);
+            passed &= check_double_reference(actual[i * rows + 8u][c], std::atanh(double(atanh_x)), "atanh-matrix", atanh_x);
         }
     }
     return passed;

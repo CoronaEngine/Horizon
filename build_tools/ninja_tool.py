@@ -1,4 +1,10 @@
-"""Reuse a working Ninja or install it into the current Conda environment."""
+"""Locate a working Ninja, installing it from PyPI into the project environment.
+
+Ninja is the only build tool that ships as a self-contained wheel, so it belongs
+with Conan in ``build_tools/requirements-build.txt`` rather than being a system
+prerequisite. A machine that already has Ninja on PATH (or a build directory that
+cached one) is still accepted, so existing checkouts keep working.
+"""
 
 import os
 from pathlib import Path
@@ -7,7 +13,7 @@ import shutil
 import subprocess
 import sys
 
-from build_tools.conda_environment import conda_environment_lock, find_conda
+from build_tools.file_lock import file_lock
 
 
 def probe_ninja(executable: str | Path) -> bool:
@@ -21,13 +27,21 @@ def probe_ninja(executable: str | Path) -> bool:
         return False
 
 
+def _environment_ninja(prefix: Path) -> Path:
+    """Where pip installs the Ninja wheel inside an environment."""
+    if os.name == "nt":
+        return prefix / "Scripts" / "ninja.exe"
+    return prefix / "bin" / "ninja"
+
+
 def find_ninja(prefix: Path, *, cached: str | None = None, environment_only: bool = False) -> Path | None:
     candidates = []
     if not environment_only:
         for value in (cached, shutil.which("ninja")):
             if value:
                 candidates.append(Path(shutil.which(value) or value))
-    candidates.append(prefix / ("Library/bin/ninja.exe" if os.name == "nt" else "bin/ninja"))
+    candidates.append(_environment_ninja(prefix))
+
     for candidate in dict.fromkeys(candidates):
         if candidate.is_file() and probe_ninja(candidate):
             return candidate.resolve()
@@ -46,26 +60,26 @@ def ensure_ninja(cached: str | None = None) -> Path:
     executable = find_ninja(prefix, cached=cached)
     if executable is not None:
         return _use_ninja(executable)
-    if not (prefix / "conda-meta").is_dir():
-        raise RuntimeError(
-            "Ninja is unavailable and this Python is not in a Conda environment. "
-            "Run CMake configure or use conda run -n horizon-dev python build_tools/dev.py."
-        )
-    with conda_environment_lock(prefix):
+
+    # Installing from PyPI is safe to serialize per environment: the same
+    # environment may be shared by several presets configuring at once.
+    with file_lock(prefix / "horizon-tools.lock"):
         executable = find_ninja(prefix, cached=cached)
         if executable is None:
-            command = [
-                find_conda(prefix), "install", "--yes", "--prefix", str(prefix),
-                "--override-channels", "--channel", "conda-forge", "--freeze-installed", "ninja",
-            ]
-            if any((prefix / "conda-meta").glob("ninja-[0-9]*.json")):
-                command.append("--force-reinstall")
-            print(f"[Ninja] Installing Ninja into {prefix}", file=sys.stderr, flush=True)
+            print(f"[Ninja] Installing Ninja into {prefix} from PyPI", file=sys.stderr, flush=True)
             try:
-                subprocess.run(command, stdout=sys.stderr, check=True)
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install",
+                     "--disable-pip-version-check", "--quiet", "ninja>=1.11"],
+                    stdout=sys.stderr, check=True,
+                )
             except subprocess.CalledProcessError as error:
-                raise RuntimeError(f"Automatic Ninja installation failed (exit code {error.returncode})") from error
+                raise RuntimeError(
+                    f"Installing Ninja into {prefix} failed (exit code {error.returncode}). "
+                    "Install it manually with: "
+                    f"{sys.executable} -m pip install ninja"
+                ) from error
             executable = find_ninja(prefix, environment_only=True)
             if executable is None:
-                raise RuntimeError(f"Conda finished, but Ninja is not usable in {prefix}")
+                raise RuntimeError(f"pip finished, but Ninja is not usable in {prefix}")
         return _use_ninja(executable)

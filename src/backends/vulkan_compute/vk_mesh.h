@@ -27,9 +27,13 @@ private:
     VkBufferAllocation          blas_buf_{};
     VkDeviceAddress             blas_address_{0};
     VkBufferAllocation          packed_indices_{};
+    float3 software_min_{};
+    float3 software_max_{};
+    uint64_t software_revision_{};
 
     VkAccelerationStructureGeometryKHR            geom_{};
     VkAccelerationStructureBuildGeometryInfoKHR   build_info_{};
+    void build_software_bvh() noexcept;
 
 public:
     VkMesh(VulkanComputeDevice *device, const MeshParams &params)
@@ -44,6 +48,9 @@ public:
     [[nodiscard]] uint vertex_num()       const noexcept override { return params_.vert_num; }
     [[nodiscard]] uint triangle_num()     const noexcept override { return params_.tri_num; }
     [[nodiscard]] AccelGeomTag geom_tag() const noexcept { return params_.geom_tag; }
+    [[nodiscard]] float3 software_min() const noexcept { return software_min_; }
+    [[nodiscard]] float3 software_max() const noexcept { return software_max_; }
+    [[nodiscard]] uint64_t software_revision() const noexcept { return software_revision_; }
 };
 
 }// namespace ocarina

@@ -1,4 +1,4 @@
-#include "../../src/hardware_wrapper_vulkan/display/PresentTiming.h"
+#include "../../src/HardwareWrapperVulkan/DisplayVulkan/PresentTiming.h"
 
 #include <cmath>
 #include <stdexcept>

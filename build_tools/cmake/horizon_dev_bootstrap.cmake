@@ -1,12 +1,98 @@
+# horizon_probe_python(<exe> <out_version> <out_ok>)
+# Reports "major.minor" and whether it satisfies the >=3.11 floor and runs at all.
+function(horizon_probe_python PYTHON OUT_VERSION OUT_OK)
+    set(${OUT_VERSION} "" PARENT_SCOPE)
+    set(${OUT_OK} FALSE PARENT_SCOPE)
+    if(NOT EXISTS "${PYTHON}")
+        return()
+    endif()
+    # TIMEOUT matters: the Microsoft Store "python3" alias is a stub that pops a
+    # dialog instead of running, and configure must not hang on it.
+    execute_process(
+        COMMAND "${PYTHON}" -c "import sys; print('%d.%d' % sys.version_info[:2])"
+        OUTPUT_VARIABLE _version
+        RESULT_VARIABLE _result
+        ERROR_QUIET
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        TIMEOUT 20
+    )
+    if(NOT _result EQUAL 0)
+        return()
+    endif()
+    set(${OUT_VERSION} "${_version}" PARENT_SCOPE)
+    if(NOT _version VERSION_LESS "3.11")
+        set(${OUT_OK} TRUE PARENT_SCOPE)
+    endif()
+endfunction()
+
+# horizon_find_base_python(<out_var>)
+# Finds the interpreter a new virtual environment is created from.
+function(horizon_find_base_python OUT_VAR)
+    if(DEFINED HORIZON_PYTHON AND NOT "${HORIZON_PYTHON}" STREQUAL "")
+        set(_candidates "${HORIZON_PYTHON}")
+    else()
+        set(_candidates)
+        if(WIN32)
+            # Prefer the platform launcher, which knows where each version lives.
+            find_program(_horizon_py_launcher NAMES py NO_CACHE)
+            if(_horizon_py_launcher)
+                foreach(_minor IN ITEMS 13 12 11)
+                    execute_process(
+                        COMMAND "${_horizon_py_launcher}" "-3.${_minor}"
+                                -c "import sys; print(sys.executable)"
+                        OUTPUT_VARIABLE _resolved
+                        RESULT_VARIABLE _result
+                        ERROR_QUIET
+                        OUTPUT_STRIP_TRAILING_WHITESPACE
+                        TIMEOUT 20
+                    )
+                    if(_result EQUAL 0 AND EXISTS "${_resolved}")
+                        list(APPEND _candidates "${_resolved}")
+                    endif()
+                endforeach()
+            endif()
+        endif()
+        list(APPEND _candidates "python3.13" "python3.12" "python3.11" "python3" "python")
+    endif()
+
+    set(_tried)
+    foreach(_candidate IN LISTS _candidates)
+        set(_executable "")
+        if(IS_ABSOLUTE "${_candidate}")
+            if(EXISTS "${_candidate}")
+                set(_executable "${_candidate}")
+            endif()
+        else()
+            find_program(_found_python NAMES "${_candidate}" NO_CACHE)
+            if(_found_python)
+                set(_executable "${_found_python}")
+            endif()
+        endif()
+        if(_executable STREQUAL "")
+            continue()
+        endif()
+
+        horizon_probe_python("${_executable}" _version _ok)
+        list(APPEND _tried "${_executable} (${_version})")
+        if(_ok)
+            set(${OUT_VAR} "${_executable}" PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
+
+    message(FATAL_ERROR
+        "No CPython 3.11 or newer interpreter was found for the Horizon development environment.\n"
+        "  Candidates tried: ${_tried}\n"
+        "  Install Python 3.11+ and put it on PATH, or configure with "
+        "-DHORIZON_PYTHON=<path to python>.")
+endfunction()
+
 function(horizon_dev_bootstrap)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${HORIZON_BUILD_TOOLS_DIR}/git_tool.py"
         "${HORIZON_BUILD_TOOLS_DIR}/ninja_tool.py"
-        "${HORIZON_BUILD_TOOLS_DIR}/conda_environment.py"
-        "${HORIZON_BUILD_TOOLS_DIR}/file_lock.py")
-    if(NOT DEFINED HORIZON_CONDA_ENV OR HORIZON_CONDA_ENV STREQUAL "")
-        set(HORIZON_CONDA_ENV "horizon-dev" CACHE STRING "Conda environment used by Horizon development tools")
-    endif()
+        "${HORIZON_BUILD_TOOLS_DIR}/file_lock.py"
+        "${HORIZON_BUILD_TOOLS_DIR}/requirements-build.txt")
     if(NOT DEFINED HORIZON_DEV_CONFIGURATION OR HORIZON_DEV_CONFIGURATION STREQUAL "")
         set(HORIZON_DEV_CONFIGURATION "RelWithDebInfo" CACHE STRING "Horizon developer configuration")
     endif()
@@ -39,11 +125,6 @@ function(horizon_dev_bootstrap)
         "${CMAKE_CURRENT_SOURCE_DIR}/build/conan/${HORIZON_DEV_TARGET_FAMILY}/${_horizon_configuration_slug}/generators/conan_toolchain.cmake")
     set(_horizon_build_environment
         "${CMAKE_CURRENT_SOURCE_DIR}/build/conan/${HORIZON_DEV_TARGET_FAMILY}/${_horizon_configuration_slug}/generators/dev_build_environment.cmake")
-    # Keep the optional window test's Conan dependencies during IDE reconfigure.
-    set(_horizon_bootstrap_targets)
-    if(HORIZON_BUILD_BASELINE_WINDOW_TEST)
-        list(APPEND _horizon_bootstrap_targets horizon-test-baseline-window)
-    endif()
     # An IDE preset can enable additional features without changing its family
     # or build directory. Preserve their Conan dependencies on every reload.
     set(_horizon_bootstrap_options)
@@ -57,104 +138,103 @@ function(horizon_dev_bootstrap)
         list(APPEND _horizon_bootstrap_options --with-tests)
     endif()
 
-    # IDEs may start without an activated Python environment. Reuse the
-    # project's development venv before falling back to Conda provisioning.
+    # The toolchain lives in a project virtual environment. HORIZON_VENV moves it
+    # out of the checkout for hosts that confine executables to the directory they
+    # start from: such a Python could not write pip's or Conan's caches. The
+    # environment variable is read so an IDE or shell can point at it without
+    # editing tracked files; -D still wins.
+    if((NOT DEFINED HORIZON_VENV OR HORIZON_VENV STREQUAL "")
+       AND DEFINED ENV{HORIZON_VENV} AND NOT "$ENV{HORIZON_VENV}" STREQUAL "")
+        set(HORIZON_VENV "$ENV{HORIZON_VENV}" CACHE PATH "Horizon virtual environment")
+    endif()
+    if(NOT DEFINED HORIZON_VENV OR HORIZON_VENV STREQUAL "")
+        set(HORIZON_VENV "${CMAKE_CURRENT_SOURCE_DIR}/.venv" CACHE PATH "Horizon virtual environment")
+    endif()
+    get_filename_component(_horizon_venv "${HORIZON_VENV}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+
     if(WIN32)
-        set(_horizon_python "${CMAKE_CURRENT_SOURCE_DIR}/.venv/Scripts/python.exe")
+        set(_horizon_python "${_horizon_venv}/Scripts/python.exe")
+        set(_horizon_scripts "${_horizon_venv}/Scripts")
+        set(_horizon_exe ".exe")
     else()
-        set(_horizon_python "${CMAKE_CURRENT_SOURCE_DIR}/.venv/bin/python")
-    endif()
-    set(_horizon_venv_bootstrapped FALSE)
-    if(NOT DEFINED ENV{HORIZON_DEV_BOOTSTRAP_ACTIVE} AND EXISTS "${_horizon_python}")
-        get_filename_component(_horizon_python_dir "${_horizon_python}" DIRECTORY)
-        message(STATUS "Running Horizon dependency bootstrap with the project .venv")
-        execute_process(
-            COMMAND "${CMAKE_COMMAND}" -E env
-                    --modify "PATH=path_list_prepend:${_horizon_python_dir}"
-                    "${_horizon_python}" "${HORIZON_BUILD_TOOLS_DIR}/dev.py" _bootstrap ${_horizon_bootstrap_targets}
-                    --configuration "${HORIZON_DEV_CONFIGURATION}"
-                    --target-family "${HORIZON_DEV_TARGET_FAMILY}"
-                    ${_horizon_bootstrap_options}
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-            RESULT_VARIABLE _horizon_bootstrap_result
-            COMMAND_ECHO STDOUT
-        )
-        if(NOT _horizon_bootstrap_result EQUAL 0)
-            message(FATAL_ERROR
-                "Horizon .venv dependency bootstrap failed (exit code ${_horizon_bootstrap_result}). "
-                "Ensure .venv contains Python >=3.11 and Conan >=2.28,<3.")
-        endif()
-        set(_horizon_venv_bootstrapped TRUE)
+        set(_horizon_python "${_horizon_venv}/bin/python")
+        set(_horizon_scripts "${_horizon_venv}/bin")
+        set(_horizon_exe "")
     endif()
 
-    if(NOT DEFINED ENV{HORIZON_DEV_BOOTSTRAP_ACTIVE} AND NOT _horizon_venv_bootstrapped)
-        # Search for conda in multiple locations:
-        # - conda.exe in Scripts/ (works in Git Bash)
-        # - conda.bat in condabin/ (works in cmd/PowerShell)
-        # - conda in PATH (Unix-like systems)
-        find_program(_horizon_conda
-            NAMES conda.exe conda.bat conda
-            PATHS
-                "$ENV{CONDA_PREFIX}/Scripts"
-                "$ENV{CONDA_PREFIX}/condabin"
-                "$ENV{USERPROFILE}/miniforge3/Scripts"
-                "$ENV{USERPROFILE}/miniforge3/condabin"
-                "$ENV{USERPROFILE}/miniconda3/Scripts"
-                "$ENV{USERPROFILE}/miniconda3/condabin"
-                "$ENV{USERPROFILE}/anaconda3/Scripts"
-                "$ENV{USERPROFILE}/anaconda3/condabin"
-                "$ENV{HOME}/miniconda3/Scripts"
-                "$ENV{HOME}/miniconda3/condabin"
-                "$ENV{HOME}/anaconda3/Scripts"
-                "$ENV{HOME}/anaconda3/condabin"
-            DOC "Conda package manager executable"
-            REQUIRED
-        )
-
-        # Check if conda environment exists
-        # Note: conda create --yes will REMOVE and recreate existing environments, so we must check first
-        execute_process(
-            COMMAND "${_horizon_conda}" env list --json
-            OUTPUT_VARIABLE _conda_env_list_json
-            ERROR_QUIET
-        )
-
-        string(JSON _conda_env_count ERROR_VARIABLE _json_error LENGTH "${_conda_env_list_json}" "envs")
-        set(_env_exists FALSE)
-        if(NOT _json_error AND _conda_env_count GREATER 0)
-            math(EXPR _conda_env_last_index "${_conda_env_count} - 1")
-            foreach(_env_index RANGE 0 ${_conda_env_last_index})
-                string(JSON _env_path GET "${_conda_env_list_json}" "envs" ${_env_index})
-                file(TO_CMAKE_PATH "${_env_path}" _env_normalized)
-                get_filename_component(_env_name "${_env_normalized}" NAME)
-                if(_env_name STREQUAL "${HORIZON_CONDA_ENV}")
-                    set(_env_exists TRUE)
-                    break()
-                endif()
-            endforeach()
-        endif()
-
-        if(NOT _env_exists)
-            message(STATUS "Creating conda environment '${HORIZON_CONDA_ENV}' (this may take a few minutes)...")
-            execute_process(
-                COMMAND "${_horizon_conda}" create --yes --name "${HORIZON_CONDA_ENV}"
-                        --override-channels --channel conda-forge
-                        "python>=3.11" "conan>=2.28,<3"
-                RESULT_VARIABLE _horizon_env_create_result
-                COMMAND_ECHO STDOUT
-            )
-            if(NOT _horizon_env_create_result EQUAL 0)
+    if(NOT DEFINED ENV{HORIZON_DEV_BOOTSTRAP_ACTIVE})
+        if(EXISTS "${_horizon_venv}/pyvenv.cfg")
+            horizon_probe_python("${_horizon_python}" _horizon_python_version _horizon_python_ok)
+            if(NOT _horizon_python_ok)
                 message(FATAL_ERROR
-                    "Failed to create conda environment '${HORIZON_CONDA_ENV}' (exit code ${_horizon_env_create_result}).")
+                    "[Horizon] ${_horizon_python} reports '${_horizon_python_version}' but Python 3.11+ is required.\n"
+                    "  Delete ${_horizon_venv} and re-run the configure step.")
             endif()
         else()
-            message(STATUS "Using existing conda environment '${HORIZON_CONDA_ENV}'")
+            horizon_find_base_python(_horizon_base_python)
+            message(STATUS "[Horizon] Creating virtual environment at ${_horizon_venv}")
+            execute_process(
+                COMMAND "${_horizon_base_python}" -m venv "${_horizon_venv}"
+                RESULT_VARIABLE _horizon_create_result
+                ERROR_VARIABLE _horizon_create_error
+            )
+            if(NOT _horizon_create_result EQUAL 0)
+                message(FATAL_ERROR
+                    "[Horizon] Failed to create ${_horizon_venv} (exit ${_horizon_create_result}):\n"
+                    "${_horizon_create_error}")
+            endif()
+            horizon_probe_python("${_horizon_python}" _horizon_python_version _horizon_python_ok)
+            if(NOT _horizon_python_ok)
+                message(FATAL_ERROR
+                    "[Horizon] ${_horizon_python} reports '${_horizon_python_version}' but Python 3.11+ is required.")
+            endif()
         endif()
 
-        message(STATUS "Running Horizon dependency bootstrap...")
+        # Skip pip entirely when the environment is already usable: that keeps an
+        # offline reconfigure working and keeps every IDE reload fast.
+        set(_horizon_need_pip FALSE)
+        if(NOT EXISTS "${_horizon_scripts}/conan${_horizon_exe}"
+           OR NOT EXISTS "${_horizon_scripts}/ninja${_horizon_exe}")
+            set(_horizon_need_pip TRUE)
+        else()
+            execute_process(
+                COMMAND "${_horizon_scripts}/conan${_horizon_exe}" --version
+                OUTPUT_VARIABLE _horizon_conan_line
+                RESULT_VARIABLE _horizon_conan_result
+                ERROR_QUIET
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                TIMEOUT 60
+            )
+            string(REGEX MATCH "([0-9]+\\.[0-9]+(\\.[0-9]+)?)" _horizon_conan_version "${_horizon_conan_line}")
+            if(NOT _horizon_conan_result EQUAL 0
+               OR _horizon_conan_version STREQUAL ""
+               OR _horizon_conan_version VERSION_LESS "2.28")
+                set(_horizon_need_pip TRUE)
+            endif()
+        endif()
+
+        if(_horizon_need_pip)
+            message(STATUS "[Horizon] Installing build requirements into ${_horizon_venv}")
+            execute_process(
+                COMMAND "${_horizon_python}" -m pip install
+                        --disable-pip-version-check --no-input
+                        -r "${HORIZON_BUILD_TOOLS_DIR}/requirements-build.txt"
+                RESULT_VARIABLE _horizon_pip_result
+                ECHO_OUTPUT_VARIABLE
+                ECHO_ERROR_VARIABLE
+            )
+            if(NOT _horizon_pip_result EQUAL 0)
+                message(FATAL_ERROR
+                    "[Horizon] pip install failed (exit ${_horizon_pip_result}).\n"
+                    "  Requirements: ${HORIZON_BUILD_TOOLS_DIR}/requirements-build.txt")
+            endif()
+        endif()
+
+        message(STATUS "Running Horizon dependency bootstrap with the project environment")
         execute_process(
-            COMMAND "${_horizon_conda}" run --name "${HORIZON_CONDA_ENV}" --no-capture-output
-                    python "${HORIZON_BUILD_TOOLS_DIR}/dev.py" _bootstrap ${_horizon_bootstrap_targets}
+            COMMAND "${CMAKE_COMMAND}" -E env
+                    --modify "PATH=path_list_prepend:${_horizon_scripts}"
+                    "${_horizon_python}" "${HORIZON_BUILD_TOOLS_DIR}/dev.py" _bootstrap
                     --configuration "${HORIZON_DEV_CONFIGURATION}"
                     --target-family "${HORIZON_DEV_TARGET_FAMILY}"
                     ${_horizon_bootstrap_options}

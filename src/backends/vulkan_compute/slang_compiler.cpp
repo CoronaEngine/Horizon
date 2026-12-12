@@ -23,7 +23,7 @@ namespace ocarina {
 
 namespace {
 
-constexpr unsigned slang_source_cache_version = 13u;
+constexpr unsigned slang_source_cache_version = 14u;
 
 constexpr uint32_t float_width_mask(uint32_t width) noexcept {
     return width == 16u ? 1u : width == 32u ? 2u : width == 64u ? 4u : 0u;
@@ -293,6 +293,7 @@ const char *mode_label(ShaderExecutionMode mode) noexcept {
         case ShaderExecutionMode::Compute: return "compute";
         case ShaderExecutionMode::ComputeRayQuery: return "query";
         case ShaderExecutionMode::RayTracingPipeline: return "pipeline";
+        case ShaderExecutionMode::ComputeSoftwareTrace: return "software";
     }
     OC_ERROR("Unknown Slang execution mode");
     return "";
@@ -384,7 +385,6 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode) c
                   (float_controls.shaderRoundingModeRTEFloat32 ? 2u : 0u) |
                   (float_controls.shaderRoundingModeRTEFloat64 ? 4u : 0u);
     rounding_independence_ = float_controls.roundingModeIndependence;
-    OC_INFO_FORMAT("Slang FP32 signed-zero/NaN/Inf preservation: {}", preserve_float32_);
 
     // Slang's texture intrinsics carry these standard-library requirements even
     // when they only emit ordinary image operations. Declaring them avoids an
@@ -452,9 +452,10 @@ VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, u
                 "Half fused operations require float32 RTE and signed-zero/NaN/Inf preservation on this device");
     OC_ERROR_IF(body.empty(), "Slang source missing for ", function_name);
     const string source = ocarina::format(
-        "#define OC_RAY_QUERY {}\n#define OC_RAY_PIPELINE {}\n#define OC_PRIMITIVE_CULLING {}\n"
+        "#define OC_RAY_QUERY {}\n#define OC_RAY_PIPELINE {}\n#define OC_PRIMITIVE_CULLING {}\n#define OC_SOFTWARE_TRACE {}\n"
         "#define OC_WORKGROUP_X {}\n#define OC_WORKGROUP_Y {}\n#define OC_WORKGROUP_Z {}\n",
-        int(query), int(native), int(cull), workgroup_size.x, workgroup_size.y, workgroup_size.z) +
+        int(query), int(native), int(cull), int(mode == ShaderExecutionMode::ComputeSoftwareTrace),
+        workgroup_size.x, workgroup_size.y, workgroup_size.z) +
         (use_native_float32_fma ? "#define OC_NATIVE_FLOAT32_FMA 1\n" : "") +
         "#include \"slang_device_resource.slang\"\n#include \"slang_device_math.slang\"\n" + body;
 
@@ -464,6 +465,8 @@ VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, u
     auto key = hash64(source, context.description, string_view(label), slang_source_cache_version,
         RHIContext::read_file(builtin_dir / "slang_device_math.slang"),
         RHIContext::read_file(builtin_dir / "slang_device_resource.slang"),
+        RHIContext::read_file(builtin_dir / "slang_software_bvh.slang"),
+        RHIContext::read_file(builtin_dir / "tinybvh_cwbvh.slang"),
         string_view(global_session_->getBuildTagString()), string_view("spirv_1_5-precise-triangle-payload-v1"),
         preserve_float32_, preserve_float16_, requires_half_rte, rte_widths_, rounding_independence_);
     // The emitted body already includes entry headers. Hash their contents as
@@ -510,9 +513,11 @@ VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, u
             }
             spirv = compile_entry(session, module.get(), stage);
             if (query) normalize_ray_query_extensions(spirv);
-            if (preserve_float32_) set_float_control_mode(spirv, 4466u, 4461u, 2u);
-            if (requires_half_rte)
+            if (requires_half_rte) {
+                // Half fused operations use FP32 arithmetic internally.
+                set_float_control_mode(spirv, 4466u, 4461u, 2u);
                 require_half_fused_rounding(spirv, rte_widths_, rounding_independence_, preserve_float16_);
+            }
             decorate_glsl_fma(spirv);
 #ifdef __APPLE__
             mark_physical_storage_loads_volatile(spirv);

@@ -26,11 +26,13 @@ enum class ShaderExecutionMode {
     Compute,
     ComputeRayQuery,
     RayTracingPipeline,
+    ComputeSoftwareTrace,
 };
 
 struct TraceCapabilities {
     bool ray_query = false;
     bool ray_tracing_pipeline = false;
+    bool software = false;
 };
 
 enum class TraceModeSelectionError {
@@ -65,6 +67,8 @@ struct TraceModeSelection {
     }
     if (request == TraceMode::Auto) {
         if (capabilities.ray_query) return {Mode::ComputeRayQuery, Error::None};
+        if (!capabilities.ray_tracing_pipeline && capabilities.software)
+            return {Mode::ComputeSoftwareTrace, Error::None};
         if (!capabilities.ray_tracing_pipeline) return {Mode::Compute, Error::NoSupportedPath};
     }
     if (!native_compatible) return {Mode::Compute, Error::NativeIncompatible};

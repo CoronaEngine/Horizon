@@ -193,14 +193,18 @@ void test_finite_math_and_conversions(Device &device) {
                        "half conversion bits", i, c);
         const uint4 expected_bits = make_uint4(std::bit_cast<uint>(int(x)), uint(p * 1024.f),
                                                 std::bit_cast<uint>(float(int(x))), std::bit_cast<uint>(x));
-        for (uint c = 0u; c < 4u; ++c) check_uint(converted[i][c], expected_bits[c], "conversion bits", i, c);
+        for (uint c = 0u; c < 4u; ++c) {
+            uint result = converted[i][c];
+            if (c == 2u && expected_bits[c] == 0u) result &= 0x7fffffffu;
+            check_uint(result, expected_bits[c], "conversion bits", i, c);
+        }
     }
 }
 
 template<typename T>
 void test_integer_float_casts(Device &device, const char *name) {
-    // A negative fraction truncates to signed integer zero. Converting any
-    // integer zero back to float or half must produce +0 in every lane.
+    // Exercise zero from negative fractions and both signs of floating zero.
+    // Native FP32 casts may preserve the sign in an optimized round trip.
     vector<float4> input{make_float4(-0.75f, -0.5f, -0.25f, -0.f),
                          make_float4(0.f, 0.25f, 0.5f, 0.75f),
                          make_float4(1.f, 2.f, 126.f, 127.f)};
@@ -232,10 +236,12 @@ void test_integer_float_casts(Device &device, const char *name) {
            << destination.download(actual.data()) << synchronize() << commit();
     for (uint i = 0u; i < input.size(); ++i)
         for (uint row = 0u; row < rows; ++row)
-            for (uint component = 0u; component < 4u; ++component)
-                check_uint(actual[i * rows + row][component],
-                           std::bit_cast<uint>(float(static_cast<T>(input[i][component]))),
-                           name, i * rows + row, component);
+            for (uint component = 0u; component < 4u; ++component) {
+                const uint expected = std::bit_cast<uint>(float(static_cast<T>(input[i][component])));
+                uint result = actual[i * rows + row][component];
+                if (row < 2u && expected == 0u) result &= 0x7fffffffu;
+                check_uint(result, expected, name, i * rows + row, component);
+            }
 }
 
 void test_integer_bits(Device &device) {

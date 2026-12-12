@@ -22,7 +22,7 @@ private:
     VulkanComputeDevice *device_;
     mutable std::mutex compile_mutex_;
     mutable slang::IGlobalSession *global_session_{};
-    mutable std::array<slang::ISession *, 3> sessions_{};
+    mutable std::array<slang::ISession *, 4> sessions_{};
     mutable bool preserve_float32_{};
     mutable bool preserve_float16_{};
     mutable uint32_t rte_widths_{};
