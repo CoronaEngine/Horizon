@@ -15,9 +15,11 @@ void CommandVisitor::visit(const NativeCallbackCommand *) noexcept {
     OC_ERROR("Native callback submission is unsupported by this backend");
 }
 
-ShaderDispatchCommand::ShaderDispatchCommand(handle_ty entry, SP<ShaderArgumentPack> argument_list, uint3 dim)
+ShaderDispatchCommand::ShaderDispatchCommand(handle_ty entry, SP<ShaderArgumentPack> argument_list, uint3 dim,
+                                             ocarina::vector<std::byte> uniforms)
     : Command(true), entry_(entry),
-      argument_list_(ocarina::move(argument_list)), dispatch_dim_(dim) {
+      argument_list_(ocarina::move(argument_list)), dispatch_dim_(dim),
+      uniforms_(ocarina::move(uniforms)) {
 }
 
 BufferReallocateCommand::BufferReallocateCommand(RHIResource *rhi_resource,

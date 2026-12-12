@@ -394,7 +394,8 @@ void VkComputeCommandVisitor::visit(const ShaderDispatchCommand *cmd) noexcept {
         return;
     }
     record([&](VkCommandBuffer cb) {
-        shader->dispatch(cb, dim, const_cast<ShaderDispatchCommand *>(cmd)->argument_data());
+        auto *command = const_cast<ShaderDispatchCommand *>(cmd);
+        shader->dispatch(cb, dim, command->argument_data(), 0, true, VK_NULL_HANDLE, 0u, command->uniforms());
         shader->dispatch_barrier(cb);
     });
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "generator/uniforms.h"
 #include "rhi/resources/shader.h"
 #include "vk_shader_parameters.h"
 #include "vk_shader_program.h"
@@ -14,6 +15,13 @@ private:
     VkBufferAllocation params_buf_{};
     VkDescriptorPool params_uniform_pool_{};
     VkDescriptorSet params_uniform_set_{};
+    // Uniform values captured outside the kernel: set 2, one dynamic UBO.
+    UniformLayout uniform_layout_;
+    VkDescriptorSetLayout uniform_set_layout_{};
+    VkDescriptorPool uniform_pool_{};
+    VkDescriptorSet uniform_set_{};
+    VkBufferAllocation uniform_buf_{};
+    ocarina::vector<std::byte> uploaded_uniforms_;
 
 protected:
     VulkanComputeDevice *device_;
@@ -37,9 +45,11 @@ public:
     [[nodiscard]] const string &description() const noexcept { return description_; }
 
     void launch(handle_ty stream, ShaderDispatchCommand *cmd) noexcept override;
+    // `uniforms` are the entry point's uniform values (set 2); they are uploaded
+    // and bound when non-empty.
     void dispatch(VkCommandBuffer cb, uint3 dim, span<const std::byte> data, VkDeviceAddress params = 0,
                   bool bind_pipeline = true, VkDescriptorSet uniform_set = VK_NULL_HANDLE,
-                  uint32_t uniform_offset = 0u) noexcept;
+                  uint32_t uniform_offset = 0u, span<const std::byte> uniforms = {}) noexcept;
     void dispatch_barrier(VkCommandBuffer cb) const noexcept;
 };
 

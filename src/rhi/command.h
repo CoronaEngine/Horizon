@@ -400,13 +400,18 @@ private:
     SP<ShaderArgumentPack> argument_list_;
     ocarina::vector<void *> args_;
     ocarina::vector<std::byte> patched_argument_data_;
+    // Values of the uniforms the kernel captured from outside, packed like the
+    // shader's OcarinaUniforms block. Empty when the kernel has none.
+    ocarina::vector<std::byte> uniforms_;
     uint3 dispatch_dim_;
     handle_ty entry_{};
 
 public:
-    ShaderDispatchCommand(handle_ty entry, SP<ShaderArgumentPack> argument_list, uint3 dim);
+    ShaderDispatchCommand(handle_ty entry, SP<ShaderArgumentPack> argument_list, uint3 dim,
+                          ocarina::vector<std::byte> uniforms = {});
     [[nodiscard]] span<void *> args() noexcept;
     [[nodiscard]] span<const std::byte> argument_data() noexcept;
+    [[nodiscard]] span<const std::byte> uniforms() const noexcept { return uniforms_; }
     [[nodiscard]] size_t params_size() noexcept;
     [[nodiscard]] uint3 dispatch_dim() const noexcept { return dispatch_dim_; }
 

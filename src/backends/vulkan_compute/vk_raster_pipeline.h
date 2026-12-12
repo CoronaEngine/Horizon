@@ -48,7 +48,7 @@ private:
     VkShaderModule vertex_module_{VK_NULL_HANDLE};
     VkShaderModule fragment_module_{VK_NULL_HANDLE};
     // Value uniforms shared by both stages: range of the push constant block.
-    RasterUniformLayout uniform_layout_;
+    UniformLayout uniform_layout_;
     // Set 1: captured resource descriptors (uniform buffer, dynamic offset).
     VkDescriptorSetLayout resource_layout_{VK_NULL_HANDLE};
     VkDescriptorPool resource_pool_{VK_NULL_HANDLE};
