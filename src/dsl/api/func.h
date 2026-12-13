@@ -136,6 +136,32 @@ auto create(Func &&func, ocarina::index_sequence<i...>) {
     auto args = create_argument_definition<var_tuple, tag_tuple>();
     return func(std::forward<detail::prototype_to_var_t<Args>>(ocarina::get<i>(args))...);
 }
+
+template<typename T>
+struct input_argument_tag {
+    using type = InputArgumentCreation;
+};
+
+// Reference parameters keep the storage-reference ABI: they are addresses, not
+// values, so they are not part of the value parameter list.
+template<typename T>
+struct input_argument_tag<T &> {
+    using type = ReferenceArgumentCreation;
+};
+
+template<typename... Args, typename Func, size_t... i>
+auto create_inputs(Func &&func, ocarina::index_sequence<i...>) {
+    static_assert(std::is_invocable_v<Func, detail::prototype_to_var_t<Args>...>);
+    using var_tuple = ocarina::tuple<Var<std::remove_cvref_t<Args>>...>;
+    using tag_tuple = ocarina::tuple<typename input_argument_tag<Args>::type...>;
+    auto args = create_argument_definition<var_tuple, tag_tuple>();
+    auto name_inputs = [&]<size_t... j>(ocarina::index_sequence<j...>) noexcept {
+        ((ocarina::get<j>(args).set_name(j == 0u ? string{"input"}
+                                                  : string{"input"} + std::to_string(j))), ...);
+    };
+    name_inputs(ocarina::index_sequence_for<Args...>{});
+    return func(std::forward<detail::prototype_to_var_t<Args>>(ocarina::get<i>(args))...);
+}
 }// namespace detail
 
 class FuncWrapper {
@@ -321,24 +347,40 @@ struct is_kernel<Kernel<T>> : std::true_type {};
 
 OC_DSL_API void clear_global_vars() noexcept; // implement in env.cpp
 
-template<typename... Args>
-class Kernel<void(Args...)> : public FuncWrapper {
+// The single Ocarina entry-point kind. A Kernel describes one shader body: its
+// parameters are the entry inputs, and a non-void return value is the entry
+// output. Which Slang stage the body becomes -- compute, raytracing, a unified
+// raster pass, or one side of a vertex/fragment pair -- is a code-generation
+// decision (AstToSlangSource::generate / generate_raster_pipeline). Building the
+// AST never needs it: position(), target() and shared() create their nodes
+// directly, and the emitter validates that the chosen stage accepts them.
+template<typename Ret, typename... Args>
+class Kernel<Ret(Args...)> : public FuncWrapper {
 private:
-    using signature = canonical_signature_t<void(Args...)>;
+    using signature = canonical_signature_t<Ret(Args...)>;
 
 public:
     Kernel() = default;
     template<typename Func>
     Kernel(Func &&func) noexcept
         : FuncWrapper(std::move(Function::define_kernel([&] {
-              detail::create<Args...>(OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
+              if constexpr (std::is_void_v<Ret>) {
+                  detail::create_inputs<Args...>(OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
+                  Function::current()->return_(nullptr);
+              } else {
+                  decltype(auto) ret = detail::create_inputs<Args...>(
+                      OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
+                  static_assert(is_var_v<decltype(ret)>,
+                                "A non-void Ocarina Kernel must return a Var<T> "
+                                "(for example Float4 or Var<Vector<float, 4>>).");
+                  Function::current()->return_(ret.expression());
+              }
               clear_global_vars();
           }))) {}
 
     template<typename... A>
     requires std::is_invocable_v<signature, expr_value_t<A>...>
-    auto
-    operator()(A &&...args) const noexcept {
+    auto operator()(A &&...args) const noexcept {
         OC_ERROR("Kernel invoke error");
     }
 };

@@ -113,6 +113,10 @@ private:
     bool native_float32_fma_enabled_{false};
     bool has_bc7_{false};
     bool has_external_memory_{false};
+    // True when the selected queue family can also rasterize.
+    bool supports_graphics_{false};
+    // True when VK_KHR_swapchain is enabled, i.e. a swapchain can be created.
+    bool has_swapchain_{false};
     // Opt-in, host-side pipeline diagnostics; disabled unless an output path is set.
     bool has_pipeline_statistics_{false};
     std::string pipeline_statistics_path_;
@@ -138,7 +142,7 @@ private:
     static constexpr uint32_t c_sampler_count = 16u;
     std::array<VkSampler, c_sampler_count> samplers_{};
 
-    // ── Buffer address map (handle_ty → VkBuffer for barrier bookkeeping) ────
+    // ── Buffer address map (handle_ty �?VkBuffer for barrier bookkeeping) ────
     thread_safety<std::mutex>                          buffer_map_guard_;
     std::map<handle_ty, VkBufferAllocation>  buffer_map_;
     std::unordered_map<handle_ty, VkImageAllocation>   image_map_;
@@ -208,7 +212,8 @@ public:
     [[nodiscard]] VkImageAllocation allocate_image(uint3 extent, VkFormat fmt,
                                                    uint32_t levels,
                                                    VkImageUsageFlags usage,
-                                                   const string &debug_name = "", bool is_3d = false) noexcept;
+                                                   const string &debug_name = "", bool is_3d = false,
+                                                   VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) noexcept;
     void free_image(VkImageAllocation &alloc) noexcept;
 
     // Submit one-shot command
@@ -245,6 +250,9 @@ public:
     [[nodiscard]] handle_ty create_texture2d(uint2 res, PixelStorage ps,
                                              uint level_num,
                                              const string &desc) noexcept override;
+    [[nodiscard]] handle_ty create_texture2d(uint2 res, PixelStorage ps,
+                                             uint level_num, const string &desc,
+                                             TextureUsageFlags usage) noexcept override;
     [[nodiscard]] handle_ty create_texture2d_from_external(uint handle,
                                                            const string &desc) noexcept override;
     [[nodiscard]] handle_ty create_texture3d(Image *, const TextureViewCreation &) noexcept override { OC_NOT_IMPLEMENT_ERROR(create_texture3d_img); return 0; }
@@ -259,6 +267,15 @@ public:
     [[nodiscard]] handle_ty create_shader_from_file(const string &, ShaderType,
                                                     const std::set<string> &) noexcept override { return InvalidUI64; }
     void destroy_shader(handle_ty handle) noexcept override;
+
+    [[nodiscard]] handle_ty create_raster_pipeline(const Function &vertex, const Function &fragment,
+                                                   const RasterPipelineDesc &desc,
+                                                   const string &description) noexcept override;
+    void destroy_raster_pipeline(handle_ty handle) noexcept override;
+    [[nodiscard]] handle_ty create_swapchain(const SwapchainDesc &desc) noexcept override;
+    void destroy_swapchain(handle_ty handle) noexcept override;
+    [[nodiscard]] bool supports_graphics() const noexcept { return supports_graphics_; }
+    [[nodiscard]] bool supports_swapchain() const noexcept { return has_swapchain_; }
 
     [[nodiscard]] handle_ty create_accel(AccelUsageTag usage_tag) noexcept override;
     void destroy_accel(handle_ty handle) noexcept override;

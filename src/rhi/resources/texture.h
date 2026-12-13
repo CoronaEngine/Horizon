@@ -219,6 +219,15 @@ public:
                        PixelStorage pixel_storage, uint level_num = 1u,
                        const string &desc = "");
 
+    // Render target: `usage` adds the attachment bits to the image usage.
+    explicit Texture2D(Device::Impl *device, uint2 res, PixelStorage pixel_storage,
+                       uint level_num, TextureUsageFlags usage, const string &desc = "");
+
+    // Wrap an already-created texture implementation, for backends that hand
+    // out images they own themselves (swapchain images).
+    Texture2D(Device::Impl *device, handle_ty handle, PixelStorage pixel_storage)
+        : Texture(device, pixel_storage, Tag::TEXTURE2D, handle) {}
+
     explicit Texture2D(Device::Impl *device, Image *image_resource,
                        const TextureViewCreation &texture_view);
 

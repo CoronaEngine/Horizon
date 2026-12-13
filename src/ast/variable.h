@@ -19,6 +19,18 @@ enum struct Usage : uint32_t {
     READ_WRITE = READ | WRITE
 };
 
+// The storage/role of a variable in the shader interface.  Tag describes the
+// underlying data kind (local, texture, buffer, builtin); VarClass describes
+// how the value enters or leaves the entry point.  Keeping them separate lets
+// compute shaders keep using LOCAL for ordinary kernel arguments while raster
+// kernels mark parameters as INPUT and the returned value as OUTPUT.
+enum struct VarClass : uint8_t {
+    LOCAL,
+    UNIFORM,
+    INPUT,
+    OUTPUT,
+};
+
 [[nodiscard]] inline bool is_write(Usage usage) {
     return (to_underlying(usage) & to_underlying(Usage::WRITE)) == to_underlying(Usage::WRITE);
 }
@@ -51,19 +63,30 @@ public:
         THREAD_ID,
         DISPATCH_IDX,
         DISPATCH_ID,
-        DISPATCH_DIM
+        DISPATCH_DIM,
+
+        // raster SV outputs
+        RASTER_POSITION,
+        RASTER_TARGET,
+
+        // A symbol defined by an external shader library: the emitter prints the
+        // name only, and the kernel imports it from the context that created it.
+        EXTERNAL
     };
 
     struct Data {
     private:
         Usage usage;
         Variable::Tag tag{};
+        VarClass var_class{VarClass::LOCAL};
+        uint32_t output_index{0u};
         string name{};
         string suffix{};
         bool used{false};
         explicit Data(Usage u,
-                      Variable::Tag t = Variable::Tag::LOCAL)
-            : usage(u), tag(t) {}
+                      Variable::Tag t = Variable::Tag::LOCAL,
+                      VarClass c = VarClass::LOCAL)
+            : usage(u), tag(t), var_class(c) {}
 
         friend class Function;
         friend class Variable;
@@ -80,7 +103,8 @@ private:
     Variable(const Function *context,
              const Type *type, Tag tag, uint uid,
              string name = "",
-             string suffix = "") noexcept;
+             string suffix = "",
+             VarClass var_class = VarClass::LOCAL) noexcept;
 
 private:
     [[nodiscard]] string name() const noexcept;
@@ -92,7 +116,14 @@ public:
     OC_MAKE_MEMBER_GETTER_SETTER(src_location, &)
     [[nodiscard]] constexpr const Type *type() const noexcept { return type_; }
     [[nodiscard]] Tag tag() const noexcept;
+    [[nodiscard]] VarClass var_class() const noexcept;
+    void set_var_class(VarClass var_class) noexcept;
+    [[nodiscard]] uint32_t output_index() const noexcept;
+    void set_output_index(uint32_t index) noexcept;
     [[nodiscard]] constexpr uint uid() const noexcept { return uid_; }
+    // The function that owns this variable's data. A variable created outside a
+    // kernel belongs to the uniform context.
+    [[nodiscard]] constexpr const Function *context() const noexcept { return context_; }
     [[nodiscard]] constexpr bool operator==(const Variable &rhs) const noexcept { return uid_ == rhs.uid_; }
     [[nodiscard]] string final_name() const noexcept;
     [[nodiscard]] Usage usage() const noexcept;
