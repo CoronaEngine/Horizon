@@ -17,6 +17,28 @@ void FunctionCorrector::traverse(Function &function) noexcept {
     }
 }
 
+namespace {
+bool is_uniform_expression(const Expression *expression) noexcept {
+    if (auto *ref = dynamic_cast<const RefExpr *>(expression)) {
+        return ref->variable().var_class() == VarClass::UNIFORM;
+    }
+    if (auto *member = dynamic_cast<const MemberExpr *>(expression)) {
+        return is_uniform_expression(member->parent());
+    }
+    return false;
+}
+
+bool is_external_expression(const Expression *expression) noexcept {
+    if (auto *ref = dynamic_cast<const RefExpr *>(expression)) {
+        return ref->variable().tag() == Variable::Tag::EXTERNAL;
+    }
+    if (auto *member = dynamic_cast<const MemberExpr *>(expression)) {
+        return is_external_expression(member->parent());
+    }
+    return false;
+}
+}// namespace
+
 /// Find the CallExpr corresponding to func in function_stack_.
 /// function_stack_[i] is invoked by call_expr_stack_[i-1], so return call_expr_stack_[i-1].
 CallExpr *FunctionCorrector::find_call_expr_for(const Function *func) const noexcept {
@@ -68,6 +90,19 @@ bool FunctionCorrector::is_from_invoker(const Expression *expression) noexcept {
 
 void FunctionCorrector::process_capture(const Expression *&expression, Function *cur_func) noexcept {
     if (expression->context() == cur_func) {
+        return;
+    }
+    // A symbol defined by an external shader library keeps its name; the kernel
+    // adopts it together with the library source that defines it.
+    if (is_external_expression(expression)) {
+        expression = cur_func->import_external_expression(expression);
+        return;
+    }
+    // Vars declared outside a kernel live in the uniform context. Import the
+    // referenced uniform into this kernel before the normal capture logic sees
+    // a foreign expression.
+    if (is_uniform_expression(expression)) {
+        expression = cur_func->import_uniform_expression(expression);
         return;
     }
     OC_ERROR_IF(expression->tag() == Expression::Tag::REF &&

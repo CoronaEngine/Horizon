@@ -39,7 +39,7 @@ DrawStressOcarina::DrawStressOcarina(void* native_window)
     for (int i = 1; i < dim * dim * dim; ++i)
         grid.add_instance(0u, ocarina::make_float4x4(1.f));
 
-    ocarina::Kernel trace = [&](Float3 eye, ocarina::BufferVar<uint32_t> output) {
+    ocarina::Kernel trace = [&](ocarina::BufferVar<uint32_t> output) {
         ocarina::Uint2 xy = ocarina::dispatch_idx().xy();
         ocarina::Uint2 extent = ocarina::dispatch_dim().xy();
         auto pixel = xy.y * extent.x + xy.x;
@@ -47,7 +47,7 @@ DrawStressOcarina::DrawStressOcarina(void* native_window)
         ocarina::Float screen_y = 1.f - (cast<float>(xy.y) + .5f) / ocarina::cast<float>(extent.y) * 2.f;
         ocarina::Float aspect = ocarina::cast<float>(extent.x) / ocarina::cast<float>(extent.y);
         constexpr float half_fov = .57735027f; // tan(60 degrees / 2)
-        auto ray = ocarina::make_ray(eye, ocarina::normalize(
+        auto ray = ocarina::make_ray(eye_uniform, ocarina::normalize(
             make_float3(half_fov * (screen_x * aspect), half_fov * screen_y, 1.f)));
         auto hit = grid.trace_closest(ray);
         Float3 color = make_float3(.19f);
@@ -83,7 +83,8 @@ void DrawStressOcarina::run(float seconds)
     }
     stream << grid.update_bvh();
     const auto eye = ocarina::make_float3(0.f, 0.f, -35.f);
-    stream << shader(eye, output_buffer).dispatch(width, height)
+    shader.set(eye_uniform, eye);
+    stream << shader(output_buffer).dispatch(width, height)
            << output_buffer.download_sync(pixels.data()) << ocarina::commit();
     executor << frame.copyFrom(pixels.data()) << display(frame);
     executor.commit();

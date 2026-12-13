@@ -10,13 +10,44 @@
 #include "expr.h"
 #include "math/basic_types.h"
 #include "type_trait.h"
+#include <atomic>
 #include <source_location>
 
 namespace ocarina {
 
 namespace detail {
 struct ArgumentCreation {};
+struct InputArgumentCreation {};
 struct ReferenceArgumentCreation {};
+
+// Constructing a default DSL Var outside an AST build creates a uniform
+// declaration. The dedicated uniform Function stays active while Ref<T>
+// builds its swizzle members (which also need Function::current()).
+inline thread_local uint outer_var_context_depth{0};
+
+[[nodiscard]] inline uint next_uniform_index() noexcept {
+    static std::atomic<uint> counter{0};
+    return counter.fetch_add(1);
+}
+
+template<typename T>
+[[nodiscard]] const Expression *make_default_var_expression(std::source_location location) noexcept {
+    if (Function::is_building_ast()) {
+        return Function::current()->local(Type::of<T>(), location);
+    }
+    Function::push(Function::uniform_context());
+    ++outer_var_context_depth;
+    string name = string{"uniform"} + std::to_string(next_uniform_index());
+    return Function::current()->uniform(Type::of<T>(), ocarina::move(name));
+}
+
+inline void release_outer_var_context() noexcept {
+    if (outer_var_context_depth != 0u) {
+        Function::pop(Function::uniform_context());
+        --outer_var_context_depth;
+    }
+}
+
 }// namespace detail
 
 using detail::Ref;
@@ -32,11 +63,12 @@ public:
     explicit Var(const ocarina::Expression *expression) noexcept
         : ocarina::detail::Ref<org_type>(expression) {}
     Var(OC_APPEND_SRC_LOCATION) noexcept
-        : Var(ocarina::Function::current()->local(ocarina::Type::of<org_type>(), OC_SRC_LOCATION)) {
+        : Var(detail::make_default_var_expression<org_type>(OC_SRC_LOCATION)) {
         static_assert(!is_param_struct_v<T>);
         if constexpr (is_struct_v<T>) {
             Ref<T>::set(T{});
         }
+        detail::release_outer_var_context();
     }
     Var(Var &&another) noexcept
         : Ref<T>(ocarina::move(another)) {}
@@ -45,6 +77,24 @@ public:
         auto variable_expr = static_cast<const VariableExpr *>(Super::expression());
         const_cast<VariableExpr *>(variable_expr)->variable().set_suffix(name);
         return *this;
+    }
+
+    void set_name(string name) {
+        if (auto *variable_expr = dynamic_cast<const VariableExpr *>(Super::expression())) {
+            const_cast<Variable &>(variable_expr->variable()).set_name(ocarina::move(name));
+        }
+    }
+
+    [[nodiscard]] VarClass var_class() const noexcept {
+        if (auto *variable_expr = dynamic_cast<const VariableExpr *>(Super::expression())) {
+            return variable_expr->variable().var_class();
+        }
+        return VarClass::LOCAL;
+    }
+    void set_var_class(VarClass var_class) noexcept {
+        if (auto *variable_expr = dynamic_cast<const VariableExpr *>(Super::expression())) {
+            const_cast<Variable &>(variable_expr->variable()).set_var_class(var_class);
+        }
     }
 
     Var(const Var &another) noexcept
@@ -58,6 +108,9 @@ public:
     explicit Var(ocarina::detail::ArgumentCreation,
                  OC_APPEND_SRC_LOCATION) noexcept
         : Var(ocarina::Function::current()->argument(ocarina::Type::of<org_type>())) {}
+    explicit Var(ocarina::detail::InputArgumentCreation,
+                 OC_APPEND_SRC_LOCATION) noexcept
+        : Var(ocarina::Function::current()->argument(ocarina::Type::of<org_type>(), VarClass::INPUT)) {}
     explicit Var(ocarina::detail::ReferenceArgumentCreation, OC_APPEND_SRC_LOCATION) noexcept
         : Var(ocarina::Function::current()->reference_argument(ocarina::Type::of<org_type>())) {}
     template<typename Arg>

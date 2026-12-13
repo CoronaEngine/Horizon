@@ -31,7 +31,8 @@ namespace ocarina {
         BLASBuildCommand,         \
         TLASBuildCommand,         \
         TLASUpdateCommand,        \
-        ShaderDispatchCommand
+        ShaderDispatchCommand,    \
+        RasterDrawCommand
 
 /// forward declare
 #define OC_MAKE_CMD_FWD_DECL(CMD) class CMD;
@@ -399,13 +400,18 @@ private:
     SP<ShaderArgumentPack> argument_list_;
     ocarina::vector<void *> args_;
     ocarina::vector<std::byte> patched_argument_data_;
+    // Values of the uniforms the kernel captured from outside, packed like the
+    // shader's OcarinaUniforms block. Empty when the kernel has none.
+    ocarina::vector<std::byte> uniforms_;
     uint3 dispatch_dim_;
     handle_ty entry_{};
 
 public:
-    ShaderDispatchCommand(handle_ty entry, SP<ShaderArgumentPack> argument_list, uint3 dim);
+    ShaderDispatchCommand(handle_ty entry, SP<ShaderArgumentPack> argument_list, uint3 dim,
+                          ocarina::vector<std::byte> uniforms = {});
     [[nodiscard]] span<void *> args() noexcept;
     [[nodiscard]] span<const std::byte> argument_data() noexcept;
+    [[nodiscard]] span<const std::byte> uniforms() const noexcept { return uniforms_; }
     [[nodiscard]] size_t params_size() noexcept;
     [[nodiscard]] uint3 dispatch_dim() const noexcept { return dispatch_dim_; }
 
@@ -414,8 +420,72 @@ public:
     OC_MAKE_CMD_COMMON_FUNC(ShaderDispatchCommand)
 };
 
-class OC_RHI_API HostFunctionCommand : public Command {
+// One indexed raster draw into a colour target (and optional depth target).
+// Handles are RHI implementation handles: the pipeline is a RasterPipeline
+// handle, the targets are Texture2D handles, and the geometry buffers are their
+// device addresses (Buffer::handle()).
+// One indexed draw of a raster pipeline. The command snapshots the pipeline's
+// bound value uniforms and captured-resource descriptors, the clear values and
+// the index range, so recording several draws with different state in between is
+// safe.
+class OC_RHI_API RasterDrawCommand final : public Command {
 private:
+    handle_ty pipeline_{};
+    handle_ty color_{};
+    handle_ty depth_{};
+    handle_ty vertices_{};
+    handle_ty indices_{};
+    uint32_t index_count_{};
+    bool index_32bit_{};
+    bool clear_{};
+    float4 clear_color_{};
+    float clear_depth_{};
+    ocarina::vector<uint8_t> uniforms_;
+    ocarina::vector<uint8_t> resources_;
+    uint32_t first_index_{0};
+    int32_t vertex_offset_{0};
+
+public:
+    RasterDrawCommand(handle_ty pipeline, handle_ty color, handle_ty depth,
+                      handle_ty vertices, handle_ty indices, uint32_t index_count,
+                      bool index_32bit, bool clear,
+                      float4 clear_color = {0.f, 0.f, 0.f, 1.f}, float clear_depth = 1.f,
+                      ocarina::vector<uint8_t> uniforms = {},
+                      ocarina::vector<uint8_t> resources = {},
+                      uint32_t first_index = 0, int32_t vertex_offset = 0, bool async = true)
+        : Command(async),
+          pipeline_(pipeline), color_(color), depth_(depth),
+          vertices_(vertices), indices_(indices),
+          index_count_(index_count), index_32bit_(index_32bit), clear_(clear),
+          clear_color_(clear_color), clear_depth_(clear_depth),
+          uniforms_(ocarina::move(uniforms)), resources_(ocarina::move(resources)),
+          first_index_(first_index), vertex_offset_(vertex_offset) {}
+
+    [[nodiscard]] handle_ty pipeline() const noexcept { return pipeline_; }
+    [[nodiscard]] handle_ty color() const noexcept { return color_; }
+    [[nodiscard]] handle_ty depth() const noexcept { return depth_; }
+    [[nodiscard]] handle_ty vertices() const noexcept { return vertices_; }
+    [[nodiscard]] handle_ty indices() const noexcept { return indices_; }
+    [[nodiscard]] uint32_t index_count() const noexcept { return index_count_; }
+    [[nodiscard]] bool index_32bit() const noexcept { return index_32bit_; }
+    // Clear the targets at the start of this draw, otherwise load their
+    // current contents.
+    [[nodiscard]] bool clear() const noexcept { return clear_; }
+    // Values used by the clear; they belong to the draw, not to the pipeline,
+    // because the same pipeline renders into targets with different values.
+    [[nodiscard]] float4 clear_color() const noexcept { return clear_color_; }
+    [[nodiscard]] float clear_depth() const noexcept { return clear_depth_; }
+    // Packed value uniforms of the draw, laid out like OcarinaUniforms.
+    [[nodiscard]] const ocarina::vector<uint8_t> &uniforms() const noexcept { return uniforms_; }
+    // Captured resource descriptors, laid out like OcarinaResources (set 1 UBO).
+    [[nodiscard]] const ocarina::vector<uint8_t> &resources() const noexcept { return resources_; }
+    // Sub-range of the shared index/vertex buffers this draw covers.
+    [[nodiscard]] uint32_t first_index() const noexcept { return first_index_; }
+    [[nodiscard]] int32_t vertex_offset() const noexcept { return vertex_offset_; }
+    OC_MAKE_CMD_COMMON_FUNC(RasterDrawCommand)
+};
+
+class OC_RHI_API HostFunctionCommand : public Command {private:
     std::function<void()> function_;
     bool lifetime_hold_{};
 

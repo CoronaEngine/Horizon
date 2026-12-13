@@ -40,6 +40,7 @@ public:
     void wait_idle() noexcept;
     [[nodiscard]] static bool is_completion_thread(const VulkanComputeDevice *device) noexcept;
     void add_command(Command *cmd) noexcept override;
+    void wait() noexcept override { wait_idle(); }
     void barrier() noexcept override;
     void commit(const Commit &cmt) noexcept override;
 };

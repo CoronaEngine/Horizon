@@ -306,8 +306,66 @@ enum class TextureUsageFlags : uint32_t {
     ShaderReadOnly = (1 << 7)  /// Can bind as for read only access from all shader stages (SRV).
 };
 
-enum class MultiSampleCount : uint8_t {
-    SAMPLE_COUNT_1 = 0, ///< 1 sample per pixel.
+// Presentation surface of the raster backend. The Ocarina RHI has no swapchain
+// of its own, so a windowed application creates one explicitly and draws into
+// the acquired image.
+struct SwapchainDesc {
+    uint2 size = {800u, 600u};
+    // Native window handle: HWND on Windows, xcb_window_t/X11 Window elsewhere.
+    uint64_t window_handle = 0u;
+    uint32_t image_count = 3u;
+    // Vertical sync (FIFO) when true, immediate presentation otherwise.
+    bool vsync = false;
+};
+
+// ── Raster pipeline descriptions ─────────────────────────────────────────────
+
+// Vertex attribute formats understood by the raster backends.
+enum class VertexFormat : uint8_t {
+    FLOAT,
+    FLOAT2,
+    FLOAT3,
+    FLOAT4,
+    UINT,
+    UINT2,
+    UINT3,
+    UINT4,
+};
+
+[[nodiscard]] constexpr uint32_t vertex_format_size(VertexFormat format) noexcept {
+    switch (format) {
+        case VertexFormat::FLOAT: return 4u;
+        case VertexFormat::FLOAT2: return 8u;
+        case VertexFormat::FLOAT3: return 12u;
+        case VertexFormat::FLOAT4: return 16u;
+        case VertexFormat::UINT: return 4u;
+        case VertexFormat::UINT2: return 8u;
+        case VertexFormat::UINT3: return 12u;
+        case VertexFormat::UINT4: return 16u;
+    }
+    return 0u;
+}
+
+struct RasterVertexAttribute {
+    uint32_t location = 0;
+    uint32_t offset = 0;
+    VertexFormat format = VertexFormat::FLOAT3;
+};
+
+// Vertex ABI and fixed-function state of a raster pipeline. The colour target
+// format comes from the render target texture.
+struct RasterPipelineDesc {
+    // Byte stride between consecutive vertex records. Attributes index into it.
+    uint32_t vertex_stride = 0;
+    ocarina::vector<RasterVertexAttribute> vertex_attributes;
+    PrimitiveType topology = PrimitiveType::TRIANGLES;
+    bool depth_test = true;
+    bool depth_write = true;
+    SamplerCompareFunc depth_compare = SamplerCompareFunc::L;
+    bool blend_enable = false;
+};
+
+enum class MultiSampleCount : uint8_t {    SAMPLE_COUNT_1 = 0, ///< 1 sample per pixel.
     SAMPLE_COUNT_2 = 1, ///< 2 samples per pixel.
     SAMPLE_COUNT_4 = 2, ///< 4 samples per pixel.
     SAMPLE_COUNT_8 = 3, ///< 8 samples per pixel.

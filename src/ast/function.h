@@ -23,6 +23,15 @@ class RefExpr;
 class CallExpr;
 class IfStmt;
 
+// An external shader library whose source travels inside the program. Generated
+// headers embed the text, so a compiled binary never reads shader files.
+struct EmbeddedShaderFile {
+    // Include name; its extension records the language the source was written
+    // in, which the stage comment and diagnostics use.
+    string name;
+    string source;
+};
+
 class CapturedResource : public Hashable {
 private:
     const Type *_type;
@@ -75,7 +84,16 @@ private:
 
     ocarina::map<const Expression *, uint> expr_to_argument_index_;
 
-    ocarina::vector<string_view> headers_;
+    ocarina::vector<string> headers_;
+
+    // External shader sources compiled into the stage instead of included from
+    // disk, so the emitted shader is self-contained.
+    ocarina::vector<EmbeddedShaderFile> embedded_sources_;
+
+    // Library of every external variable created here, keyed by variable uid.
+    ocarina::map<uint, EmbeddedShaderFile> external_files_;
+    // Refs already imported into this kernel, keyed by the outer expression.
+    ocarina::map<const Expression *, const RefExpr *> external_imports_;
 
     /// appended argument for output
     ocarina::vector<Variable> appended_arguments_;
@@ -85,6 +103,10 @@ private:
     ocarina::map<const Expression *, const RefExpr *> outer_to_local_;
 
     ocarina::vector<Variable> arguments_;
+    ocarina::vector<Variable> uniform_vars_;
+    ocarina::vector<Variable> output_vars_;
+    ocarina::vector<Variable> semantic_outputs_;
+    ocarina::map<uint, const RefExpr *> uniform_imports_;
 
     /// use for splitting parameter structure start
     ocarina::map<string, Variable> argument_map_;
@@ -127,10 +149,17 @@ private:
     static shared_ptr<Function> _define(Function::Tag tag, Func &&func) noexcept {
         shared_ptr<Function> ret = ocarina::make_shared<Function>(tag);
         push(ret);
+        AstBuildScope ast_build_scope;
         ret->with(ret->body(), std::forward<Func>(func));
         pop(ret);
         return ret;
     }
+    struct AstBuildScope {
+        AstBuildScope() noexcept { begin_ast_build(); }
+        ~AstBuildScope() { end_ast_build(); }
+    };
+    static void begin_ast_build() noexcept;
+    static void end_ast_build() noexcept;
 
     void correct() noexcept;
     /// used to capture variable from invoker start
@@ -219,7 +248,8 @@ public:
     }
 
     [[nodiscard]] Variable create_variable(const Type *type, Variable::Tag tag,
-                                           string name = "", string suffix = "") noexcept;
+                                           string name = "", string suffix = "",
+                                           VarClass var_class = VarClass::LOCAL) noexcept;
 
     template<typename Visitor>
     void for_each_structure(Visitor &&visitor) const noexcept {
@@ -232,6 +262,13 @@ public:
     void for_each_header(Func &&func) const noexcept {
         std::for_each(headers_.begin(), headers_.end(), OC_FORWARD(func));
     }
+
+    template<typename Func>
+    void for_each_embedded_source(Func &&func) const noexcept {
+        std::for_each(embedded_sources_.begin(), embedded_sources_.end(), OC_FORWARD(func));
+    }
+
+    [[nodiscard]] bool has_embedded_sources() const noexcept { return !embedded_sources_.empty(); }
     void add_used_structure(const Type *type) noexcept;
     [[nodiscard]] const Usage &variable_usage(uint uid) const noexcept;
     [[nodiscard]] Usage &variable_usage(uint uid) noexcept;
@@ -251,6 +288,8 @@ public:
     [[nodiscard]] vector<Variable> all_arguments() const noexcept;
     void update_captured_resources(const Function *func) noexcept;
     [[nodiscard]] static Function *current() noexcept;
+    [[nodiscard]] static bool is_building_ast() noexcept;
+    [[nodiscard]] static shared_ptr<Function> uniform_context() noexcept;
     template<typename Func>
     static auto define_callable(Func &&func) noexcept {
         return _define(Tag::CALLABLE, std::forward<Func>(func));
@@ -262,6 +301,11 @@ public:
         ScopeGuard guard(scope_stack_, scope);
         return func();
     }
+    // Every Ocarina entry point -- compute kernel, unified raster kernel or one
+    // stage of a vertex/fragment pair -- is defined through this one factory.
+    // The AST records only the body, its parameters and its returned output;
+    // the Slang stage is chosen by the code generator, which is the only place
+    // that has to know it.
     template<typename Func>
     static shared_ptr<Function> define_kernel(Func &&func) noexcept {
         switch_profile::Scope profile{"Function::define_kernel", "dsl"};
@@ -299,6 +343,11 @@ public:
     [[nodiscard]] ocarina::string func_name(uint64_t ext_hash = 0u, string ext_name = "") const noexcept;
     void assign(const Expression *lhs, const Expression *rhs) noexcept;
     void return_(const Expression *expression) noexcept;
+    // Marks the returned expression's variable as OUTPUT. A non-reference
+    // return expression is materialized into a fresh OUTPUT local first.
+    [[nodiscard]] const Expression *set_output(const Expression *expression) noexcept;
+    [[nodiscard]] const RefExpr *import_uniform(const Variable &source) noexcept;
+    [[nodiscard]] const Expression *import_uniform_expression(const Expression *expression) noexcept;
     [[nodiscard]] const RefExpr *block_idx() noexcept;
     [[nodiscard]] const RefExpr *thread_idx() noexcept;
     [[nodiscard]] const RefExpr *thread_id() noexcept;
@@ -306,8 +355,11 @@ public:
     [[nodiscard]] const RefExpr *dispatch_id() noexcept;
     [[nodiscard]] const RefExpr *dispatch_dim() noexcept;
     [[nodiscard]] const RefExpr *argument(const Type *type) noexcept;
+    [[nodiscard]] const RefExpr *argument(const Type *type, VarClass var_class) noexcept;
     [[nodiscard]] const RefExpr *reference_argument(const Type *type) noexcept;
     [[nodiscard]] const RefExpr *local(const Type *type, OC_APPEND_SRC_LOCATION) noexcept;
+    [[nodiscard]] const RefExpr *local(const Type *type, VarClass var_class, OC_APPEND_SRC_LOCATION) noexcept;
+    [[nodiscard]] const RefExpr *uniform(const Type *type, string name) noexcept;
     [[nodiscard]] const RefExpr *shared(const Type *type, OC_APPEND_SRC_LOCATION) noexcept;
     void require_ray_query_compute_workgroups() noexcept;
     [[nodiscard]] bool requires_ray_query_compute_workgroups() const noexcept {
@@ -327,7 +379,21 @@ public:
     const CallExpr *call(const Type *type, string_view func_name, ocarina::list<const Expression *> args) noexcept;
     const CallExpr *call_builtin(const Type *type, CallOp op, ocarina::list<const Expression *> args,
                                  ocarina::list<CallExpr::Template> t_args = {}) noexcept;
+    // Record a source file the emitted stage must include. Duplicates are
+    // ignored so several uses of one external library include it once.
     void add_header(string_view fn) noexcept;
+    // Compile an external shader library into this function. Duplicates are
+    // ignored by name.
+    void add_embedded_source(string_view name, string_view source) noexcept;
+    // Reference to a variable defined by an included external shader. The
+    // variable is never declared by the emitter, only named; the library source
+    // travels with it so a kernel that imports the variable also includes it.
+    [[nodiscard]] const RefExpr *external(const Type *type, string_view name,
+                                          string_view include_name, string_view source) noexcept;
+    [[nodiscard]] const EmbeddedShaderFile *external_file(uint uid) const noexcept;
+    // Import a reference created by another function (a Var declared outside the
+    // kernel) as an external symbol of this kernel.
+    [[nodiscard]] const Expression *import_external_expression(const Expression *expression) noexcept;
     [[nodiscard]] ScopeStmt *scope() noexcept;
     [[nodiscard]] IfStmt *if_(const Expression *expr) noexcept;
     [[nodiscard]] SwitchStmt *switch_(const Expression *expr) noexcept;
@@ -345,11 +411,38 @@ public:
     [[nodiscard]] ocarina::span<const Variable> appended_arguments() const noexcept;
     [[nodiscard]] ocarina::span<const Variable> builtin_vars() const noexcept;
     [[nodiscard]] ocarina::span<const Variable> shared_vars() const noexcept { return shared_vars_; }
+    [[nodiscard]] ocarina::span<const Variable> uniform_vars() const noexcept { return uniform_vars_; }
+    [[nodiscard]] ocarina::span<const Variable> output_vars() const noexcept { return output_vars_; }
+    [[nodiscard]] ocarina::span<const Variable> semantic_outputs() const noexcept { return semantic_outputs_; }
+    [[nodiscard]] const Variable *output_var() const noexcept {
+        return output_vars_.empty() ? nullptr : &output_vars_.front();
+    }
+    [[nodiscard]] const RefExpr *semantic_output(Variable::Tag tag, uint32_t index, const Type *type) noexcept;
+    [[nodiscard]] vector<Variable> input_vars() const noexcept;
     [[nodiscard]] constexpr Tag tag() const noexcept { return tag_; }
     [[nodiscard]] constexpr bool is_callable() const noexcept { return tag_ == Tag::CALLABLE; }
     [[nodiscard]] constexpr bool is_kernel() const noexcept { return tag_ == Tag::KERNEL; }
+    // A kernel exposes a raster shader interface when it marks a returned
+    // OUTPUT value or writes an SV semantic (position()/target()). Compute and
+    // raytracing kernels have neither: their parameters travel through the
+    // push-constant blob and they return nothing. The code generator uses this
+    // shape to pick the entry ABI, so no stage has to be recorded while the
+    // AST is built.
+    [[nodiscard]] bool has_raster_interface() const noexcept {
+        return output_var() != nullptr || !semantic_outputs_.empty();
+    }
+    [[nodiscard]] bool has_position_output() const noexcept {
+        for (const Variable &var : semantic_outputs_) {
+            if (var.tag() == Variable::Tag::RASTER_POSITION) {
+                return true;
+            }
+        }
+        return false;
+    }
     [[nodiscard]] constexpr bool is_raytracing_kernel() const noexcept { return is_raytracing() && is_kernel(); }
-    [[nodiscard]] constexpr bool is_general_kernel() const noexcept { return !is_raytracing() && is_kernel(); }
+    [[nodiscard]] constexpr bool is_general_kernel() const noexcept {
+        return !is_raytracing() && is_kernel();
+    }
     [[nodiscard]] constexpr bool is_raytracing() const noexcept { return raytracing_; }
     [[nodiscard]] constexpr const Type *return_type() const noexcept { return ret_; }
     constexpr void set_raytracing(bool val) const noexcept { raytracing_ = val; }

@@ -11,6 +11,18 @@
 
 namespace ocarina {
 
+namespace {
+
+thread_local uint ast_build_depth_{0};
+
+[[nodiscard]] shared_ptr<Function> &uniform_function() noexcept {
+    static shared_ptr<Function> function =
+        ocarina::make_shared<Function>(Function::Tag::CALLABLE);
+    return function;
+}
+
+}// namespace
+
 void Function::StructureSet::add(const ocarina::Type *type) noexcept {
     for (const Type *m : type->members()) {
         add(m);
@@ -201,6 +213,15 @@ void Function::correct_used_structures() noexcept {
     for (const Variable &arg : appended_arguments_) {
         add_used_structure(arg.type());
     }
+    for (const Variable &arg : uniform_vars_) {
+        add_used_structure(arg.type());
+    }
+    for (const Variable &arg : output_vars_) {
+        add_used_structure(arg.type());
+    }
+    for (const Variable &arg : semantic_outputs_) {
+        add_used_structure(arg.type());
+    }
     for (const CapturedResource &resource : captured_resources_) {
         add_used_structure(resource.type());
     }
@@ -232,8 +253,10 @@ uint Function::_next_variable_uid() noexcept {
     return ret;
 }
 
-Variable Function::create_variable(const Type *type, Variable::Tag tag, std::string name, std::string suffix) noexcept {
-    Variable ret{this, resolve_ast_type(type), tag, _next_variable_uid(), ocarina::move(name), ocarina::move(suffix)};
+Variable Function::create_variable(const Type *type, Variable::Tag tag, std::string name,
+                                   std::string suffix, VarClass var_class) noexcept {
+    Variable ret{this, resolve_ast_type(type), tag, _next_variable_uid(),
+                 ocarina::move(name), ocarina::move(suffix), var_class};
     return ret;
 }
 
@@ -262,10 +285,89 @@ const Variable::Data &Function::variable_data(ocarina::uint uid) const noexcept 
 }
 
 void Function::return_(const Expression *expression) noexcept {
+    // Only a kernel entry materialises its return value as the shader output;
+    // a callable's return value is an ordinary expression result.
+    if (is_kernel() && expression != nullptr) {
+        expression = set_output(expression);
+    }
     if (expression) {
         ret_ = resolve_ast_type(expression->type());
     }
     create_statement<ReturnStmt>(expression);
+}
+
+const Expression *Function::set_output(const Expression *expression) noexcept {
+    OC_ERROR_IF(!expression, "Raster kernel must return a value");
+    const auto *ref = dynamic_cast<const RefExpr *>(expression);
+    if (ref) {
+        const VarClass cls = ref->variable().var_class();
+        if (cls == VarClass::LOCAL || cls == VarClass::OUTPUT) {
+            Variable &var = const_cast<Variable &>(ref->variable());
+            var.set_name("output");
+            var.set_var_class(VarClass::OUTPUT);
+            output_vars_ = {var};
+            return expression;
+        }
+    }
+    const RefExpr *out = local(expression->type(), VarClass::OUTPUT, std::source_location::current());
+    const_cast<Variable &>(out->variable()).set_name("output");
+    assign(out, expression);
+    output_vars_ = {out->variable()};
+    return out;
+}
+
+const RefExpr *Function::semantic_output(Variable::Tag tag, uint32_t index, const Type *type) noexcept {
+    OC_ERROR_IF(tag != Variable::Tag::RASTER_POSITION && tag != Variable::Tag::RASTER_TARGET,
+                "Only raster position/target can be semantic outputs");
+    for (const Variable &var : semantic_outputs_) {
+        if (var.tag() == tag && var.output_index() == index) {
+            return _ref(var);
+        }
+    }
+    string name = tag == Variable::Tag::RASTER_POSITION ? string{"position"}
+                                                        : ocarina::format("target{}", index);
+    Variable var = create_variable(type, tag, ocarina::move(name), "", VarClass::OUTPUT);
+    var.set_output_index(index);
+    semantic_outputs_.push_back(var);
+    return _ref(var);
+}
+
+const RefExpr *Function::import_uniform(const Variable &source) noexcept {
+    // Outer Vars are imported as kernel uniforms. Whether the chosen entry
+    // point can consume them (raster) or not (compute/raytracing) is decided
+    // during code generation, which owns the entry ABI.
+    OC_ERROR_IF(!is_kernel(),
+                "Variables declared outside a kernel are supported only as kernel uniforms");
+    if (auto iter = uniform_imports_.find(source.uid()); iter != uniform_imports_.end()) {
+        return iter->second;
+    }
+    Variable imported = create_variable(source.type(), Variable::Tag::UNIFORM,
+                                        source.final_name(), "", VarClass::UNIFORM);
+    imported.mark_used();
+    uniform_vars_.push_back(imported);
+    const RefExpr *ret = _ref(imported);
+    uniform_imports_.emplace(source.uid(), ret);
+    return ret;
+}
+
+const Expression *Function::import_uniform_expression(const Expression *expression) noexcept {
+    if (auto *ref = dynamic_cast<const RefExpr *>(expression)) {
+        if (ref->variable().var_class() == VarClass::UNIFORM) {
+            return import_uniform(ref->variable());
+        }
+        return expression;
+    }
+    if (auto *member = dynamic_cast<const MemberExpr *>(expression)) {
+        const Expression *parent = import_uniform_expression(member->parent());
+        if (parent == member->parent()) {
+            return expression;
+        }
+        if (member->is_swizzle()) {
+            return swizzle(member->type(), parent, member->member_index(), member->swizzle_size());
+        }
+        return this->member(member->type(), parent, member->member_index());
+    }
+    return expression;
 }
 
 Function::Function(Function::Tag tag) noexcept
@@ -332,6 +434,10 @@ const RefExpr *Function::dispatch_idx() noexcept {
 }
 
 const RefExpr *Function::argument(const Type *type) noexcept {
+    return argument(type, VarClass::LOCAL);
+}
+
+const RefExpr *Function::argument(const Type *type, VarClass var_class) noexcept {
     Variable::Tag tag;
     switch (type->tag()) {
         case Type::Tag::BUFFER:
@@ -353,7 +459,7 @@ const RefExpr *Function::argument(const Type *type) noexcept {
             tag = Variable::Tag::LOCAL;
             break;
     }
-    Variable variable = create_variable(type, tag);
+    Variable variable = create_variable(type, tag, "", "", var_class);
     arguments_.push_back(variable);
     return _ref(variable);
 }
@@ -365,9 +471,21 @@ const RefExpr *Function::reference_argument(const Type *type) noexcept {
 }
 
 const RefExpr *Function::local(const Type *type, std::source_location location) noexcept {
-    auto ret = create_expression<RefExpr>(create_variable(type, Variable::Tag::LOCAL));
+    return local(type, VarClass::LOCAL, location);
+}
+
+const RefExpr *Function::local(const Type *type, VarClass var_class,
+                               std::source_location location) noexcept {
+    auto ret = create_expression<RefExpr>(create_variable(type, Variable::Tag::LOCAL, "", "", var_class));
     ret->variable().set_src_location(location);
     current_scope()->add_var(ret->variable());
+    return ret;
+}
+
+const RefExpr *Function::uniform(const Type *type, string name) noexcept {
+    const RefExpr *ret = _ref(create_variable(type, Variable::Tag::UNIFORM, ocarina::move(name),
+                                               "", VarClass::UNIFORM));
+    uniform_vars_.push_back(ret->variable());
     return ret;
 }
 
@@ -433,6 +551,15 @@ const MemberExpr *Function::member(const Type *type, const Expression *obj, int 
 const CallExpr *Function::call(const Type *type, SP<const Function> func,
                                ocarina::list<const Expression *> args) noexcept {
     const Function *ptr = add_used_function(func);
+    // Callables may call into external shader libraries; the entry point that
+    // links them is the one that must include those files.
+    for (const string &header : ptr->headers_) {
+        add_header(header);
+    }
+    // Embedded library sources travel with the call graph the same way.
+    for (const EmbeddedShaderFile &file : ptr->embedded_sources_) {
+        add_embedded_source(file.name, file.source);
+    }
     const Type *resolved = ptr->return_type() != nullptr ? ptr->return_type() : resolve_ast_type(type);
     return create_expression<CallExpr>(resolved, ptr, std::move(args));
 }
@@ -523,12 +650,102 @@ Function *Function::current() noexcept {
     return _function_stack().top().get();
 }
 
+bool Function::is_building_ast() noexcept {
+    return ast_build_depth_ != 0u;
+}
+
+shared_ptr<Function> Function::uniform_context() noexcept {
+    return uniform_function();
+}
+
+void Function::begin_ast_build() noexcept {
+    ++ast_build_depth_;
+}
+
+void Function::end_ast_build() noexcept {
+    OC_ASSERT(ast_build_depth_ != 0u);
+    --ast_build_depth_;
+}
+
 ScopeStmt *Function::scope() noexcept {
     return create_statement<ScopeStmt>(false);
 }
 
 void Function::add_header(std::string_view fn) noexcept {
-    headers_.push_back(fn);
+    const auto existing = std::find_if(headers_.begin(), headers_.end(),
+                                       [&](const string &header) { return header == fn; });
+    if (existing == headers_.end()) {
+        headers_.emplace_back(fn);
+    }
+}
+
+void Function::add_embedded_source(std::string_view name, std::string_view source) noexcept {
+    const auto existing = std::find_if(embedded_sources_.begin(), embedded_sources_.end(),
+                                       [&](const EmbeddedShaderFile &file) { return file.name == name; });
+    if (existing == embedded_sources_.end()) {
+        embedded_sources_.push_back(EmbeddedShaderFile{string(name), string(source)});
+    }
+}
+
+const RefExpr *Function::external(const Type *type, string_view name,
+                                  string_view include_name, string_view source) noexcept {
+    // The definition lives in the included file, so the emitter only prints the
+    // name: the variable never joins a scope and is never declared here.
+    Variable var = create_variable(type, Variable::Tag::EXTERNAL, string(name), "", VarClass::LOCAL);
+    external_files_.emplace(var.uid(), EmbeddedShaderFile{string(include_name), string(source)});
+    // Exactly one include per library: a file-backed library is a header, an
+    // embedded one is its own source text.
+    if (source.empty()) {
+        add_header(include_name);
+    } else {
+        add_embedded_source(include_name, source);
+    }
+    return _ref(var);
+}
+
+const EmbeddedShaderFile *Function::external_file(uint uid) const noexcept {
+    if (const auto iter = external_files_.find(uid); iter != external_files_.end()) {
+        return &iter->second;
+    }
+    return nullptr;
+}
+
+const Expression *Function::import_external_expression(const Expression *expression) noexcept {
+    if (auto *ref = dynamic_cast<const RefExpr *>(expression)) {
+        const Variable &outer = ref->variable();
+        if (outer.tag() != Variable::Tag::EXTERNAL) {
+            return expression;
+        }
+        if (const auto iter = external_imports_.find(expression); iter != external_imports_.end()) {
+            return iter->second;
+        }
+        // Re-create the symbol in this kernel: same name, same library, but the
+        // node now belongs to the function that emits it.
+        Variable imported = create_variable(outer.type(), Variable::Tag::EXTERNAL,
+                                            outer.final_name(), "", VarClass::LOCAL);
+        if (const EmbeddedShaderFile *file = outer.context()->external_file(outer.uid())) {
+            external_files_.emplace(imported.uid(), *file);
+            if (file->source.empty()) {
+                add_header(file->name);
+            } else {
+                add_embedded_source(file->name, file->source);
+            }
+        }
+        const RefExpr *ret = _ref(imported);
+        external_imports_.emplace(expression, ret);
+        return ret;
+    }
+    if (auto *member = dynamic_cast<const MemberExpr *>(expression)) {
+        const Expression *parent = import_external_expression(member->parent());
+        if (parent == member->parent()) {
+            return expression;
+        }
+        if (member->is_swizzle()) {
+            return swizzle(member->type(), parent, member->member_index(), member->swizzle_size());
+        }
+        return this->member(member->type(), parent, member->member_index());
+    }
+    return expression;
 }
 
 IfStmt *Function::if_(const Expression *expr) noexcept {
@@ -583,6 +800,16 @@ ocarina::span<const Variable> Function::builtin_vars() const noexcept {
     return builtin_vars_;
 }
 
+vector<Variable> Function::input_vars() const noexcept {
+    vector<Variable> ret;
+    for (const Variable &arg : arguments_) {
+        if (arg.var_class() == VarClass::INPUT) {
+            ret.push_back(arg);
+        }
+    }
+    return ret;
+}
+
 ocarina::string Function::func_name(uint64_t ext_hash, string ext_name) const noexcept {
     uint64_t final_hash = ext_hash == 0 ? hash() : hash64(hash(), ext_hash);
     if (is_kernel()) {
@@ -614,10 +841,19 @@ uint64_t Function::compute_hash() const noexcept {
     for_each_header([&](string_view fn) {
         ret = hash64(ret, fn);
     });
+    // The embedded text is part of the shader identity; otherwise editing a
+    // library would keep hitting a stale cached stage.
+    for_each_embedded_source([&](const EmbeddedShaderFile &file) {
+        ret = hash64(ret, string_view{file.name});
+        ret = hash64(ret, string_view{file.source});
+    });
     ret = hash64(ret,
                  static_cast<uint>(storage_policy_.policy),
                  static_cast<uint>(storage_policy_.allow_real_in_storage));
     ret = hash64(tag(), ret);
+    // Stage is not part of the AST identity: the same body can be emitted as
+    // either side of a raster pipeline. Callers that need per-stage shader
+    // identity pass an explicit extension hash to func_name().
     // Preserve every pre-existing shader identity when the requirement is off.
     if (requires_ray_query_compute_workgroups()) {
         ret = hash64(ret, string_view{"ray_query_compute_workgroups"});
@@ -626,6 +862,15 @@ uint64_t Function::compute_hash() const noexcept {
         ret = hash64(ret, v.hash());
     }
     for (const Variable &v : appended_arguments_) {
+        ret = hash64(ret, v.hash());
+    }
+    for (const Variable &v : uniform_vars_) {
+        ret = hash64(ret, v.hash());
+    }
+    for (const Variable &v : output_vars_) {
+        ret = hash64(ret, v.hash());
+    }
+    for (const Variable &v : semantic_outputs_) {
         ret = hash64(ret, v.hash());
     }
     for (const Variable &v : builtin_vars_) {

@@ -1,7 +1,9 @@
 import os
+import shutil
+from pathlib import Path
 
 from conan import ConanFile
-from conan.errors import ConanInvalidConfiguration
+from conan.errors import ConanException, ConanInvalidConfiguration
 from conan.tools.files import copy, get
 
 
@@ -44,6 +46,59 @@ class SlangConan(ConanFile):
     def _asset(self):
         return self._assets.get((str(self.settings.os), str(self.settings.arch)))
 
+    @staticmethod
+    def _cache_root() -> Path:
+        configured = os.environ.get("HORIZON_SLANG_CACHE_DIR")
+        if configured:
+            return Path(configured).expanduser()
+        if os.name == "nt":
+            base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        else:
+            base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+        return Path(base) / "horizon" / "slang"
+
+    @staticmethod
+    def _valid_sdk(path: Path | None) -> Path | None:
+        if path is None:
+            return None
+        for candidate in (path, path / "sdk"):
+            if ((candidate / "include" / "slang.h").is_file()
+                    and (candidate / "lib").is_dir()
+                    and (candidate / "bin").is_dir()):
+                return candidate
+        return None
+
+    def _cached_sdk(self, asset_suffix: str) -> Path | None:
+        candidates = []
+        configured = os.environ.get("HORIZON_SLANG_SDK_DIR")
+        if configured:
+            candidates.append(Path(configured).expanduser())
+        candidates.append(self._cache_root() / f"slang-{self.version}-{asset_suffix}")
+        for candidate in candidates:
+            if sdk := self._valid_sdk(candidate):
+                self.output.info(f"Using cached Slang SDK: {sdk}")
+                return sdk
+        return None
+
+    def _download_sdk(self, asset_suffix: str, sha256: str) -> Path:
+        cache_root = self._cache_root()
+        destination = cache_root / f"slang-{self.version}-{asset_suffix}"
+        if destination.exists():
+            shutil.rmtree(destination)
+        cache_root.mkdir(parents=True, exist_ok=True)
+        asset_name = f"slang-{self.version}-{asset_suffix}.zip"
+        get(
+            self,
+            url=(os.environ.get("SLANG_DOWNLOAD_BASE") or self.homepage)
+                + f"/releases/download/v{self.version}/{asset_name}",
+            sha256=sha256,
+            destination=str(destination),
+            strip_root=False,
+        )
+        if sdk := self._valid_sdk(destination):
+            return sdk
+        raise ConanException(f"Downloaded Slang SDK is incomplete: {destination}")
+
     def validate(self):
         if not self._asset():
             raise ConanInvalidConfiguration(
@@ -70,16 +125,9 @@ class SlangConan(ConanFile):
 
     def package(self):
         asset_suffix, sha256 = self._asset()
-        asset_name = f"slang-{self.version}-{asset_suffix}.zip"
-        sdk_dir = os.path.join(self.build_folder, "sdk")
-        get(
-            self,
-            url=(os.environ.get("SLANG_DOWNLOAD_BASE") or self.homepage)
-                + f"/releases/download/v{self.version}/{asset_name}",
-            sha256=sha256,
-            destination=sdk_dir,
-            strip_root=False,
-        )
+        sdk_dir = self._cached_sdk(asset_suffix)
+        if sdk_dir is None:
+            sdk_dir = self._download_sdk(asset_suffix, sha256)
 
         copy(self, "LICENSE", src=sdk_dir, dst=os.path.join(self.package_folder, "licenses"), keep_path=False)
         copy(self, "*", src=os.path.join(sdk_dir, "include"), dst=os.path.join(self.package_folder, "include"), keep_path=True)

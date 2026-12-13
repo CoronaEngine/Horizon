@@ -2,6 +2,12 @@
 //
 
 #include "slang_compiler.h"
+
+#include <algorithm>
+#include <fstream>
+#include <iterator>
+#include <string_view>
+#include <unordered_map>
 #include <chrono>
 #include <atomic>
 #include <random>
@@ -359,15 +365,87 @@ SlangShaderCompiler::~SlangShaderCompiler() noexcept {
     if (global_session_) global_session_->release();
 }
 
+namespace {
+
+// Resolves '#include' of an external shader library from the source text the
+// program already carries, and delegates every other path to the disk.
+class EmbeddedShaderFileSystem final : public ISlangFileSystem {
+public:
+    EmbeddedShaderFileSystem(const Function &first, const Function *second) {
+        add(first);
+        if (second != nullptr) add(*second);
+    }
+
+    SLANG_NO_THROW SlangResult SLANG_MCALL queryInterface(const SlangUUID &uuid, void **out_object) override {
+        if (out_object == nullptr) return SLANG_E_INVALID_ARG;
+        if (uuid == SLANG_UUID_ISlangFileSystem || uuid == SLANG_UUID_ISlangUnknown) {
+            *out_object = static_cast<ISlangFileSystem *>(this);
+            addRef();
+            return SLANG_OK;
+        }
+        return SLANG_E_NO_INTERFACE;
+    }
+    SLANG_NO_THROW uint32_t SLANG_MCALL addRef() override { return ++references_; }
+    SLANG_NO_THROW uint32_t SLANG_MCALL release() override {
+        const uint32_t remaining = --references_;
+        if (remaining == 0u) delete this;
+        return remaining;
+    }
+    SLANG_NO_THROW void *SLANG_MCALL castAs(const SlangUUID &uuid) override {
+        return uuid == SLANG_UUID_ISlangFileSystem ? static_cast<ISlangFileSystem *>(this) : nullptr;
+    }
+
+    SLANG_NO_THROW SlangResult SLANG_MCALL loadFile(const char *path, ISlangBlob **out_blob) override {
+        if (out_blob == nullptr) return SLANG_E_INVALID_ARG;
+        const std::string normalized = normalize(path);
+        // The include may arrive with a search directory in front of it.
+        for (const auto &[name, source] : files_) {
+            if (normalized == name || normalized.ends_with("/" + name)) {
+                *out_blob = slang_createBlob(source.data(), source.size());
+                return *out_blob != nullptr ? SLANG_OK : SLANG_E_OUT_OF_MEMORY;
+            }
+        }
+        // Everything else (device builtins, cached stages) is an ordinary file.
+        std::ifstream file{path == nullptr ? "" : path, std::ios::binary};
+        if (!file) return SLANG_E_NOT_FOUND;
+        const std::string content{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+        *out_blob = slang_createBlob(content.data(), content.size());
+        return *out_blob != nullptr ? SLANG_OK : SLANG_E_OUT_OF_MEMORY;
+    }
+
+private:
+    void add(const Function &function) {
+        function.for_each_embedded_source([&](const EmbeddedShaderFile &file) {
+            files_.emplace(normalize(file.name), file.source);
+        });
+    }
+    [[nodiscard]] static std::string normalize(std::string_view path) {
+        std::string result{path};
+        std::replace(result.begin(), result.end(), '\\', '/');
+        return result;
+    }
+
+    std::unordered_map<std::string, std::string> files_;
+    uint32_t references_{1u};
+};
+
+}// namespace
+
 slang::ISession *SlangShaderCompiler::session_for(ShaderExecutionMode mode) const noexcept {
     auto &session = sessions_[static_cast<size_t>(mode)];
     if (!session) session = create_session(mode);
     return session;
 }
 
-slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode) const noexcept {
+slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode, const Function *first,
+                                                     const Function *second) const noexcept {
     if (!global_session_) {
-        auto result = slang::createGlobalSession(&global_session_);
+        // External shader libraries may be GLSL, which needs the optional
+        // front-end enabled before the global session exists.
+        // Keep the struct default member initializers: structureSize must stay valid.
+        SlangGlobalSessionDesc global_desc;
+        global_desc.enableGLSL = true;
+        auto result = slang::createGlobalSession(&global_desc, &global_session_);
         OC_ERROR_IF(SLANG_FAILED(result) || !global_session_, "Slang global session creation failed");
     }
     slang::TargetDesc target{};
@@ -423,6 +501,15 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode) c
     session_desc.searchPaths             = search_paths;
     session_desc.searchPathCount         = 1;
     session_desc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_ROW_MAJOR;
+    // '#include "*.glsl"' inside a Slang stage is parsed with the GLSL syntax.
+    session_desc.allowGLSLSyntax = true;
+    // External shader libraries are carried by the program: their includes are
+    // served from memory, every other path still comes from the disk.
+    if (first != nullptr) {
+        // The file system lives as long as the process: sessions hold their own
+        // reference and outlive the compiler's per-program bookkeeping.
+        session_desc.fileSystem = new EmbeddedShaderFileSystem(*first, second);
+    }
 
     slang::ISession *session = nullptr;
     auto result = global_session_->createSession(session_desc, &session);
@@ -432,6 +519,8 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode) c
 
 VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, uint3 workgroup_size,
                                                       const ShaderCompilationContext &context) const noexcept {
+    OC_ERROR_IF(function.has_raster_interface(),
+                "Raster shader compilation requires a raster pipeline, not the Vulkan compute compiler");
     switch_profile::Scope profile{"SlangShaderCompiler::compile_program", "slang"};
     std::lock_guard lock(compile_mutex_);
     const auto fma_mode = context.options.float32_fma_mode;
@@ -476,6 +565,9 @@ VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, u
         // builtin search directory. Include both candidates in the cache key.
         if (header.is_relative()) key = hash64(key, RHIContext::read_file(builtin_dir / header));
     });
+    function.for_each_embedded_source([&](const EmbeddedShaderFile &file) {
+        key = hash64(key, string_view{file.name}, string_view{file.source});
+    });
 #ifdef __APPLE__
     key = hash64(key, string_view("moltenvk-volatile-loads"));
 #endif
@@ -496,10 +588,10 @@ VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, u
             OC_INFO_FORMAT("shader SPIR-V cache miss: {}.spv", name);
             const auto start = std::chrono::steady_clock::now();
             if (!module) {
-                if (has_literal_header) {
+                if (has_literal_header || function.has_embedded_sources()) {
                     // A Slang session remembers included files by path. Start
                     // a fresh session when compiling a literal-backed cache miss.
-                    literal_session.attach(create_session(mode));
+                    literal_session.attach(create_session(mode, &function));
                     session = literal_session.get();
                 }
                 Slang::ComPtr<slang::IBlob> diagnostics;
@@ -525,6 +617,76 @@ VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, u
             OC_INFO_FORMAT("shader SPIR-V cache hit: {}.spv", name);
         }
         program.modules.push_back({stage.stage, stage.entry, std::move(spirv)});
+    }
+    return program;
+}
+
+VkShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vertex,
+                                                            const Function &fragment,
+                                                            const ShaderCompilationContext &context) const noexcept {
+    switch_profile::Scope profile{"SlangShaderCompiler::compile_raster_program", "slang"};
+    std::lock_guard lock(compile_mutex_);
+    auto *session = session_for(ShaderExecutionMode::Compute);
+    // Embedded shader libraries are served to the compiles below from memory.
+    Slang::ComPtr<slang::ISession> embedded_session;
+    if (vertex.has_embedded_sources() || fragment.has_embedded_sources()) {
+        embedded_session.attach(create_session(ShaderExecutionMode::Compute, &vertex, &fragment));
+        session = embedded_session.get();
+    }
+    auto emitted = AstToSlangSource::generate_raster_pipeline(
+        vertex, fragment, context, Env::code_obfuscation(), device_->supports_warp32());
+    OC_ERROR_IF(emitted.vertex.source.empty() || emitted.fragment.source.empty(),
+                "Raster Slang source generation failed for ", context.description);
+
+    constexpr Stage raster_stages[] = {
+        {VK_SHADER_STAGE_VERTEX_BIT, "vertex", "main"},
+        {VK_SHADER_STAGE_FRAGMENT_BIT, "fragment", "main"},
+    };
+    const string *bodies[] = {&emitted.vertex.source, &emitted.fragment.source};
+
+    const auto cache_dir = device_->context()->cache_directory() / "slang_cache";
+    fs::create_directories(cache_dir);
+    VkShaderProgram program{ShaderExecutionMode::Compute, {}};
+    Slang::ComPtr<slang::IModule> module;
+    for (size_t index = 0u; index < 2u; ++index) {
+        // The emitted body expects the device builtins, exactly like compute.
+        // Raster stages never trace, so the dispatch feature macros stay off.
+        const string source = "#define OC_RAY_QUERY 0\n#define OC_RAY_PIPELINE 0\n"
+                              "#define OC_PRIMITIVE_CULLING 0\n"
+                              "#include \"slang_device_resource.slang\"\n"
+                              "#include \"slang_device_math.slang\"\n" +
+                              *bodies[index];
+        const string name = ocarina::format(
+            "ocarina_raster_{}_{}_{:x}", context.description,
+            index == 0u ? "vert" : "frag",
+            [&] {
+                // The emitted stage only names its embedded libraries, so their
+                // content must join the key or edits would hit a stale cache.
+                auto key_hash = hash64(source, string_view(global_session_->getBuildTagString()));
+                for (const Function *library_source : {&vertex, &fragment}) {
+                    library_source->for_each_embedded_source([&](const EmbeddedShaderFile &file) {
+                        key_hash = hash64(key_hash, string_view{file.name}, string_view{file.source});
+                    });
+                }
+                return key_hash;
+            }());
+        const auto path = cache_dir / (name + ".spv");
+        const auto diagnostic = cache_dir / (name + ".slang");
+        if (!fs::exists(diagnostic)) write_cache_file(diagnostic, source.data(), source.size());
+        auto spirv = read_spirv(path);
+        if (spirv.empty()) {
+            OC_INFO_FORMAT("raster shader SPIR-V cache miss: {}.spv", name);
+            Slang::ComPtr<slang::IBlob> diagnostics;
+            module.attach(session->loadModuleFromSourceString(name.c_str(), nullptr, source.c_str(),
+                                                             diagnostics.writeRef()));
+            report_diagnostics(diagnostics.get());
+            OC_ERROR_IF(!module, "Slang raster source failed for ", diagnostic.string());
+            spirv = compile_entry(session, module.get(), raster_stages[index]);
+            write_cache_file(path, spirv.data(), spirv.size() * sizeof(uint32_t));
+        } else {
+            OC_INFO_FORMAT("raster shader SPIR-V cache hit: {}.spv", name);
+        }
+        program.modules.push_back({raster_stages[index].stage, raster_stages[index].entry, std::move(spirv)});
     }
     return program;
 }
