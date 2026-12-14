@@ -27,11 +27,10 @@
 #include OCARINA_HLSL(shaders/lighting.hlsl)
 #include OCARINA_SLANG(shaders/pattern.slang)
 
-#include <GLFW/glfw3.h>
-#if defined(_WIN32)
-#define GLFW_EXPOSE_NATIVE_WIN32
+#include <SDL3/SDL.h>
+#if defined(__APPLE__)
+#include <SDL3/SDL_metal.h>
 #endif
-#include <GLFW/glfw3native.h>
 
 #include <array>
 #include <chrono>
@@ -129,23 +128,31 @@ std::array<Vertex, 24> rotate_cube(const std::array<Vertex, 24> &source, float s
 int main(int argc, char **argv) {
     using namespace ocarina;
 
-    if (!glfwInit()) {
-        std::cerr << "Ocarina rasterization example: GLFW initialization failed\n";
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::cerr << "Ocarina rasterization example: SDL initialization failed\n";
         return 1;
     }
-    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
-    glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
-    GLFWwindow *window = glfwCreateWindow(kWidth, kHeight, "ocarina_rasterization", nullptr, nullptr);
+    SDL_Window *window = SDL_CreateWindow("ocarina_rasterization", kWidth, kHeight, SDL_WINDOW_VULKAN);
     if (window == nullptr) {
         std::cerr << "Ocarina rasterization example: cannot create a window\n";
-        glfwTerminate();
+        SDL_Quit();
         return 1;
     }
+    SDL_PropertiesID window_properties = SDL_GetWindowProperties(window);
+#if defined(_WIN32)
+    void *native_window = SDL_GetPointerProperty(window_properties, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+#elif defined(__linux__)
+    void *native_window = reinterpret_cast<void *>(static_cast<uintptr_t>(
+        SDL_GetNumberProperty(window_properties, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0)));
+#elif defined(__APPLE__)
+    SDL_MetalView metal_view = SDL_Metal_CreateView(window);
+    void *native_window = metal_view;
+#else
+    void *native_window = nullptr;
+#endif
 
     // Offscreen fallback (snapshots): a frame image fed from the readback target.
-    const void *native_window = glfwGetWin32Window(window);
-    HardwareDisplayer display(const_cast<void *>(native_window));
+    HardwareDisplayer display(native_window);
     HardwareImage frame_image{kWidth, kHeight, HardwareImage::Format::RGBA8_SRGB};
     HardwareExecutor executor;
     std::vector<uint8_t> pixels(static_cast<size_t>(kWidth) * kHeight * 4u);
@@ -266,16 +273,22 @@ int main(int argc, char **argv) {
         uint32_t benchmark_count = 0u;
         uint32_t frames = 0u;
 
-        double previous = glfwGetTime();
-        while (!glfwWindowShouldClose(window)) {
-            glfwPollEvents();
+        double previous = static_cast<double>(SDL_GetTicks()) / 1000.0;
+        bool running = true;
+        SDL_Event event;
+        while (running) {
+            while (SDL_PollEvent(&event)) {
+                if (event.type == SDL_EVENT_QUIT) {
+                    running = false;
+                }
+            }
 
-            const double now = glfwGetTime();
+            const double now = static_cast<double>(SDL_GetTicks()) / 1000.0;
             const double elapsed = now - previous;
             previous = now;
             const auto title = std::format("ocarina_rasterization | {:.1f} FPS | {:.2f} ms",
                                            1.0 / elapsed, elapsed * 1000.0);
-            glfwSetWindowTitle(window, title.c_str());
+            SDL_SetWindowTitle(window, title.c_str());
 
             // Snapshots use a fixed pose so two runs are comparable.
             const float animation_time = snapshot_path.empty() ? static_cast<float>(now) : 1.f;
@@ -347,12 +360,22 @@ int main(int argc, char **argv) {
         stream << commit();
     } catch (const std::exception &error) {
         std::cerr << "Ocarina rasterization example: " << error.what() << '\n';
-        glfwDestroyWindow(window);
-        glfwTerminate();
+#if defined(__APPLE__)
+        if (metal_view != nullptr) {
+            SDL_Metal_DestroyView(metal_view);
+        }
+#endif
+        SDL_DestroyWindow(window);
+        SDL_Quit();
         return 1;
     }
 
-    glfwDestroyWindow(window);
-    glfwTerminate();
+#if defined(__APPLE__)
+    if (metal_view != nullptr) {
+        SDL_Metal_DestroyView(metal_view);
+    }
+#endif
+    SDL_DestroyWindow(window);
+    SDL_Quit();
     return 0;
 }

@@ -61,7 +61,7 @@ if(HORIZON_BUILD_OCARINA)
     target_link_libraries(OcarinaRasterizationExample PRIVATE
         Horizon
         ocarina-native
-        horizon::glfw
+        horizon::sdl
         horizon::vulkan_headers
         vulkan-memory-allocator::vulkan-memory-allocator)
     # Reflect the external shader files into typed C++ proxies at build time.
