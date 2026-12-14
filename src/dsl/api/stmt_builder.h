@@ -448,6 +448,9 @@ public:
         return *this;
     }
 
+    [[nodiscard]] Var<T> &var() noexcept { return var_; }
+    [[nodiscard]] ScopeStmt *body() const noexcept { return for_stmt_->body(); }
+
     template<typename Body>
     void operator/(Body &&body) noexcept {
         Function::current()->with(for_stmt_->body(), [&]() noexcept {
@@ -487,6 +490,264 @@ auto range_with_source_location(const string &str, Args &&...args) noexcept {
     comment(str);
     return range(OC_FORWARD(args)...);
 }
+
+// ── Statement-macro contexts ────────────────────────────────────────────────
+//
+// The control-flow macros expand to C++ `for`/`if` statements that declare one
+// of these guards in the loop header. A constructor records the AST node and
+// enters its branch scope, the destructor leaves it, and the user's `{ ... }`
+// block is the body of that statement. No callable is created or invoked, so a
+// debugger's stack shows the DSL body frames instead of an operator() call,
+// while the generated AST is identical to the callable form.
+
+class StmtOnce {
+private:
+    bool done_{false};
+
+public:
+    [[nodiscard]] bool once() noexcept {
+        if (done_) { return false; }
+        done_ = true;
+        return true;
+    }
+};
+
+// `$if`: records the then branch on the first pass and the else branch on the
+// second, exactly like Helicon's `$IF`: the enclosing `for` runs twice, the
+// condition reports true on the then pass and false on the else pass, so the
+// `else` statement written after the macro becomes the second pass. A missing
+// `$else` simply records nothing on the second pass.
+class IfContext {
+private:
+    Function *function_{};
+    IfStmt *if_{};
+    ocarina::vector<ScopeStmt *> scopes_{};
+    uint8_t phase_{0};
+
+    void enter(ScopeStmt *scope) {
+        function_->push_scope(scope);
+        scopes_.push_back(scope);
+    }
+
+public:
+    template<typename Condition>
+    requires concepts::bool_able<expr_value_t<Condition>>
+    IfContext(const string &location, Condition &&condition)
+        : function_(Function::current()) {
+        comment(location);
+        if_ = function_->if_(extract_expression(OC_FORWARD(condition)));
+        enter(if_->true_branch());
+    }
+
+    ~IfContext() {
+        while (!scopes_.empty()) { leave(); }
+    }
+
+    void leave() {
+        OC_ASSERT(!scopes_.empty());
+        function_->pop_scope();
+        scopes_.pop_back();
+    }
+
+    // `$else` / `$elif`: leave the then branch, record the else branch instead.
+    void begin_else() {
+        leave();
+        enter(if_->false_branch());
+    }
+
+    // for-loop condition: then pass, else pass, done.
+    [[nodiscard]] bool next() noexcept {
+        if (phase_ == 0) {
+            phase_ = 1;
+            return true;
+        }
+        if (phase_ == 1) {
+            phase_ = 2;
+            return true;
+        }
+        return false;
+    }
+
+    // if-condition: true while recording the then branch. Takes the else pass
+    // down the `else` statement, which records the other branch.
+    [[nodiscard]] bool branch() noexcept { return phase_ == 1; }
+};
+
+class ElseContext {
+private:
+    IfContext *if_context_{};
+    StmtOnce once_{};
+
+public:
+    explicit ElseContext(IfContext &if_context) : if_context_(&if_context) {
+        if_context_->begin_else();
+    }
+    ~ElseContext() { if_context_->leave(); }
+    [[nodiscard]] bool once() noexcept { return once_.once(); }
+};
+
+// `$for`: `begin()` enters the loop body before the loop variable copy is
+// declared, so the copy lands in the body exactly like the callable form did.
+template<typename Builder>
+class ForContext {
+private:
+    Builder builder_;
+    Function *function_{};
+    StmtOnce once_{};
+    StmtOnce body_once_{};
+    bool body_entered_{false};
+
+public:
+    ForContext(const string &symbol, Builder &&builder)
+        : builder_(OC_FORWARD(builder)), function_(Function::current()) {
+        builder_.set_var_symbol(symbol);
+    }
+
+    ~ForContext() {
+        if (body_entered_) { function_->pop_scope(); }
+    }
+
+    [[nodiscard]] bool begin() noexcept {
+        if (!once_.once()) { return false; }
+        function_->push_scope(builder_.body());
+        body_entered_ = true;
+        return true;
+    }
+
+    [[nodiscard]] bool enter_body() noexcept { return body_once_.once(); }
+
+    [[nodiscard]] auto &var() noexcept { return builder_.var(); }
+};
+
+template<typename... Args>
+auto make_for_context(const string &location, const string &symbol, Args &&...args) noexcept {
+    comment(location);
+    return ForContext<decltype(detail::range(OC_FORWARD(args)...))>(symbol,
+                                                                    detail::range(OC_FORWARD(args)...));
+}
+
+class WhileContext {
+private:
+    Function *function_{};
+    StmtOnce once_{};
+
+public:
+    explicit WhileContext(const string &location)
+        : function_(Function::current()) {
+        comment(location);
+        LoopStmt *loop = function_->loop();
+        function_->push_scope(loop->body());
+    }
+
+    // Runs as the `if` condition of the single loop-body pass, i.e. after the
+    // loop body scope is active: the condition's temporary assignments land
+    // inside the loop, so the device re-evaluates them every iteration.
+    // `if (!(condition)) break;` is recorded before the user's body.
+    template<typename Condition>
+    [[nodiscard]] bool begin(Condition &&condition) {
+        IfStmt *check = function_->if_(extract_expression(!OC_FORWARD(condition)));
+        function_->push_scope(check->true_branch());
+        function_->break_();
+        function_->pop_scope();
+        return true;
+    }
+
+    [[nodiscard]] bool once() noexcept { return once_.once(); }
+    ~WhileContext() { function_->pop_scope(); }
+};
+
+class LoopContext {
+private:
+    Function *function_{};
+    StmtOnce once_{};
+
+public:
+    explicit LoopContext(const string &location)
+        : function_(Function::current()) {
+        comment(location);
+        LoopStmt *loop = function_->loop();
+        function_->push_scope(loop->body());
+    }
+
+    ~LoopContext() { function_->pop_scope(); }
+    [[nodiscard]] bool once() noexcept { return once_.once(); }
+};
+
+class SwitchContext {
+private:
+    Function *function_{};
+    StmtOnce once_{};
+
+public:
+    template<typename T>
+    requires concepts::switch_able<expr_value_t<T>>
+    SwitchContext(const string &location, T &&value)
+        : function_(Function::current()) {
+        comment(location);
+        SwitchStmt *stmt = function_->switch_(extract_expression(OC_FORWARD(value)));
+        function_->push_scope(stmt->body());
+    }
+
+    ~SwitchContext() { function_->pop_scope(); }
+    [[nodiscard]] bool once() noexcept { return once_.once(); }
+};
+
+class CaseContext {
+private:
+    Function *function_{};
+    StmtOnce once_{};
+
+public:
+    template<typename CaseExpr>
+    requires concepts::integral<CaseExpr>
+    CaseContext(SwitchContext &, const string &location, CaseExpr &&value)
+        : function_(Function::current()) {
+        comment(location);
+        SwitchCaseStmt *stmt = function_->switch_case(extract_expression(OC_FORWARD(value)));
+        function_->push_scope(stmt->body());
+    }
+
+    ~CaseContext() { function_->pop_scope(); }
+    [[nodiscard]] bool once() noexcept { return once_.once(); }
+};
+
+class DefaultContext {
+private:
+    Function *function_{};
+    StmtOnce once_{};
+
+public:
+    DefaultContext(SwitchContext &, const string &location)
+        : function_(Function::current()) {
+        comment(location);
+        SwitchDefaultStmt *stmt = function_->switch_default();
+        function_->push_scope(stmt->body());
+    }
+
+    ~DefaultContext() { function_->pop_scope(); }
+    [[nodiscard]] bool once() noexcept { return once_.once(); }
+};
+
+class ScopeContext {
+private:
+    Function *function_{};
+    string location_;
+    StmtOnce once_{};
+
+public:
+    explicit ScopeContext(string location)
+        : function_(Function::current()), location_(ocarina::move(location)) {
+        comment("start " + location_);
+        function_->push_scope(function_->scope());
+    }
+
+    ~ScopeContext() {
+        function_->pop_scope();
+        comment("end " + location_);
+    }
+
+    [[nodiscard]] bool once() noexcept { return once_.once(); }
+};
 
 }// namespace detail
 

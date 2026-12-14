@@ -137,6 +137,12 @@ ocarina_add_test(test-compute-uniforms CATEGORY codegen SOURCES
     ../backends/vulkan_compute/ast_to_slang_source.cpp)
 target_link_libraries(test-codegen-compute-uniforms PRIVATE ocarina-generator
     horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+# The statement macros expand to plain C++ statements (no per-statement lambda).
+ocarina_add_test(test-control-flow CATEGORY codegen SOURCES
+    codegen/test_control_flow.cpp
+    ../backends/vulkan_compute/ast_to_slang_source.cpp)
+target_link_libraries(test-codegen-control-flow PRIVATE ocarina-generator
+    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
 ocarina_add_test(test-raster-pipeline CATEGORY codegen SOURCES
     codegen/test_raster_pipeline.cpp
     ../backends/vulkan_compute/ast_to_slang_source.cpp)

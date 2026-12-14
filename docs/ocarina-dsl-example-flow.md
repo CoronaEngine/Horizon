@@ -223,55 +223,60 @@ Float sphere_distance = length(position) - 1.f;
    `current_scope()->add_stmt(ret)` 挂到当前 `ScopeStmt`。
 
 当前作用域由 [`Function::current_scope()`](../src/ast/function.cpp#L279) 决定：
-函数体自身是 `body_`，进入 `$if`/`$for` 时通过
-[`Function::with()`](../src/ast/function.h#L261) 临时 push 对应的 `ScopeStmt`。
+函数体自身是 `body_`，进入 `$if`/`$for` 时由语句宏的 RAII 守卫调用
+[`Function::push_scope()`](../src/ast/function.h#L300) / `pop_scope()` 临时进入、
+离开对应的 `ScopeStmt`。
 
-#### `$if`
+#### 控制语句：不产生 lambda
 
-宏定义在 [`syntax.h:13`](../src/dsl/api/syntax.h#L13)。展开后大致是：
+`$if` / `$else` / `$elif` / `$for` / `$while` / `$loop` / `$switch` / `$case` /
+`$default` / `$scope` 都展开成**普通的 C++ 语句**：宏在 `for` 头部声明一个
+RAII 守卫对象，用户的 `{ ... }` 代码块就是该语句的循环体/分支体。守卫的构造
+函数创建 AST 节点并 `push_scope()` 进入对应作用域，析构函数 `pop_scope()` 离开。
+因此：
 
-```cpp
-IfStmtBuilder::create_with_source_location(...) / [&] { ... }
-```
+- 调试时调用栈里只有用户自己的 DSL 代码帧，没有每个语句一层的
+  `operator()` / lambda 帧；
+- 生成的 AST 与旧的 callable builder 完全一致（语句节点、作用域、注释顺序都不变）；
+- 语法接近原生 C++：`$if (c) { ... } $else { ... }`、`$for (i, 0, n) { ... }`。
 
-- [`IfStmtBuilder::create()`](../src/dsl/api/stmt_builder.h#L130) 调用
-  `Function::if_(extract_expression(condition))`，生成 `IfStmt`；条件表达式
-  如果是 host `bool` 会变成 `LiteralExpr`。
-- `/ [&]` 在 [`IfStmtBuilder::operator/`](../src/dsl/api/stmt_builder.h#L142)
-  中执行 `Function::with(if_->true_branch(), body)`。
-- `$else` 展开为 `% [&]`，走
-  [`IfStmtBuilder::operator%`](../src/dsl/api/stmt_builder.h#L153) 进入 false 分支。
-- `IfStmt` 内部有 `condition_`、`true_branch_`、`false_branch_` 两个
-  `ScopeStmt`（[`statement.h:172`](../src/ast/statement.h#L172)）。
-
-#### `$for`
-
-宏定义在 [`syntax.h:47`](../src/dsl/api/syntax.h#L47)，展开为
-`range_with_source_location(...)`。示例：
+宏展开示意：
 
 ```cpp
-$for(step, 96u) {
-    ...
-    $break;
-};
+// $if(c) { A } $else { B }
+for (::ocarina::detail::IfContext _oc_if("if: ...", c); _oc_if.next();)
+    if (_oc_if.branch()) { A }
+    else for (::ocarina::detail::ElseContext _oc_else(_oc_if); _oc_else.once();) { B }
+
+// $for(i, 0, n) { ... }
+for (auto _oc_for = ::ocarina::detail::make_for_context("for: ...", "i", 0, n); _oc_for.begin();)
+    for (auto i = _oc_for.var(); _oc_for.enter_body();) { ... }
+
+// $while(c) { ... }
+for (::ocarina::detail::WhileContext _oc_while("while: ..."); _oc_while.once();)
+    if (_oc_while.begin(c)) { ... }
 ```
 
-处理链：
+- [`IfContext`](../src/dsl/api/stmt_builder.h) 构造时调用
+  `Function::if_(extract_expression(condition))` 生成 `IfStmt`，并 push
+  `true_branch()`；`$else` 的 `ElseContext` 先 pop true 分支再 push false 分支；
+  `$elif` 只是 `$else $if(...)` 的语法糖（与 Helicon 相同，没有独立实现）。
+  与 Helicon 的 `$IF` 一样，`$if` 的 `for` 会走**两趟**：`next()` 第一趟返回
+  true 记录 then 分支，第二趟返回 true 记录 else 分支，所以 `$else` 不需要
+  额外的状态变量。
+- [`ForContext`](../src/dsl/api/stmt_builder.h) 复用 `ForStmtBuilder`：
+  `begin()` 在循环变量拷贝之前进入 `ForStmt::body_` 作用域，因此循环体里的
+  局部变量归属正确；`ForStmt` 的节点字段仍是 `var_`、`condition_`、`step_`、
+  `body_`（[`statement.h:256`](../src/ast/statement.h#L256)）。
+- `$while` 仍展开为 `loop { if (!cond) break; body }`；条件在**进入循环体之后**
+  求值（`begin(cond)` 作为单次循环体的 `if` 条件调用），因此条件的临时赋值落在
+  循环体内，每轮设备迭代都会重新求值。`$loop` / `$scope` / `$switch` 只是创建
+  对应节点并进入其作用域。
+- `$break` / `$continue` 直接调用
+  [`syntax::break_()`](../src/dsl/api/stmt_builder.h#L350)，不再依赖 lambda 形参。
 
-1. [`range_with_source_location()`](../src/dsl/api/stmt_builder.h#L486) 调用
-   `range(96)`，进入
-   [`ForStmtBuilder`](../src/dsl/api/stmt_builder.h#L420)。
-2. `ForStmtBuilder` 创建循环变量 `Var<T>`、上界 `end_`、步长 `step_`；
-   它生成比较表达式和“负步长时反向比较”的 `ConditionalExpr`，最后调用
-   [`Function::for_()`](../src/ast/function.cpp#L558) 生成 `ForStmt`。
-3. `set_var_symbol("step")` 把循环变量命名为 `step`。
-4. `/ [&]` 在 `ForStmt::body_` 作用域中执行 body；`step` 作为参数传入 lambda。
-5. `$break` 展开为 `break_("break: ...")`（[`syntax.h:28`](../src/dsl/api/syntax.h#L28)），
-   最终调用 [`Function::break_()`](../src/ast/function.cpp#L566)，在当前作用域生成
-   `BreakStmt`。
-
-`ForStmt` 的节点字段是 `var_`、`condition_`、`step_`、`body_`
-（[`statement.h:256`](../src/ast/statement.h#L256)）。
+旧的 callable builder（`ocarina::if_(cond, body)`、`loop(body)`、`for_range(...)`）
+仍然保留，供库内部和不需要宏的场景使用；两者生成相同的 AST。
 
 #### 纹理写入
 

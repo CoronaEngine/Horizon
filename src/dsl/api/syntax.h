@@ -10,49 +10,62 @@
 
 #define $sign_source_location ocarina::comment($source_location);
 
-#define $if(...) ::ocarina::detail::IfStmtBuilder::create_with_source_location("if: " + $source_location, __VA_ARGS__) / [&]() noexcept
-#define $else % [&]() noexcept
-#define $elif(...) *[&] {                                                                                           \
-    return ::ocarina::detail::IfStmtBuilder::create_with_source_location("elif: " + $source_location, __VA_ARGS__); \
-} / [&]
+// Control statements are ordinary C++ statements: the macro declares an RAII
+// guard in a `for` header and the user's `{ ... }` block is its body, so no
+// lambda is created (and none appears in a debugger's call stack). The guards
+// record the same AST nodes the callable builders do.
+//   $if (c) { a } $else { b }
+//   $if (c) { a } $elif (d) { b } $else { c }
+//   $for (i, 0, n) { ... }     $while (c) { ... }     $loop { ... }
+// `$elif` is sugar for `$else $if`, the way Helicon spells else-if; a native
+// `else` must not follow `$if` (the branch is recorded on the second pass).
+#define $if(...)                                                                                   \
+    for (::ocarina::detail::IfContext _oc_if("if: " + $source_location, __VA_ARGS__);              \
+         _oc_if.next();)                                                                           \
+        if (_oc_if.branch())
+
+#define $else else for (::ocarina::detail::ElseContext _oc_else(_oc_if); _oc_else.once();)
+
+#define $elif(...) $else $if(__VA_ARGS__)
 
 #define $comment(...) ::ocarina::comment(#__VA_ARGS__);
 
-#define $switch(...) ::ocarina::detail::SwitchStmtBuilder::create_with_source_location("switch: " + $source_location, __VA_ARGS__) \
-    *[&](::ocarina::Case case_,                                                                                                    \
-         ::ocarina::Default default_) noexcept
+#define $switch(...)                                                                               \
+    for (::ocarina::detail::SwitchContext _oc_switch("switch: " + $source_location, __VA_ARGS__);  \
+         _oc_switch.once();)
 
-#define $case(...) case_("switch case: " + $source_location, __VA_ARGS__) \
-    *[&](::ocarina::Break break_) noexcept
+#define $case(...)                                                                                 \
+    for (::ocarina::detail::CaseContext _oc_case(_oc_switch, "switch case: " + $source_location,   \
+                                                 __VA_ARGS__);                                     \
+         _oc_case.once();)
 
-#define $break break_("break: " + $source_location)
-#define $default default_("default: " + $source_location) *[&](::ocarina::Break break_) noexcept
-#define $continue continue_("continue: " + $source_location)
+#define $break ::ocarina::syntax::break_("break: " + $source_location)
+#define $default                                                                                   \
+    for (::ocarina::detail::DefaultContext _oc_default(_oc_switch,                                 \
+                                                       "default: " + $source_location);            \
+         _oc_default.once();)
+#define $continue ::ocarina::syntax::continue_("continue: " + $source_location)
 
 #define $super_break ::ocarina::syntax::break_("break: " + $source_location)
 #define $super_continue ::ocarina::syntax::continue_("break: " + $source_location)
 
-#define $loop ::ocarina::detail::LoopStmtBuilder::create_with_source_location("loop: " + $source_location) \
-    *[&](::ocarina::Continue continue_,                                                                    \
-         ::ocarina::Break break_) noexcept
+#define $loop                                                                                      \
+    for (::ocarina::detail::LoopContext _oc_loop("loop: " + $source_location); _oc_loop.once();)
 
-#define $while(...) ::ocarina::detail::LoopStmtBuilder::create_with_source_location("while: " + $source_location) / \
-                        [&]() noexcept {                                                                            \
-                            ::ocarina::if_(!(__VA_ARGS__), [&] {                                                    \
-                                ocarina::syntax::break_();                                                          \
-                            });                                                                                     \
-                        } *[&](::ocarina::Continue continue_,                                                       \
-                               ::ocarina::Break break_) noexcept
+#define $while(...)                                                                                \
+    for (::ocarina::detail::WhileContext _oc_while("while: " + $source_location); _oc_while.once();) \
+        if (_oc_while.begin(__VA_ARGS__))
 
-#define $for(v, ...) ::ocarina::detail::range_with_source_location("for: " + $source_location, __VA_ARGS__) \
-                             .set_var_symbol(#v) /                                                          \
-                         [&](auto v,                                                                        \
-                             ::ocarina::Continue continue_,                                                 \
-                             ::ocarina::Break break_) noexcept
+#define $for(v, ...)                                                                               \
+    for (auto _oc_for = ::ocarina::detail::make_for_context("for: " + $source_location, #v,        \
+                                                            __VA_ARGS__);                          \
+         _oc_for.begin();)                                                                          \
+        for (auto v = _oc_for.var(); _oc_for.enter_body();)
 
 #define $return(...) ::ocarina::return_(__VA_ARGS__)
 
-#define $scope ::ocarina::detail::ScopeStmtBuilder("scope " + $source_location) + [&]() noexcept
+#define $scope                                                                                     \
+    for (::ocarina::detail::ScopeContext _oc_scope("scope " + $source_location); _oc_scope.once();)
 
 #define $outline ::ocarina::detail::CallableOutlineBuilder("callable " + $source_location) % [&]() noexcept
 

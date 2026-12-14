@@ -296,6 +296,14 @@ public:
     }
     [[nodiscard]] const ScopeStmt *current_scope() const noexcept;
     [[nodiscard]] ScopeStmt *current_scope() noexcept;
+    // Explicit scope entry for the statement macros: their guards push a branch
+    // in the constructor and pop it in the destructor, so the generated AST is
+    // identical to `with()` without running the body through a callable.
+    void push_scope(ScopeStmt *scope) noexcept { scope_stack_.push_back(scope); }
+    void pop_scope() noexcept {
+        OC_ASSERT(!scope_stack_.empty());
+        scope_stack_.pop_back();
+    }
     template<typename Func>
     decltype(auto) with(ScopeStmt *scope, Func &&func) noexcept {
         ScopeGuard guard(scope_stack_, scope);
