@@ -217,36 +217,37 @@ int main(int argc, char **argv) {
                 $case(0u) {
                     roughness = 0.28f;
                     $break;
-                };
+                }
                 $case(1u) {
                     roughness = 0.30f;
                     $break;
-                };
+                }
                 $case(2u) {
                     roughness = 0.32f;
                     $break;
-                };
+                }
                 $case(3u) {
                     roughness = 0.34f;
                     $break;
-                };
+                }
                 $case(4u) {
                     roughness = 0.36f;
                     $break;
-                };
+                }
                 $default {
                     roughness = 0.38f;
                     $break;
-                };
-            };
+                }
+            }
             shader_library::lighting_hlsl::Material material{albedo, roughness};
 
-            // $for: average the two palette entries (the buffer stores the same
-            // tint twice).
+            // $for (init; cond; step): the native for header, with the loop
+            // variable declared in the init. Average the two palette entries (the
+            // buffer stores the same tint twice).
             Float3 palette_tint = make_float3(0.f);
-            $for(i, 0u, 2u) {
+            $for (Uint i = 0u; i < 2u; ++i) {
                 palette_tint += tint_palette.read(i, false).xyz();
-            };
+            }
             palette_tint *= 0.5f;
 
             // $while: fold the face index into a small exposure ramp.
@@ -255,7 +256,7 @@ int main(int argc, char **argv) {
             $while(steps > 0u) {
                 exposure *= 1.015f;
                 steps -= 1u;
-            };
+            }
 
             // $loop with $if / $break: three-step rim gain.
             Float rim = 1.f;
@@ -265,17 +266,20 @@ int main(int argc, char **argv) {
                 rim_steps += 1u;
                 $if(rim_steps == 3u) {
                     $break;
-                };
-            };
+                }
+            }
 
-            // $if / $else: checker contrast on the two halves of every face.
+            // $if / $else $if / $else: three contrast bands across every face.
             Float contrast = 0.85f;
-            $if(uv.y > 0.5f) {
+            $if(uv.y > 0.66f) {
                 contrast = 1.f;
+            }
+            $else $if(uv.y > 0.33f) {
+                contrast = 0.93f;
             }
             $else {
                 contrast = 0.85f;
-            };
+            }
 
             // sample() records the texture as a captured resource; the draw
             // packs its descriptor with the uniforms automatically.

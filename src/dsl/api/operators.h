@@ -166,3 +166,36 @@ OC_MAKE_DSL_ASSIGN_OP(<<)
 OC_MAKE_DSL_ASSIGN_OP(^)
 
 #undef OC_MAKE_DSL_ASSIGN_OP
+
+// `++`/`--` on an integral DSL variable, so a native `$for (Uint i = 0; i < n; ++i)`
+// header reads like C++. The update is recorded as the same `i += 1` assignment
+// the compound operators produce.
+template<typename T>
+requires (std::is_integral_v<T> && !std::is_same_v<T, bool>)
+ocarina::Var<T> &operator++(ocarina::Var<T> &value) noexcept {
+    value += T(1);
+    return value;
+}
+
+template<typename T>
+requires (std::is_integral_v<T> && !std::is_same_v<T, bool>)
+ocarina::Var<T> &operator--(ocarina::Var<T> &value) noexcept {
+    value -= T(1);
+    return value;
+}
+
+template<typename T>
+requires (std::is_integral_v<T> && !std::is_same_v<T, bool>)
+ocarina::Var<T> operator++(ocarina::Var<T> &value, int) noexcept {
+    ocarina::Var<T> previous(value.expression());
+    value += T(1);
+    return previous;
+}
+
+template<typename T>
+requires (std::is_integral_v<T> && !std::is_same_v<T, bool>)
+ocarina::Var<T> operator--(ocarina::Var<T> &value, int) noexcept {
+    ocarina::Var<T> previous(value.expression());
+    value -= T(1);
+    return previous;
+}

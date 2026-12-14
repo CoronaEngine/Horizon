@@ -23,8 +23,9 @@ void check(bool condition, const char *message) {
 }// namespace
 
 // The statement macros must build the same AST as the callable builders without
-// creating a lambda per statement: `$if`/`$else`/`$elif`, `$for`, `$while`,
-// `$loop` and `$switch` all expand to plain C++ statements with RAII guards.
+// creating a lambda per statement: `$if`/`$else`, `$for`, `$while`, `$loop` and
+// `$switch` all expand to plain C++ statements with RAII guards, and `$for`
+// takes a native `for (init; cond; step)` header.
 int main() {
     Kernel kernel = [&](BufferVar<uint32_t> output) {
         const Uint index = dispatch_idx().x;
@@ -33,41 +34,45 @@ int main() {
         $if(index == 0u) {
             branch = 1u;
         }
-        $elif(index == 1u) {
+        $else $if(index == 1u) {
             branch = 2u;
         }
         $else {
             branch = 3u;
-        };
+        }
 
-        $for(i, 0u, 4u) {
+        $for (Uint i = 0u; i < 4u; i += 1u) {
             branch += i;
             $if(i == 2u) {
                 $continue;
-            };
-        };
+            }
+        }
+
+        $for (Uint i = 0u; i < 2u; ++i) {
+            branch += i;
+        }
 
         $while(branch > 100u) {
             branch -= 1u;
-        };
+        }
 
         $loop {
             branch += 1u;
             $if(branch > 200u) {
                 $break;
-            };
-        };
+            }
+        }
 
         $switch(index % 4u) {
             $case(0u) {
                 branch = 4u;
                 $break;
-            };
+            }
             $default {
                 branch += 5u;
                 $break;
-            };
-        };
+            }
+        }
 
         output.write(index, branch);
     };
@@ -78,8 +83,8 @@ int main() {
     const auto emitted = AstToSlangSource::generate(*kernel.function(), context, false, false);
     std::cout << emitted.source << std::endl;
 
-    // if / elif / else: the elif chain is `$else $if`, so the generated else body
-    // holds the nested if (the preceding comment keeps it a block).
+    // if / else-if / else: `else $if` nests the next IfStmt in the else branch
+    // (the preceding comment keeps it a block).
     check(contains(emitted.source, "if ("), "missing if statement");
     check(contains(emitted.source, "} else {"), "missing else branch");
     check(contains(emitted.source, "for (;"), "missing for statement");
@@ -91,8 +96,8 @@ int main() {
     check(contains(emitted.source, "continue;"), "missing continue statement");
 
     // The RAII guards record the branches exactly once: the first if owns an
-    // else branch that holds the elif if, whose own else branch holds the final
-    // assignment.
+    // else branch that holds the else-if if, whose own else branch holds the
+    // final assignment.
     const IfStmt *first_if = nullptr;
     for (const Statement *statement : kernel.function()->body()->statements()) {
         if (auto *stmt = dynamic_cast<const IfStmt *>(statement)) {
@@ -103,15 +108,28 @@ int main() {
     check(first_if != nullptr, "the first $if did not create an IfStmt");
     check(!first_if->false_branch()->statements().empty(), "the $else branch is empty");
 
-    const IfStmt *elif = nullptr;
+    const IfStmt *else_if = nullptr;
     for (const Statement *statement : first_if->false_branch()->statements()) {
         if (auto *stmt = dynamic_cast<const IfStmt *>(statement)) {
-            elif = stmt;
+            else_if = stmt;
             break;
         }
     }
-    check(elif != nullptr, "the $elif did not nest an IfStmt in the else branch");
-    check(!elif->false_branch()->statements().empty(), "the chained $else branch is empty");
+    check(else_if != nullptr, "the $else $if did not nest an IfStmt in the else branch");
+    check(!else_if->false_branch()->statements().empty(), "the chained $else branch is empty");
+
+    // `$for (init; cond; step)`: two ForStmt nodes, each with its loop variable,
+    // condition and increment resolved from the native header.
+    size_t for_count = 0u;
+    for (const Statement *statement : kernel.function()->body()->statements()) {
+        if (auto *for_stmt = dynamic_cast<const ForStmt *>(statement)) {
+            ++for_count;
+            check(for_stmt->var() != nullptr, "the $for header did not resolve the loop variable");
+            check(for_stmt->condition() != nullptr, "the $for header did not capture the condition");
+            check(for_stmt->step() != nullptr, "the $for header did not resolve the step");
+        }
+    }
+    check(for_count == 2u, "the $for loops did not become ForStmt nodes");
 
     return EXIT_SUCCESS;
 }

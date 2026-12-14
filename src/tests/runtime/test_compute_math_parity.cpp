@@ -535,37 +535,37 @@ void test_control_flow(Device &device) {
     auto output = device.create_buffer<uint4>(count);
     Kernel kernel = [](BufferVar<uint4> out) {
         Callable transform = [](Int value) {
-            $if(value < 0) { $return(-value + 11); };
+            $if(value < 0) { $return(-value + 11); }
             return value * 3 + 5;
         };
         Uint id = dispatch_id();
         Int value = cast<int>(id) - 33;
         Int first = transform(value), second = transform(-value);
         Int total = 0;
-        $for(j, 0u, id % 11u + 1u) {
-            $if(j == 2u) { $continue; };
-            $if(j > 7u) { $break; };
+        $for (Uint j = 0u; j < id % 11u + 1u; j += 1u) {
+            $if(j == 2u) { $continue; }
+            $if(j > 7u) { $break; }
             $if((j & 1u) == 0u) { total += cast<int>(j) * 3; }
-            $else { total -= cast<int>(j); };
-        };
+            $else { total -= cast<int>(j); }
+        }
         Int selected = 0;
         $switch(id % 4u) {
-            $case(0u) { selected = 17; $break; };
-            $case(1u) { selected = -13; $break; };
-            $case(2u) { selected = 7; };
-            $default { selected += 5; $break; };
-        };
+            $case(0u) { selected = 17; $break; }
+            $case(1u) { selected = -13; $break; }
+            $case(2u) { selected = 7; }
+            $default { selected += 5; $break; }
+        }
         Uint iteration = 0u;
         Int while_sum = 0;
         $while(iteration < id % 7u + 1u) {
             iteration += 1u;
-            $if(iteration == 3u) { $continue; };
+            $if(iteration == 3u) { $continue; }
             while_sum += cast<int>(iteration);
-        };
+        }
         Var<array<int, 5>> local;
-        $for(j, 0u, 5u) { local[j] = value + cast<int>(j * j); };
+        $for (Uint j = 0u; j < 5u; ++j) { local[j] = value + cast<int>(j * j); }
         Int checksum = 0;
-        $for(j, 0u, 5u) { checksum += local[(j + id) % 5u]; };
+        $for (Uint j = 0u; j < 5u; ++j) { checksum += local[(j + id) % 5u]; }
         out.write(id, make_uint4(as<uint>(first + 2 * second), as<uint>(total), as<uint>(selected + while_sum), as<uint>(checksum)));
     };
     auto shader = device.compile(kernel, "compute-math-control-flow");

@@ -97,6 +97,13 @@ public:
     [[nodiscard]] auto size() const noexcept { return statements_.size(); }
     void add_stmt(const Statement *stmt) noexcept;
     void add_var(const Variable &variable) noexcept;
+    // Drops the last statement of the scope. Used by the native `$for` macro:
+    // the host loop records the step once as a normal assignment, which the
+    // ForStmt then represents by its own step expression.
+    void pop_stmt() noexcept {
+        OC_ASSERT(!statements_.empty());
+        statements_.pop_back();
+    }
     OC_MAKE_STATEMENT_COMMON
 };
 
@@ -272,6 +279,11 @@ public:
     [[nodiscard]] auto step() const noexcept { return step_; }
     [[nodiscard]] auto body() const noexcept { return &body_; }
     [[nodiscard]] auto body() noexcept { return &body_; }
+    // The native `$for` macro records the body while its init/condition are
+    // already known; the step expression only exists once the host loop reaches
+    // its third header clause, so it is filled in afterwards.
+    void set_var(const Expression *var) noexcept { var_ = var; }
+    void set_step(const Expression *step) noexcept { step_ = step; }
     OC_MAKE_STATEMENT_COMMON
 };
 

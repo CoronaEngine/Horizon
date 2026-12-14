@@ -308,8 +308,15 @@ using swizzle_decay = detail::swizzle_decay_impl<std::remove_cvref_t<T>>;
 OC_DEFINE_TEMPLATE_TYPE(swizzle_decay)
 
 template<typename T>
-[[nodiscard]] auto decay_swizzle(const T &t) noexcept {
-    return static_cast<swizzle_decay_t<T>>(t);
+[[nodiscard]] decltype(auto) decay_swizzle(const T &t) noexcept {
+    if constexpr (std::is_same_v<swizzle_decay_t<T>, T>) {
+        // Not a swizzle: hand the value through by reference. Copying a Var
+        // would materialize a new local, which turns every operator operand into
+        // a temporary statement.
+        return t;
+    } else {
+        return static_cast<swizzle_decay_t<T>>(t);
+    }
 }
 
 template<typename T, size_t N>

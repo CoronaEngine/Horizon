@@ -90,7 +90,7 @@ namespace detail {
             Uint row = linear / n;
             Uint col = linear % n;
             Float accum = 0.f;
-            $for(kk, k) {
+            $for (Uint kk = 0u; kk < k; kk += 1u) {
                 Uint lhs_index = select(trans_a,
                                         kk * m + row,
                                         row * k + kk);
@@ -98,10 +98,10 @@ namespace detail {
                                         col * k + kk,
                                         kk * n + col);
                 accum += lhs.read(lhs_index) * rhs.read(rhs_index);
-            };
+            }
             Float prev = out.read(linear);
             out.write(linear, alpha * accum + beta * prev);
-        };
+        }
     };
 
     auto compiled = device.compile(kernel, shader_desc);

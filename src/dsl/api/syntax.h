@@ -15,18 +15,17 @@
 // lambda is created (and none appears in a debugger's call stack). The guards
 // record the same AST nodes the callable builders do.
 //   $if (c) { a } $else { b }
-//   $if (c) { a } $elif (d) { b } $else { c }
-//   $for (i, 0, n) { ... }     $while (c) { ... }     $loop { ... }
-// `$elif` is sugar for `$else $if`, the way Helicon spells else-if; a native
-// `else` must not follow `$if` (the branch is recorded on the second pass).
+//   $if (c) { a } $else $if (d) { b } $else { c }
+//   $for (Uint i = 0; i < n; i += 1) { ... }      native for header
+//   $while (c) { ... }     $loop { ... }
+// A native `else` must not follow `$if` (the branch is recorded on the second
+// pass); write `$else { ... }` or `$else $if (...) { ... }` instead.
 #define $if(...)                                                                                   \
     for (::ocarina::detail::IfContext _oc_if("if: " + $source_location, __VA_ARGS__);              \
          _oc_if.next();)                                                                           \
         if (_oc_if.branch())
 
 #define $else else for (::ocarina::detail::ElseContext _oc_else(_oc_if); _oc_else.once();)
-
-#define $elif(...) $else $if(__VA_ARGS__)
 
 #define $comment(...) ::ocarina::comment(#__VA_ARGS__);
 
@@ -56,11 +55,13 @@
     for (::ocarina::detail::WhileContext _oc_while("while: " + $source_location); _oc_while.once();) \
         if (_oc_while.begin(__VA_ARGS__))
 
-#define $for(v, ...)                                                                               \
-    for (auto _oc_for = ::ocarina::detail::make_for_context("for: " + $source_location, #v,        \
-                                                            __VA_ARGS__);                          \
-         _oc_for.begin();)                                                                          \
-        for (auto v = _oc_for.var(); _oc_for.enter_body();)
+// The header clauses are written as in C++: `$for (Uint i = 0; i < n; i += 1)`.
+// `i` must be a DSL variable (Uint/Int/...) and the condition a device bool
+// expression; the step must update that variable (`i += 1`, `i -= 1`, `++i`).
+#define $for(...)                                                                                  \
+    for (::ocarina::detail::ForContext _oc_for("for: " + $source_location); _oc_for.once();)        \
+        for (__VA_ARGS__)                                                                          \
+            if (::ocarina::detail::ForBodyGuard _oc_for_body = _oc_for)
 
 #define $return(...) ::ocarina::return_(__VA_ARGS__)
 

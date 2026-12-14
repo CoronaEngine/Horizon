@@ -307,13 +307,13 @@ public:
     template<typename F>
     void for_each(F &&f, Uint start = 0u, Int end = 0) const noexcept {
         Uint _end = _count + end;
-        $for(i, start, _end) {
+        $for (Uint i = start; i < _end; i += 1u) {
             if constexpr (std::invocable<F, Var<T>>) {
                 f((*this)[i]);
             } else {
                 f(i, (*this)[i]);
             }
-        };
+        }
     }
 };
 

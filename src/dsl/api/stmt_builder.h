@@ -42,6 +42,12 @@ template<typename T>
 template<typename T>
 [[nodiscard]] inline Var<expr_value_t<T>> eval(const Expression *expr) noexcept {
     using RawType = expr_value_t<T>;
+    // A `$for` header builds its condition before the loop body exists; the
+    // expression must stay a pure tree (no materialized temporaries) so the
+    // condition is re-evaluated by the device on every iteration.
+    if (detail::for_header_suppressed()) {
+        return Var<RawType>(expr);
+    }
     return Var<RawType>(Expr<RawType>(expr));
 }
 
@@ -448,9 +454,6 @@ public:
         return *this;
     }
 
-    [[nodiscard]] Var<T> &var() noexcept { return var_; }
-    [[nodiscard]] ScopeStmt *body() const noexcept { return for_stmt_->body(); }
-
     template<typename Body>
     void operator/(Body &&body) noexcept {
         Function::current()->with(for_stmt_->body(), [&]() noexcept {
@@ -549,7 +552,7 @@ public:
         scopes_.pop_back();
     }
 
-    // `$else` / `$elif`: leave the then branch, record the else branch instead.
+    // `$else` (and `$else $if`): leave the then branch, record the else branch instead.
     void begin_else() {
         leave();
         enter(if_->false_branch());
@@ -586,45 +589,125 @@ public:
     [[nodiscard]] bool once() noexcept { return once_.once(); }
 };
 
-// `$for`: `begin()` enters the loop body before the loop variable copy is
-// declared, so the copy lands in the body exactly like the callable form did.
-template<typename Builder>
+// `$for (init; cond; step)`: the macro expands to a host `for` whose header is
+// written in plain C++. The host loop runs exactly one iteration and only
+// builds the AST:
+//   - the init is a normal DSL declaration (`Uint i = 0`), emitted before the
+//     loop together with the initial value;
+//   - the condition is a device bool expression; Var<bool>'s host conversion
+//     captures it on the first check and ends the host loop on the second;
+//   - the body is recorded while the ForStmt body scope is active;
+//   - the step clause runs after the body as an ordinary assignment, and the
+//     destructor turns it into the ForStmt's step (`i += 1`).
 class ForContext {
 private:
-    Builder builder_;
     Function *function_{};
-    StmtOnce once_{};
-    StmtOnce body_once_{};
-    bool body_entered_{false};
+    ScopeStmt *scope_{};
+    ForStmt *for_stmt_{};
+    size_t for_index_{0};
+    ForHeaderState state_{};
+    bool loop_created_{false};
+    bool started_{false};
 
 public:
-    ForContext(const string &symbol, Builder &&builder)
-        : builder_(OC_FORWARD(builder)), function_(Function::current()) {
-        builder_.set_var_symbol(symbol);
+    explicit ForContext(const string &location) noexcept
+        : function_(Function::current()), scope_(function_->current_scope()) {
+        comment(location);
+        state_.previous = current_for_header;
+        current_for_header = &state_;
     }
+
+    ForContext(const ForContext &) = delete;
+    ForContext &operator=(const ForContext &) = delete;
 
     ~ForContext() {
-        if (body_entered_) { function_->pop_scope(); }
+        current_for_header = state_.previous;
+        if (!loop_created_) {
+            OC_ERROR("$for needs a DSL loop variable in the init and a device bool condition, "
+                     "e.g. $for (Uint i = 0; i < n; i += 1)");
+            return;
+        }
+        const auto statements = scope_->statements();
+        if (statements.size() != for_index_ + 2u || statements[for_index_] != for_stmt_) {
+            OC_ERROR("$for step must update the loop variable once, e.g. i += 1 or ++i");
+            return;
+        }
+        const auto *assign = dynamic_cast<const AssignStmt *>(statements[for_index_ + 1u]);
+        if (assign == nullptr) {
+            OC_ERROR("$for step must update the loop variable once, e.g. i += 1 or ++i");
+            return;
+        }
+        const Expression *variable = assign->lhs();
+        if (dynamic_cast<const RefExpr *>(variable) == nullptr) {
+            OC_ERROR("$for init must declare the loop variable with a literal or another variable "
+                     "(e.g. Uint i = 0, Uint i = start); an expression such as Uint i = start + 1 "
+                     "is not supported - declare Uint i and use i = start + 1 as the init instead");
+            return;
+        }
+        const auto *combine = dynamic_cast<const BinaryExpr *>(assign->rhs());
+        if (combine == nullptr || combine->lhs() != variable) {
+            OC_ERROR("$for step must update the loop variable once, e.g. i += 1 or ++i");
+            return;
+        }
+        const Expression *step = nullptr;
+        if (combine->op() == BinaryOp::ADD) {
+            step = combine->rhs();
+        } else if (combine->op() == BinaryOp::SUB) {
+            step = function_->unary(combine->rhs()->type(), UnaryOp::NEGATIVE, combine->rhs());
+        } else {
+            OC_ERROR("$for step must update the loop variable once, e.g. i += 1 or ++i");
+            return;
+        }
+        for_stmt_->set_var(variable);
+        for_stmt_->set_step(step);
+        scope_->pop_stmt();
     }
 
-    [[nodiscard]] bool begin() noexcept {
-        if (!once_.once()) { return false; }
-        function_->push_scope(builder_.body());
-        body_entered_ = true;
+    [[nodiscard]] bool once() noexcept {
+        if (started_) { return false; }
+        started_ = true;
         return true;
     }
 
-    [[nodiscard]] bool enter_body() noexcept { return body_once_.once(); }
+    [[nodiscard]] bool enter_body() noexcept {
+        if (state_.condition == nullptr) {
+            OC_ERROR("$for condition must be a device bool expression (e.g. i < n)");
+            return false;
+        }
+        state_.phase = ForHeaderPhase::Body;
+        // Placeholders: the loop variable and the step are only known after the
+        // host loop evaluates its third clause; both are filled in by the
+        // destructor before the function is corrected.
+        for_stmt_ = function_->for_(state_.condition, state_.condition, state_.condition);
+        for_index_ = scope_->statements().size() - 1u;
+        function_->push_scope(for_stmt_->body());
+        loop_created_ = true;
+        return true;
+    }
 
-    [[nodiscard]] auto &var() noexcept { return builder_.var(); }
+    void leave_body() noexcept {
+        if (!loop_created_) { return; }
+        function_->pop_scope();
+        state_.phase = ForHeaderPhase::Step;
+    }
 };
 
-template<typename... Args>
-auto make_for_context(const string &location, const string &symbol, Args &&...args) noexcept {
-    comment(location);
-    return ForContext<decltype(detail::range(OC_FORWARD(args)...))>(symbol,
-                                                                    detail::range(OC_FORWARD(args)...));
-}
+// Condition object of the body `if` in the `$for` macro: enters the loop body
+// scope before the user's block is recorded and leaves it right after, before
+// the host loop evaluates the step.
+class ForBodyGuard {
+private:
+    ForContext *context_{};
+
+public:
+    ForBodyGuard(ForContext &context) noexcept : context_(&context) {
+        static_cast<void>(context_->enter_body());
+    }
+    ~ForBodyGuard() { context_->leave_body(); }
+    [[nodiscard]] explicit operator bool() const noexcept { return true; }
+    ForBodyGuard(const ForBodyGuard &) = delete;
+    ForBodyGuard &operator=(const ForBodyGuard &) = delete;
+};
 
 class WhileContext {
 private:

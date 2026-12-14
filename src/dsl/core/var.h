@@ -6,6 +6,7 @@
 
 #include "core/stl.h"
 #include "ref.h"
+#include "for_header.h"
 #include "ast/function.h"
 #include "expr.h"
 #include "math/basic_types.h"
@@ -90,6 +91,16 @@ public:
             return variable_expr->variable().var_class();
         }
         return VarClass::LOCAL;
+    }
+
+    // Host bool conversion, used by the native `$for (init; cond; step)` header:
+    // the host `for` needs a bool condition, so the first check captures the
+    // device expression and the second ends the host loop. It is not a way to
+    // read a device value on the host.
+    template<typename U = T>
+    requires std::is_same_v<U, bool>
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return ocarina::detail::for_header_condition(Super::expression());
     }
     void set_var_class(VarClass var_class) noexcept {
         if (auto *variable_expr = dynamic_cast<const VariableExpr *>(Super::expression())) {

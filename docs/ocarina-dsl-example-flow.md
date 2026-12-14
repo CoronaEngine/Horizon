@@ -229,7 +229,7 @@ Float sphere_distance = length(position) - 1.f;
 
 #### 控制语句：不产生 lambda
 
-`$if` / `$else` / `$elif` / `$for` / `$while` / `$loop` / `$switch` / `$case` /
+`$if` / `$else` / `$for` / `$while` / `$loop` / `$switch` / `$case` /
 `$default` / `$scope` 都展开成**普通的 C++ 语句**：宏在 `for` 头部声明一个
 RAII 守卫对象，用户的 `{ ... }` 代码块就是该语句的循环体/分支体。守卫的构造
 函数创建 AST 节点并 `push_scope()` 进入对应作用域，析构函数 `pop_scope()` 离开。
@@ -238,7 +238,13 @@ RAII 守卫对象，用户的 `{ ... }` 代码块就是该语句的循环体/分
 - 调试时调用栈里只有用户自己的 DSL 代码帧，没有每个语句一层的
   `operator()` / lambda 帧；
 - 生成的 AST 与旧的 callable builder 完全一致（语句节点、作用域、注释顺序都不变）；
-- 语法接近原生 C++：`$if (c) { ... } $else { ... }`、`$for (i, 0, n) { ... }`。
+- 没有 `$elif`：与 Helicon 一样写成 `$else $if (...)`；
+- `$for` 使用原生 C++ 头：`$for (Uint i = 0; i < n; i += 1) { ... }`，
+  循环变量必须是 DSL 变量（`Uint`/`Int`/…），条件必须是设备 bool 表达式，
+  步进必须更新该变量（`i += 1`、`++i`、`i = i + 1`）。init 必须用字面量或
+  另一个变量声明循环变量（`Uint i = 0`、`Uint i = start`）；表达式初值
+  （`Uint i = start + 1`）需先声明变量再在 init 中赋值
+  （`Uint i; $for (i = start + 1; ...)`）。
 
 宏展开示意：
 
@@ -248,9 +254,10 @@ for (::ocarina::detail::IfContext _oc_if("if: ...", c); _oc_if.next();)
     if (_oc_if.branch()) { A }
     else for (::ocarina::detail::ElseContext _oc_else(_oc_if); _oc_else.once();) { B }
 
-// $for(i, 0, n) { ... }
-for (auto _oc_for = ::ocarina::detail::make_for_context("for: ...", "i", 0, n); _oc_for.begin();)
-    for (auto i = _oc_for.var(); _oc_for.enter_body();) { ... }
+// $for (Uint i = 0; i < n; i += 1) { ... }   (host for header + AST guards)
+for (::ocarina::detail::ForContext _oc_for("for: ..."); _oc_for.once();)
+    for (Uint i = 0; i < n; i += 1)
+        if (::ocarina::detail::ForBodyGuard _oc_for_body = _oc_for) { ... }
 
 // $while(c) { ... }
 for (::ocarina::detail::WhileContext _oc_while("while: ..."); _oc_while.once();)
@@ -259,21 +266,25 @@ for (::ocarina::detail::WhileContext _oc_while("while: ..."); _oc_while.once();)
 
 - [`IfContext`](../src/dsl/api/stmt_builder.h) 构造时调用
   `Function::if_(extract_expression(condition))` 生成 `IfStmt`，并 push
-  `true_branch()`；`$else` 的 `ElseContext` 先 pop true 分支再 push false 分支；
-  `$elif` 只是 `$else $if(...)` 的语法糖（与 Helicon 相同，没有独立实现）。
+  `true_branch()`；`$else` 的 `ElseContext` 先 pop true 分支再 push false 分支。
   与 Helicon 的 `$IF` 一样，`$if` 的 `for` 会走**两趟**：`next()` 第一趟返回
   true 记录 then 分支，第二趟返回 true 记录 else 分支，所以 `$else` 不需要
   额外的状态变量。
-- [`ForContext`](../src/dsl/api/stmt_builder.h) 复用 `ForStmtBuilder`：
-  `begin()` 在循环变量拷贝之前进入 `ForStmt::body_` 作用域，因此循环体里的
-  局部变量归属正确；`ForStmt` 的节点字段仍是 `var_`、`condition_`、`step_`、
-  `body_`（[`statement.h:256`](../src/ast/statement.h#L256)）。
+- `$for` 的宿主 `for` 只走一趟、只用来建 AST：init 就是普通的 DSL 声明
+  （`Uint i = 0`，生成的声明和初值在循环之前）；条件 `Var<bool>` 通过
+  `operator bool()` 的 host 转换捕获——第一次转换记录条件并进入循环体，
+  第二次结束宿主循环；循环体记录完后把步进表达式（宿主 `for` 的第三段，
+  一条普通的赋值语句）转成 `ForStmt` 的 step。头部求值期间
+  [`for_header.h`](../src/dsl/core/for_header.h) 让 `eval()` 和
+  `decay_swizzle()` 不物化临时变量，条件保持为纯表达式，设备端每轮重新求值。
+  最终节点仍是 `ForStmt(var, condition, step)`（[`statement.h:256`](../src/ast/statement.h#L256)）。
 - `$while` 仍展开为 `loop { if (!cond) break; body }`；条件在**进入循环体之后**
   求值（`begin(cond)` 作为单次循环体的 `if` 条件调用），因此条件的临时赋值落在
   循环体内，每轮设备迭代都会重新求值。`$loop` / `$scope` / `$switch` 只是创建
   对应节点并进入其作用域。
 - `$break` / `$continue` 直接调用
-  [`syntax::break_()`](../src/dsl/api/stmt_builder.h#L350)，不再依赖 lambda 形参。
+  [`syntax::break_()`](../src/dsl/api/stmt_builder.h#L350)，不再依赖 lambda 形参；
+  控制语句块结束后的 `}` 后面不需要分号（`$break;` 这类表达式语句的 `;` 除外）。
 
 旧的 callable builder（`ocarina::if_(cond, body)`、`loop(body)`、`for_range(...)`）
 仍然保留，供库内部和不需要宏的场景使用；两者生成相同的 AST。
@@ -840,7 +851,7 @@ kernel 代码在 [`example_ocarina_dsl.cpp:134`](https://github.com/CoronaEngine
 - 用 `dispatch_idx().xy()` 得到像素坐标，`dispatch_dim().xy()` 得到尺寸；
 - 生成 NDC 坐标，翻转 y，保持图像方向；
 - 固定相机 `(0, 0.35, 3.2)` 向 `-z` 看；
-- `$for(step, 96u)` 做 96 次 sphere tracing：
+- `$for (Uint step = 0u; step < 96u; ++step)` 做 96 次 sphere tracing：
   - 球体 SDF：`length(position) - 1`；
   - 地面 SDF：`position.y + 1`；
   - 取较小距离，命中后设置 normal/albedo，`$break`；

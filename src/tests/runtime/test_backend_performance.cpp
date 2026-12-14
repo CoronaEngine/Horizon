@@ -272,9 +272,9 @@ void benchmark_buffers(Device &device, Stream &stream, const Options &options,
         Uint i = dispatch_id();
         Float value = left.read(i);
         Float increment = right.read(i) * (1.f / 1024.f);
-        $for(step, arithmetic_steps) {
+        $for (Uint step = 0u; step < arithmetic_steps; step += 1u) {
             value = value * (1.f + 1.f / 1024.f) + increment;
-        };
+        }
         out.write(i, value);
     };
     configure(arithmetic_kernel, arithmetic_count);
@@ -339,7 +339,7 @@ void benchmark_rays(Device &device, Stream &stream, const Options &options,
         Float y = cast<float>((i / 128u) % 128u) / 512.f - 0.125f;
         TriangleHitVar hit = accel.trace_closest(make_ray(make_float3(x, y, 1.f), make_float3(0.f, 0.f, -1.f)));
         $if(hit->is_miss()) { out.write(i, 0u); }
-        $else { out.write(i, 1u); };
+        $else { out.write(i, 1u); }
     };
     kernel.function()->configure(make_uint3(count / block_size, 1u, 1u), make_uint3(block_size, 1u, 1u));
     auto shader = device.compile(kernel, "backend-performance-rays");

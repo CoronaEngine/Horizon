@@ -57,30 +57,42 @@ is needed.
 the usual Ocarina statement nodes. They expand to plain C++ `for`/`if`
 statements whose header declares an RAII guard, and the `{ ... }` block is the
 statement body, so the DSL code runs in the caller's stack (no lambda per
-statement) and each line can be stepped through in a debugger.
+statement) and each line can be stepped through in a debugger. There is no
+`$elif`: write `$else $if (...)` like Helicon.
+
+`$for` takes a native C++ header. The loop variable must be a DSL variable
+(`Uint`, `Int`, ...), the condition a device bool expression and the step an
+update of that variable (`i += 1`, `--i`, `++i`, `i = i + 1`). The init has to
+declare the loop variable with a literal or another variable (`Uint i = 0`,
+`Uint i = start`); for an expression initializer declare the variable first and
+assign it in the init (`Uint i; $for (i = start + 1; ...)`).
 
 ```cpp
-$if (uv.y > 0.5f) {
+$if (uv.y > 0.66f) {
     contrast = 1.f;
-} $else {
+}
+$else $if (uv.y > 0.33f) {
+    contrast = 0.93f;
+}
+$else {
     contrast = 0.85f;
-};
+}
 
-$for (i, 0u, 2u) {
+$for (Uint i = 0u; i < 2u; ++i) {
     palette_tint += tint_palette.read(i, false).xyz();
-};
+}
 
 $switch (face) {
-    $case(0u) { roughness = 0.28f; $break; };
-    $default { roughness = 0.38f; $break; };
-};
+    $case(0u) { roughness = 0.28f; $break; }
+    $default { roughness = 0.38f; $break; }
+}
 ```
 
 `$while (cond) { ... }`, `$loop { ... $break; }`, `$scope { ... }` and
 `$continue` follow the same rules. The fragment kernel in
 `example_ocarina_rasterization.cpp` uses `$switch/$case/$default`, `$for`,
-`$while`, `$loop` with `$break`, and `$if/$else` (per-face roughness, a palette
-sum, an exposure ramp, a rim loop and a half-face contrast).
+`$while`, `$loop` with `$break`, and `$if/$else $if/$else` (per-face roughness,
+a palette sum, an exposure ramp, a rim loop and the contrast bands).
 
 ## External shader libraries
 

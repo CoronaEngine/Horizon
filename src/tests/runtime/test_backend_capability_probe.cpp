@@ -254,12 +254,12 @@ void probe_multistream_ray_params(Device &device) {
     Kernel kernel = [&accel, queries](BufferVar<uint4> out, Uint token) {
         Uint i = dispatch_id();
         Uint hit_count = 0u;
-        $for(step, queries) {
+        $for (Uint step = 0u; step < queries; step += 1u) {
             Float x = cast<float>((step + i + token) & 1u) * 4.f;
             auto ray = make_ray(make_float3(x, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), 3.f);
             TriangleHitVar hit = accel.trace_closest(ray);
             hit_count += cast<uint>(!hit->is_miss());
-        };
+        }
         out.write(i, make_uint4(token, i, hit_count, token ^ i));
     };
     auto shader = compile_probe(device, kernel, "capability-multistream-ray-params");
