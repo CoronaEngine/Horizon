@@ -51,6 +51,37 @@ ocarina::RasterPipeline pipeline =
 `RasterPipelineDesc::vertex_attributes` still overrides it when a custom layout
 is needed.
 
+## Control flow
+
+`$if`/`$else`, `$for`, `$while`, `$loop` and `$switch`/`$case`/`$default` build
+the usual Ocarina statement nodes. They expand to plain C++ `for`/`if`
+statements whose header declares an RAII guard, and the `{ ... }` block is the
+statement body, so the DSL code runs in the caller's stack (no lambda per
+statement) and each line can be stepped through in a debugger.
+
+```cpp
+$if (uv.y > 0.5f) {
+    contrast = 1.f;
+} $else {
+    contrast = 0.85f;
+};
+
+$for (i, 0u, 2u) {
+    palette_tint += tint_palette.read(i, false).xyz();
+};
+
+$switch (face) {
+    $case(0u) { roughness = 0.28f; $break; };
+    $default { roughness = 0.38f; $break; };
+};
+```
+
+`$while (cond) { ... }`, `$loop { ... $break; }`, `$scope { ... }` and
+`$continue` follow the same rules. The fragment kernel in
+`example_ocarina_rasterization.cpp` uses `$switch/$case/$default`, `$for`,
+`$while`, `$loop` with `$break`, and `$if/$else` (per-face roughness, a palette
+sum, an exposure ramp, a rim loop and a half-face contrast).
+
 ## External shader libraries
 
 A kernel can call into separate GLSL, HLSL or Slang files. The build reflects

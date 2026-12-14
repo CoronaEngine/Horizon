@@ -178,11 +178,13 @@ int main(int argc, char **argv) {
         Texture2D albedo_texture = device.create_texture2d(make_uint2(texture_size, texture_size),
                                                            PixelStorage::BYTE4);
         // A storage buffer captured by the same kernel: identical automatic
-        // binding, only the descriptor type differs.
-        Buffer<float4> tint_palette = device.create_buffer<float4>(1u, "tint_palette");
+        // binding, only the descriptor type differs. Two identical entries let
+        // the fragment stage average them in a $for loop.
+        Buffer<float4> tint_palette = device.create_buffer<float4>(2u, "tint_palette");
         const float4 palette_entry = make_float4(1.f, 0.96f, 0.88f, 1.f);
+        const float4 palette_entries[2] = {palette_entry, palette_entry};
         stream << albedo_texture.upload(texels.data())
-               << tint_palette.upload(&palette_entry) << commit();
+               << tint_palette.upload(palette_entries) << commit();
 
         // Both stages are plain Kernels. position() writes SV_SV_Position and the
         // returned value is the varying handed to the fragment stage.
@@ -202,14 +204,85 @@ int main(int argc, char **argv) {
             Float3 albedo = shader_library::face_tint_glsl::faceTint(uv) *
                             shader_library::pattern_slang::checkerFade(uv);
             Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
-            shader_library::lighting_hlsl::Material material{albedo, 0.35f};
+
+            // Control statements are ordinary C++ blocks: the macro only declares
+            // an RAII guard, so the DSL body runs in the caller's stack (no lambda
+            // per statement). uv.x carries the face index (face * 0.18f): recover
+            // it for the per-face tweaks below.
+            Uint face = cast<uint>(uv.x * (1.f / 0.18f) + 0.5f);
+
+            // $switch / $case / $default: a roughness per cube face.
+            Float roughness = 0.35f;
+            $switch(face) {
+                $case(0u) {
+                    roughness = 0.28f;
+                    $break;
+                };
+                $case(1u) {
+                    roughness = 0.30f;
+                    $break;
+                };
+                $case(2u) {
+                    roughness = 0.32f;
+                    $break;
+                };
+                $case(3u) {
+                    roughness = 0.34f;
+                    $break;
+                };
+                $case(4u) {
+                    roughness = 0.36f;
+                    $break;
+                };
+                $default {
+                    roughness = 0.38f;
+                    $break;
+                };
+            };
+            shader_library::lighting_hlsl::Material material{albedo, roughness};
+
+            // $for: average the two palette entries (the buffer stores the same
+            // tint twice).
+            Float3 palette_tint = make_float3(0.f);
+            $for(i, 0u, 2u) {
+                palette_tint += tint_palette.read(i, false).xyz();
+            };
+            palette_tint *= 0.5f;
+
+            // $while: fold the face index into a small exposure ramp.
+            Float exposure = 1.f;
+            Uint steps = face;
+            $while(steps > 0u) {
+                exposure *= 1.015f;
+                steps -= 1u;
+            };
+
+            // $loop with $if / $break: three-step rim gain.
+            Float rim = 1.f;
+            Uint rim_steps = 0u;
+            $loop {
+                rim *= 0.995f;
+                rim_steps += 1u;
+                $if(rim_steps == 3u) {
+                    $break;
+                };
+            };
+
+            // $if / $else: checker contrast on the two halves of every face.
+            Float contrast = 0.85f;
+            $if(uv.y > 0.5f) {
+                contrast = 1.f;
+            }
+            $else {
+                contrast = 0.85f;
+            };
+
             // sample() records the texture as a captured resource; the draw
             // packs its descriptor with the uniforms automatically.
-            Float4 palette = tint_palette.read(0u, false);
-            Float3 texel = albedo_texture.sample(4, uv).as_vec4().xyz() * palette.xyz();
+            Float3 texel = albedo_texture.sample(4, uv).as_vec4().xyz() * palette_tint;
             Float3 shaded = shader_library::lighting_hlsl::shadeMaterial(material, normal) +
                             shader_library::lighting_hlsl::gAmbient;
-            target() = make_float4(shaded * (0.45f + 0.55f * texel), 1.f);
+            target() = make_float4(shaded * (0.45f + 0.55f * texel * contrast) * exposure * rim, 1.f);
         };
 
         // The vertex ABI comes from the vertex kernel's parameter list
