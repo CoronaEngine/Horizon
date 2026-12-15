@@ -203,7 +203,7 @@ endif()
 if(NOT TARGET Horizon::hotfix-api)
     add_library(Horizon::hotfix-api INTERFACE IMPORTED GLOBAL)
     set_target_properties(Horizon::hotfix-api PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_horizon_include_dir}"
+        INTERFACE_INCLUDE_DIRECTORIES "${_horizon_include_dir};${_horizon_include_dir}/horizon/src/hotfix"
         INTERFACE_COMPILE_FEATURES "cxx_std_20")
 endif()
 _horizon_import_static(Horizon::hotfix-build-cmake horizon-hotfix-build-cmake)
@@ -222,7 +222,7 @@ if(NOT TARGET Horizon::hotfix-runtime-api)
     add_library(Horizon::hotfix-runtime-api INTERFACE IMPORTED GLOBAL)
     set_target_properties(Horizon::hotfix-runtime-api PROPERTIES
         INTERFACE_INCLUDE_DIRECTORIES
-            "${_horizon_include_dir};${_horizon_include_dir}/horizon/src;${_horizon_vendor_include}"
+            "${_horizon_include_dir};${_horizon_include_dir}/horizon/src;${_horizon_include_dir}/horizon/src/hotfix;${_horizon_vendor_include}"
         INTERFACE_LINK_LIBRARIES "Horizon::hotfix-api;Horizon::vendor::fmt")
 endif()
 
