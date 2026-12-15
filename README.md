@@ -408,7 +408,6 @@ option(HORIZON_ENABLE_TRACY "Enable Tracy profiler instrumentation" ON)
 3、打开tracy-profiler.exe 点Connect
 
 4、如果是一帧里调用多的看 火焰图
-![tracy flamegraph](Image/tracy-flamegraph.png)
 
 ## Shader 资源使用与设计
 
