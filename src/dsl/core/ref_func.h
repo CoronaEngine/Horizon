@@ -14,6 +14,12 @@
 
 namespace ocarina {
 
+// Handle returned by eval(): an expression in the `$for` header phase (no
+// temporary materialized), or an alias of the local eval() already materialized
+// outside of it. Converting a header handle to a Var materializes the variable.
+template<typename T>
+struct Eval;
+
 namespace detail {
 template<typename Lhs, typename Rhs>
 requires(!is_param_struct_v<expr_value_t<Lhs>> && !is_param_struct_v<expr_value_t<Rhs>>)
@@ -30,10 +36,10 @@ void assign(Lhs &&lhs, Rhs &&rhs) noexcept;// implement in stmt_builder.h
 }// namespace detail
 
 template<typename T>
-[[nodiscard]] inline Var<expr_value_t<T>> eval(T &&x) noexcept;// implement in stmt_builder.h
+[[nodiscard]] inline Eval<expr_value_t<T>> eval(T &&x) noexcept;// implement in stmt_builder.h
 
 template<typename T>
-[[nodiscard]] inline Var<expr_value_t<T>> eval(const Expression *expr) noexcept;// implement in stmt_builder.h
+[[nodiscard]] inline Eval<expr_value_t<T>> eval(const Expression *expr) noexcept;// implement in stmt_builder.h
 
 template<typename T>
 [[nodiscard]] inline Expr<expr_value_t<T>> make_expr(T &&x) noexcept;// implement in stmt_builder.h

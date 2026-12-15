@@ -19,6 +19,9 @@ template<typename T>
 struct Expr;
 
 template<typename T>
+struct Eval;
+
+template<typename T>
 class DynamicArray;
 
 template<typename T>
@@ -87,6 +90,11 @@ struct expr_value_impl<void> {
 
 template<typename T>
 struct expr_value_impl<Expr<T>> {
+    using type = T;
+};
+
+template<typename T>
+struct expr_value_impl<Eval<T>> {
     using type = T;
 };
 
@@ -203,6 +211,9 @@ template<typename T>
 struct is_dsl_impl<Expr<T>> : std::true_type {};
 
 template<typename T>
+struct is_dsl_impl<Eval<T>> : std::true_type {};
+
+template<typename T>
 struct is_dsl_impl<Ref<T>> : std::true_type {};
 
 template<typename T>
@@ -263,6 +274,9 @@ struct is_var_impl : std::false_type {};
 
 template<typename T>
 struct is_var_impl<Var<T>> : std::true_type {};
+
+template<typename T>
+struct is_var_impl<Eval<T>> : std::true_type {};
 }// namespace detail
 
 template<typename T>

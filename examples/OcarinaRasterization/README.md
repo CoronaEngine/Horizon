@@ -62,10 +62,8 @@ statement) and each line can be stepped through in a debugger. There is no
 
 `$for` takes a native C++ header. The loop variable must be a DSL variable
 (`Uint`, `Int`, ...), the condition a device bool expression and the step an
-update of that variable (`i += 1`, `--i`, `++i`, `i = i + 1`). The init has to
-declare the loop variable with a literal or another variable (`Uint i = 0`,
-`Uint i = start`); for an expression initializer declare the variable first and
-assign it in the init (`Uint i; $for (i = start + 1; ...)`).
+update of that variable (`i += 1`, `--i`, `++i`, `i = i + 1`). The init may use
+any DSL expression (`Uint i = 0`, `Uint i = start`, `Uint i = start + 1`).
 
 ```cpp
 $if (uv.y > 0.66f) {

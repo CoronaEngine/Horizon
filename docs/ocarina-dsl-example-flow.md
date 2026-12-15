@@ -241,10 +241,8 @@ RAII 守卫对象，用户的 `{ ... }` 代码块就是该语句的循环体/分
 - 没有 `$elif`：与 Helicon 一样写成 `$else $if (...)`；
 - `$for` 使用原生 C++ 头：`$for (Uint i = 0; i < n; i += 1) { ... }`，
   循环变量必须是 DSL 变量（`Uint`/`Int`/…），条件必须是设备 bool 表达式，
-  步进必须更新该变量（`i += 1`、`++i`、`i = i + 1`）。init 必须用字面量或
-  另一个变量声明循环变量（`Uint i = 0`、`Uint i = start`）；表达式初值
-  （`Uint i = start + 1`）需先声明变量再在 init 中赋值
-  （`Uint i; $for (i = start + 1; ...)`）。
+  步进必须更新该变量（`i += 1`、`++i`、`i = i + 1`）。init 可以是任意
+  DSL 表达式（`Uint i = 0`、`Uint i = start`、`Uint i = start + 1`）。
 
 宏展开示意：
 
@@ -270,13 +268,18 @@ for (::ocarina::detail::WhileContext _oc_while("while: ..."); _oc_while.once();)
   与 Helicon 的 `$IF` 一样，`$if` 的 `for` 会走**两趟**：`next()` 第一趟返回
   true 记录 then 分支，第二趟返回 true 记录 else 分支，所以 `$else` 不需要
   额外的状态变量。
-- `$for` 的宿主 `for` 只走一趟、只用来建 AST：init 就是普通的 DSL 声明
-  （`Uint i = 0`，生成的声明和初值在循环之前）；条件 `Var<bool>` 通过
-  `operator bool()` 的 host 转换捕获——第一次转换记录条件并进入循环体，
-  第二次结束宿主循环；循环体记录完后把步进表达式（宿主 `for` 的第三段，
-  一条普通的赋值语句）转成 `ForStmt` 的 step。头部求值期间
-  [`for_header.h`](../src/dsl/core/for_header.h) 让 `eval()` 和
-  `decay_swizzle()` 不物化临时变量，条件保持为纯表达式，设备端每轮重新求值。
+- `$for` 的宿主 `for` 只走一趟、只用来建 AST：init 是普通的 DSL 声明或赋值
+  （`Uint i = start + 1` 生成的声明和初值在循环之前）；条件（DSL bool，可能是
+  `Var<bool>` 变量或运算结果）通过 `operator bool()` 的 host 转换捕获——第一次
+  转换记录条件并进入循环体，第二次结束宿主循环；循环体记录完后把步进表达式
+  （宿主 `for` 的第三段，一条普通的赋值语句）转成 `ForStmt` 的 step。
+  头部求值期间 [`for_header.h`](../src/dsl/core/for_header.h) 让 `eval()`
+  返回 `Eval<T>` 而不是物化局部变量，`Eval` 持有纯表达式，条件因此是纯表达式，
+  设备端每轮重新求值（`decay_swizzle()` 也按引用传递操作数，不复制）；init 中
+  `Var` 从纯 `Eval` 初始化时会显式物化出真正的局部变量，所以
+  `Uint i = start + 1` 这类表达式初值也可以直接使用。注意头部表达式里调用的、
+  返回类型显式为 `Var<T>`（如 `Uint`/`Float`）的辅助函数会在头部把结果物化，
+  条件/步进应写成表达式或使用返回 `auto` 的函数（`Callable` 即如此）。
   最终节点仍是 `ForStmt(var, condition, step)`（[`statement.h:256`](../src/ast/statement.h#L256)）。
 - `$while` 仍展开为 `loop { if (!cond) break; body }`；条件在**进入循环体之后**
   求值（`begin(cond)` 作为单次循环体的 `if` 条件调用），因此条件的临时赋值落在

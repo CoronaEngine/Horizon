@@ -73,6 +73,11 @@ public:
     }
     Var(Var &&another) noexcept
         : Ref<T>(ocarina::move(another)) {}
+    // `eval()` returns Eval. A header-phase Eval holds a pure expression and
+    // initializes this Var as a new local (this is what makes a loop variable
+    // such as `$for (Uint i = start + 1; ...)` work); an Eval from ordinary
+    // evaluation aliases the local eval() already materialized.
+    Var(Eval<org_type> &&e) noexcept;
 
     Var<T> &set_symbol(const string &name) {
         auto variable_expr = static_cast<const VariableExpr *>(Super::expression());
@@ -281,6 +286,60 @@ private:
         return eval<T>(expr);
     }
 };
+
+// Result of `eval()`.
+//
+// In the `$for` header phase (see for_header.h) eval() returns Eval holding the
+// pure expression and creating no temporary, so the condition stays a device
+// expression that is re-evaluated on every iteration. Outside the header eval()
+// materializes its local first; the Eval then aliases that local, so ordinary
+// code generation is unchanged.
+//
+// Eval derives from Var so operators, builtins, swizzles and conversions to Var
+// work exactly as before. Because initialization from an Eval is a constructor
+// call rather than guaranteed copy elision of a Var prvalue, a header-phase
+// Eval converted to a Var materializes a real local variable.
+template<typename T>
+struct Eval : Var<T> {
+    using Super = Var<T>;
+    using org_type = T;
+
+    Eval(const Expression *expression, bool pure) noexcept
+        : Super(expression), pure_(pure) {}
+    Eval(const Eval &another) noexcept
+        : Super(static_cast<const Super &>(another)), pure_(false) {}
+    Eval(Eval &&another) noexcept
+        : Super(another.expression()), pure_(another.pure_) {}
+    Eval &operator=(const Eval &another) {
+        Super::operator=(static_cast<const Super &>(another));
+        pure_ = false;
+        return *this;
+    }
+    Eval &operator=(Eval &&another) {
+        Super::operator=(static_cast<const Super &>(another));
+        pure_ = another.pure_;
+        return *this;
+    }
+    using Super::operator=;
+    [[nodiscard]] bool is_pure() const noexcept { return pure_; }
+
+private:
+    bool pure_{};
+};
+
+namespace detail {
+// Creates the local variable for a pure Eval and returns its expression.
+template<typename T>
+[[nodiscard]] const Expression *materialize_eval(Eval<T> &&e) noexcept {
+    Var<T> var;
+    ocarina::detail::assign(var, OC_FORWARD(e));
+    return var.expression();
+}
+}// namespace detail
+
+template<typename T>
+Var<T>::Var(Eval<T> &&e) noexcept
+    : Var(e.is_pure() ? detail::materialize_eval(ocarina::move(e)) : e.expression()) {}
 
 template<size_t N, typename T>
 [[nodiscard]] auto to_general_vector(const T &val) noexcept {

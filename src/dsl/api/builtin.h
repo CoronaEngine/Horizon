@@ -91,6 +91,9 @@ struct match_dsl_unary_func_impl<Var<T>> : std::true_type {};
 template<typename T>
 struct match_dsl_unary_func_impl<Expr<T>> : std::true_type {};
 
+template<typename T>
+struct match_dsl_unary_func_impl<Eval<T>> : std::true_type {};
+
 template<typename T, size_t N, size_t... Indices>
 struct match_dsl_unary_func_impl<Swizzle<T, N, Indices...>> : std::true_type {};
 
@@ -116,6 +119,11 @@ struct deduce_var_impl<Expr<T>> {
 
 template<typename T>
 struct deduce_var_impl<Var<T>> {
+    using type = Var<T>;
+};
+
+template<typename T>
+struct deduce_var_impl<Eval<T>> {
     using type = Var<T>;
 };
 

@@ -35,20 +35,28 @@ inline void assign(Lhs &&lhs, Rhs &&rhs) noexcept {
 }// namespace detail
 
 template<typename T>
-[[nodiscard]] inline Var<expr_value_t<T>> eval(T &&x) noexcept {
-    return Var(OC_FORWARD(x));
+[[nodiscard]] inline Eval<expr_value_t<T>> eval(T &&x) noexcept {
+    using RawType = expr_value_t<T>;
+    if (detail::for_header_suppressed()) {
+        return Eval<RawType>(detail::extract_expression(OC_FORWARD(x)), true);
+    }
+    Var<RawType> var(OC_FORWARD(x));
+    return Eval<RawType>(var.expression(), false);
 }
 
 template<typename T>
-[[nodiscard]] inline Var<expr_value_t<T>> eval(const Expression *expr) noexcept {
+[[nodiscard]] inline Eval<expr_value_t<T>> eval(const Expression *expr) noexcept {
     using RawType = expr_value_t<T>;
     // A `$for` header builds its condition before the loop body exists; the
     // expression must stay a pure tree (no materialized temporaries) so the
-    // condition is re-evaluated by the device on every iteration.
+    // condition is re-evaluated by the device on every iteration. The Eval
+    // handle is converted to a Var where a real local is needed (for example
+    // the loop variable declared with `Uint i = start + 1`).
     if (detail::for_header_suppressed()) {
-        return Var<RawType>(expr);
+        return Eval<RawType>(expr, true);
     }
-    return Var<RawType>(Expr<RawType>(expr));
+    Var<RawType> var{Expr<RawType>(expr)};
+    return Eval<RawType>(var.expression(), false);
 }
 
 template<typename T>
@@ -639,9 +647,7 @@ public:
         }
         const Expression *variable = assign->lhs();
         if (dynamic_cast<const RefExpr *>(variable) == nullptr) {
-            OC_ERROR("$for init must declare the loop variable with a literal or another variable "
-                     "(e.g. Uint i = 0, Uint i = start); an expression such as Uint i = start + 1 "
-                     "is not supported - declare Uint i and use i = start + 1 as the init instead");
+            OC_ERROR("$for step must update the loop variable once, e.g. i += 1 or ++i");
             return;
         }
         const auto *combine = dynamic_cast<const BinaryExpr *>(assign->rhs());

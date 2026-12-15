@@ -563,7 +563,9 @@ void test_control_flow(Device &device) {
             while_sum += cast<int>(iteration);
         }
         Var<array<int, 5>> local;
-        $for (Uint j = 0u; j < 5u; ++j) { local[j] = value + cast<int>(j * j); }
+        // The init is a device expression (id - id == 0), so the generated loop
+        // variable must be materialized from a pure expression before the loop.
+        $for (Uint j = id - id; j < 5u; ++j) { local[j] = value + cast<int>(j * j); }
         Int checksum = 0;
         $for (Uint j = 0u; j < 5u; ++j) { checksum += local[(j + id) % 5u]; }
         out.write(id, make_uint4(as<uint>(first + 2 * second), as<uint>(total), as<uint>(selected + while_sum), as<uint>(checksum)));

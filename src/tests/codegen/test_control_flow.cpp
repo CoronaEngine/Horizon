@@ -30,6 +30,11 @@ int main() {
     Kernel kernel = [&](BufferVar<uint32_t> output) {
         const Uint index = dispatch_idx().x;
         Uint branch = 0u;
+        // Loop headers may use expression initializers and a plain Bool var as
+        // the condition: the pure condition stays re-evaluated by the device and
+        // the init materializes the loop variable.
+        Uint base = index + 1u;
+        Bool more = index < 8u;
 
         $if(index == 0u) {
             branch = 1u;
@@ -50,6 +55,14 @@ int main() {
 
         $for (Uint i = 0u; i < 2u; ++i) {
             branch += i;
+        }
+
+        $for (Uint j = base + 1u; j < base + 4u; j += 1u) {
+            branch += j;
+        }
+
+        $for (Uint k = 0u; more; k += 1u) {
+            branch += k;
         }
 
         $while(branch > 100u) {
@@ -73,6 +86,12 @@ int main() {
                 $break;
             }
         }
+
+        // eval() results are usable like ordinary Vars: assignment to an auto
+        // result and compound assignment both still record AST statements.
+        auto derived = branch + 1u;
+        derived += 2u;
+        branch = derived;
 
         output.write(index, branch);
     };
@@ -118,7 +137,7 @@ int main() {
     check(else_if != nullptr, "the $else $if did not nest an IfStmt in the else branch");
     check(!else_if->false_branch()->statements().empty(), "the chained $else branch is empty");
 
-    // `$for (init; cond; step)`: two ForStmt nodes, each with its loop variable,
+    // `$for (init; cond; step)`: four ForStmt nodes, each with its loop variable,
     // condition and increment resolved from the native header.
     size_t for_count = 0u;
     for (const Statement *statement : kernel.function()->body()->statements()) {
@@ -127,9 +146,16 @@ int main() {
             check(for_stmt->var() != nullptr, "the $for header did not resolve the loop variable");
             check(for_stmt->condition() != nullptr, "the $for header did not capture the condition");
             check(for_stmt->step() != nullptr, "the $for header did not resolve the step");
+            check(dynamic_cast<const RefExpr *>(for_stmt->var()) != nullptr,
+                  "the loop variable must be a real local (not a raw expression)");
+            // The condition must stay a device expression, not a hoisted local:
+            // a Bool variable condition is a plain RefExpr, expression
+            // conditions are operators over the loop variable.
+            check(!dynamic_cast<const LiteralExpr *>(for_stmt->condition()),
+                  "the loop condition must not collapse to a literal");
         }
     }
-    check(for_count == 2u, "the $for loops did not become ForStmt nodes");
+    check(for_count == 4u, "the $for loops did not become ForStmt nodes");
 
     return EXIT_SUCCESS;
 }
