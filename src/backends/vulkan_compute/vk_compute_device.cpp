@@ -12,6 +12,8 @@
 #include "vk_raster_pipeline.h"
 #include "vk_swapchain.h"
 #include "vk_shader.h"
+#include "ast_to_slang_source.h"
+#include "rhi/resources/shader.h"
 #include "trace_requirements.h"
 #include "ast/function_requirements.h"
 #include "rhi/shader_compile_options.h"
@@ -1010,6 +1012,15 @@ handle_ty VulkanComputeDevice::create_shader(const Function &function, ShaderCom
     const ShaderCompilationContext context{options, selected.execution_mode, description};
     const uint3 wg = selected.execution_mode == ShaderExecutionMode::RayTracingPipeline ?
                          make_uint3(1u) : workgroup_size(function);
+    if (AstToSlangSource::has_host_branches(function)) {
+        OC_ERROR_IF(selected.execution_mode == ShaderExecutionMode::RayTracingPipeline,
+                    "Branch pruning is not supported with the native ray tracing pipeline; "
+                    "use Compute or ComputeRayQuery for shader '", description, "'");
+        auto stage = compiler_->compile_pruned_stage(function, wg, context);
+        auto *shader = new VkPrunedComputeShader(this, function, ocarina::move(stage),
+                                                 description, wg, selected.execution_mode);
+        return reinterpret_cast<handle_ty>(shader);
+    }
     const auto program = compiler_->compile_program(function, wg, context);
     if (program.modules.empty()) return InvalidUI64;
     auto *shader = VkShaderFactory::create(this, program, function, description, wg);
@@ -1021,6 +1032,10 @@ handle_ty VulkanComputeDevice::create_raster_pipeline(const Function &vertex, co
                                                        const string &description) noexcept {
     OC_ERROR_IF(!supports_graphics_,
                 "The selected Vulkan queue family cannot rasterize; a graphics queue is required");
+    if (AstToSlangSource::has_host_branches(vertex) || AstToSlangSource::has_host_branches(fragment)) {
+        auto *pipeline = new VkPrunedRasterPipeline(this, vertex, fragment, desc, description);
+        return reinterpret_cast<handle_ty>(pipeline);
+    }
     auto *pipeline = new VkRasterPipeline(this, vertex, fragment, desc, description);
     return reinterpret_cast<handle_ty>(pipeline);
 }
@@ -1038,14 +1053,15 @@ void VulkanComputeDevice::destroy_swapchain(handle_ty handle) noexcept {
 }
 
 void VulkanComputeDevice::destroy_raster_pipeline(handle_ty handle) noexcept {
-    if (!handle) return;
+    if (!handle || handle == InvalidUI64) return;
     synchronize_streams();
-    delete reinterpret_cast<VkRasterPipeline *>(handle);
+    reinterpret_cast<RasterPipeline::Impl *>(handle)->destroy();
 }
 
 void VulkanComputeDevice::destroy_shader(handle_ty handle) noexcept {
+    if (!handle || handle == InvalidUI64) return;
     synchronize_streams();
-    delete reinterpret_cast<VkShaderBase *>(handle);
+    reinterpret_cast<Shader<>::Impl *>(handle)->destroy();
 }
 
 handle_ty VulkanComputeDevice::create_accel(AccelUsageTag usage_tag) noexcept {

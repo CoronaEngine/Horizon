@@ -13,6 +13,9 @@
 #include "trace_requirements.h"
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <map>
+#include <set>
 
 namespace ocarina {
 
@@ -215,6 +218,370 @@ constexpr std::array<SlangScalarName, 12> slang_scalar_names{{
     }
 }
 
+// ── Branch pruning AST helpers ───────────────────────────────────────────────
+
+template<typename Fn>
+void walk_expression_refs(const Expression *expr, Fn &&on_variable) noexcept {
+    if (expr == nullptr) return;
+    switch (expr->tag()) {
+        case Expression::Tag::UNARY:
+            walk_expression_refs(static_cast<const UnaryExpr *>(expr)->operand(), on_variable);
+            break;
+        case Expression::Tag::BINARY: {
+            const auto *binary = static_cast<const BinaryExpr *>(expr);
+            walk_expression_refs(binary->lhs(), on_variable);
+            walk_expression_refs(binary->rhs(), on_variable);
+            break;
+        }
+        case Expression::Tag::MEMBER:
+            walk_expression_refs(static_cast<const MemberExpr *>(expr)->parent(), on_variable);
+            break;
+        case Expression::Tag::SUBSCRIPT: {
+            const auto *subscript = static_cast<const SubscriptExpr *>(expr);
+            walk_expression_refs(subscript->range(), on_variable);
+            subscript->for_each_index([&](const Expression *index) {
+                walk_expression_refs(index, on_variable);
+            });
+            break;
+        }
+        case Expression::Tag::CONDITIONAL: {
+            const auto *conditional = static_cast<const ConditionalExpr *>(expr);
+            walk_expression_refs(conditional->pred(), on_variable);
+            walk_expression_refs(conditional->true_(), on_variable);
+            walk_expression_refs(conditional->false_(), on_variable);
+            break;
+        }
+        case Expression::Tag::CAST:
+            walk_expression_refs(static_cast<const CastExpr *>(expr)->expression(), on_variable);
+            break;
+        case Expression::Tag::CALL:
+            for (const Expression *argument : static_cast<const CallExpr *>(expr)->arguments()) {
+                walk_expression_refs(argument, on_variable);
+            }
+            break;
+        case Expression::Tag::REF:
+            on_variable(static_cast<const RefExpr *>(expr)->variable());
+            break;
+        default: break;
+    }
+}
+
+void collect_branch_locals(const Statement *statement, std::set<uint> &locals) noexcept;
+void collect_branch_locals(const ScopeStmt *scope, std::set<uint> &locals) noexcept {
+    for (const Variable &variable : scope->local_vars()) locals.insert(variable.uid());
+    for (const Statement *statement : scope->statements()) collect_branch_locals(statement, locals);
+}
+void collect_branch_locals(const Statement *statement, std::set<uint> &locals) noexcept {
+    if (statement == nullptr) return;
+    switch (statement->tag()) {
+        case Statement::Tag::SCOPE:
+            collect_branch_locals(static_cast<const ScopeStmt *>(statement), locals);
+            break;
+        case Statement::Tag::IF: {
+            const auto *if_stmt = static_cast<const IfStmt *>(statement);
+            collect_branch_locals(if_stmt->true_branch(), locals);
+            collect_branch_locals(if_stmt->false_branch(), locals);
+            break;
+        }
+        case Statement::Tag::LOOP:
+            collect_branch_locals(static_cast<const LoopStmt *>(statement)->body(), locals);
+            break;
+        case Statement::Tag::FOR:
+            collect_branch_locals(static_cast<const ForStmt *>(statement)->body(), locals);
+            break;
+        case Statement::Tag::SWITCH:
+            collect_branch_locals(static_cast<const SwitchStmt *>(statement)->body(), locals);
+            break;
+        case Statement::Tag::SWITCH_CASE:
+            collect_branch_locals(static_cast<const SwitchCaseStmt *>(statement)->body(), locals);
+            break;
+        case Statement::Tag::SWITCH_DEFAULT:
+            collect_branch_locals(static_cast<const SwitchDefaultStmt *>(statement)->body(), locals);
+            break;
+        default: break;
+    }
+}
+
+bool scope_has_host_branch(const ScopeStmt *scope) noexcept;
+
+bool statement_has_host_branch(const Statement *statement) noexcept {
+    if (statement == nullptr) return false;
+    switch (statement->tag()) {
+        case Statement::Tag::SCOPE:
+            return scope_has_host_branch(static_cast<const ScopeStmt *>(statement));
+        case Statement::Tag::IF: {
+            const auto *if_stmt = static_cast<const IfStmt *>(statement);
+            if (if_stmt->has_condition_detector()) return true;
+            return statement_has_host_branch(static_cast<const Statement *>(if_stmt->true_branch())) ||
+                   statement_has_host_branch(static_cast<const Statement *>(if_stmt->false_branch()));
+        }
+        case Statement::Tag::LOOP:
+            return scope_has_host_branch(static_cast<const LoopStmt *>(statement)->body());
+        case Statement::Tag::FOR:
+            return scope_has_host_branch(static_cast<const ForStmt *>(statement)->body());
+        case Statement::Tag::SWITCH:
+            return scope_has_host_branch(static_cast<const SwitchStmt *>(statement)->body());
+        case Statement::Tag::SWITCH_CASE:
+            return scope_has_host_branch(static_cast<const SwitchCaseStmt *>(statement)->body());
+        case Statement::Tag::SWITCH_DEFAULT:
+            return scope_has_host_branch(static_cast<const SwitchDefaultStmt *>(statement)->body());
+        default: return false;
+    }
+}
+
+bool scope_has_host_branch(const ScopeStmt *scope) noexcept {
+    for (const Statement *statement : scope->statements()) {
+        if (statement_has_host_branch(statement)) return true;
+    }
+    return false;
+}
+
+// A host-if branch becomes a separate function, so control flow that would
+// cross that function boundary is not representable. Bare returns are
+// representable as a boolean return from the branch function: the caller then
+// returns from the enclosing function after the branch call.
+void validate_branch_scope(const ScopeStmt *scope, uint loop_depth, uint switch_depth, bool &has_return) noexcept;
+
+void validate_branch_statement(const Statement *statement, uint loop_depth, uint switch_depth,
+                               bool &has_return) noexcept {
+    if (statement == nullptr) return;
+    switch (statement->tag()) {
+        case Statement::Tag::RETURN:
+            if (static_cast<const ReturnStmt *>(statement)->expression() != nullptr) {
+                OC_ERROR("A host-condition $if branch cannot return a value: "
+                         "only a bare $return can be propagated from the branch function");
+            }
+            has_return = true;
+            break;
+        case Statement::Tag::BREAK:
+            OC_ERROR_IF(loop_depth == 0u && switch_depth == 0u,
+                        "A host-condition $if branch cannot break out of an enclosing loop: the branch is a separate Slang function");
+            break;
+        case Statement::Tag::CONTINUE:
+            OC_ERROR_IF(loop_depth == 0u,
+                        "A host-condition $if branch cannot continue an enclosing loop: the branch is a separate Slang function");
+            break;
+        case Statement::Tag::SCOPE:
+            validate_branch_scope(static_cast<const ScopeStmt *>(statement), loop_depth, switch_depth, has_return);
+            break;
+        case Statement::Tag::IF: {
+            const auto *if_stmt = static_cast<const IfStmt *>(statement);
+            validate_branch_scope(if_stmt->true_branch(), loop_depth, switch_depth, has_return);
+            validate_branch_scope(if_stmt->false_branch(), loop_depth, switch_depth, has_return);
+            break;
+        }
+        case Statement::Tag::LOOP:
+            validate_branch_scope(static_cast<const LoopStmt *>(statement)->body(), loop_depth + 1u, switch_depth,
+                                  has_return);
+            break;
+        case Statement::Tag::FOR:
+            validate_branch_scope(static_cast<const ForStmt *>(statement)->body(), loop_depth + 1u, switch_depth,
+                                  has_return);
+            break;
+        case Statement::Tag::SWITCH:
+            validate_branch_scope(static_cast<const SwitchStmt *>(statement)->body(), loop_depth, switch_depth + 1u,
+                                  has_return);
+            break;
+        case Statement::Tag::SWITCH_CASE:
+            validate_branch_scope(static_cast<const SwitchCaseStmt *>(statement)->body(), loop_depth, switch_depth,
+                                  has_return);
+            break;
+        case Statement::Tag::SWITCH_DEFAULT:
+            validate_branch_scope(static_cast<const SwitchDefaultStmt *>(statement)->body(), loop_depth, switch_depth,
+                                  has_return);
+            break;
+        default: break;
+    }
+}
+
+void validate_branch_scope(const ScopeStmt *scope, uint loop_depth, uint switch_depth, bool &has_return) noexcept {
+    for (const Statement *statement : scope->statements()) {
+        validate_branch_statement(statement, loop_depth, switch_depth, has_return);
+    }
+}
+
+struct PrunedParam {
+    const Type *type{};
+    string name;
+    bool written{false};
+    bool reference{false};
+    uint uid{0};
+};
+
+struct PrunedRefs {
+    std::map<string, PrunedParam> params;
+    bool uses_output{false};
+    bool writes_output{false};
+};
+
+[[nodiscard]] bool is_resource_value_type(const Type *type) noexcept {
+    switch (type->tag()) {
+        case Type::Tag::BUFFER:
+        case Type::Tag::BYTE_BUFFER:
+        case Type::Tag::TEXTURE2D:
+        case Type::Tag::TEXTURE3D:
+        case Type::Tag::BINDLESS_ARRAY:
+        case Type::Tag::ACCEL: return true;
+        default: return false;
+    }
+}
+
+void note_branch_ref(const Variable &variable, const std::set<uint> &locals, PrunedRefs &refs) noexcept {
+    if (locals.contains(variable.uid())) return;
+    const auto tag = variable.tag();
+    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED || tag == Variable::Tag::EXTERNAL) return;
+    if (tag == Variable::Tag::RASTER_POSITION || tag == Variable::Tag::RASTER_TARGET) {
+        refs.uses_output = true;
+        return;
+    }
+    const string name = variable.final_name();
+    auto [iter, inserted] = refs.params.try_emplace(
+        name, PrunedParam{variable.type(), name, false, tag == Variable::Tag::REFERENCE, variable.uid()});
+    (void)inserted;
+    (void)iter;
+}
+
+[[nodiscard]] const Variable *assigned_root_variable(const Expression *expression) noexcept {
+    while (expression != nullptr) {
+        if (expression->tag() == Expression::Tag::REF) {
+            return &static_cast<const RefExpr *>(expression)->variable();
+        }
+        if (expression->tag() == Expression::Tag::MEMBER) {
+            expression = static_cast<const MemberExpr *>(expression)->parent();
+            continue;
+        }
+        if (expression->tag() == Expression::Tag::SUBSCRIPT) {
+            expression = static_cast<const SubscriptExpr *>(expression)->range();
+            continue;
+        }
+        break;
+    }
+    return nullptr;
+}
+
+void mark_branch_write(const Expression *lhs, const std::set<uint> &locals, PrunedRefs &refs) noexcept {
+    const Variable *root = assigned_root_variable(lhs);
+    if (root == nullptr || locals.contains(root->uid())) return;
+    const auto tag = root->tag();
+    if (tag == Variable::Tag::RASTER_POSITION || tag == Variable::Tag::RASTER_TARGET) {
+        refs.uses_output = true;
+        refs.writes_output = true;
+        return;
+    }
+    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED || tag == Variable::Tag::EXTERNAL ||
+        tag == Variable::Tag::REFERENCE) {
+        return;
+    }
+    // Writing through a buffer/texture descriptor (buffer[i] = ...) does not
+    // reassign the descriptor itself, so the handle can be passed by value.
+    if (is_resource_value_type(root->type())) return;
+    const string name = root->final_name();
+    auto [iter, inserted] = refs.params.try_emplace(
+        name, PrunedParam{root->type(), name, false, root->tag() == Variable::Tag::REFERENCE, root->uid()});
+    (void)inserted;
+    (void)iter;
+    iter->second.written = true;
+}
+
+void mark_call_writes(const CallExpr *call, const std::set<uint> &locals, PrunedRefs &refs) noexcept {
+    auto mark_argument = [&](uint index) {
+        if (index < call->arguments().size()) mark_branch_write(call->argument(index), locals, refs);
+    };
+    if (call->call_op() == CallOp::CUSTOM && call->function() != nullptr) {
+        const vector<Variable> parameters = call->function()->all_arguments();
+        for (uint index = 0u; index < parameters.size() && index < call->arguments().size(); ++index) {
+            if (parameters[index].tag() == Variable::Tag::REFERENCE) mark_argument(index);
+        }
+        return;
+    }
+    switch (call->call_op()) {
+        case CallOp::COORDINATE_SYSTEM:
+            mark_argument(1u);
+            mark_argument(2u);
+            break;
+        case CallOp::MAKE_NORMAL_TANGENT:
+            mark_argument(2u);
+            mark_argument(3u);
+            break;
+        case CallOp::TRACE_CLOSEST_WITH_DISTANCE:
+            // Arguments are (accel, ray, distance-out).
+            mark_argument(2u);
+            break;
+        default: break;
+    }
+}
+
+void analyze_branch_scope(const ScopeStmt *scope, const std::set<uint> &locals, PrunedRefs &refs) noexcept;
+void analyze_branch_statement(const Statement *statement, const std::set<uint> &locals, PrunedRefs &refs) noexcept {
+    if (statement == nullptr) return;
+    auto note_expr = [&](const Expression *expression) {
+        walk_expression_refs(expression, [&](const Variable &variable) { note_branch_ref(variable, locals, refs); });
+    };
+    switch (statement->tag()) {
+        case Statement::Tag::SCOPE:
+            analyze_branch_scope(static_cast<const ScopeStmt *>(statement), locals, refs);
+            break;
+        case Statement::Tag::ASSIGN: {
+            const auto *assign = static_cast<const AssignStmt *>(statement);
+            mark_branch_write(assign->lhs(), locals, refs);
+            note_expr(assign->lhs());
+            note_expr(assign->rhs());
+            break;
+        }
+        case Statement::Tag::EXPR: {
+            const auto *expr_stmt = static_cast<const ExprStmt *>(statement);
+            if (expr_stmt->expression() && expr_stmt->expression()->tag() == Expression::Tag::CALL) {
+                mark_call_writes(static_cast<const CallExpr *>(expr_stmt->expression()), locals, refs);
+            }
+            note_expr(expr_stmt->expression());
+            break;
+        }
+        case Statement::Tag::RETURN:
+            note_expr(static_cast<const ReturnStmt *>(statement)->expression());
+            break;
+        case Statement::Tag::IF: {
+            const auto *if_stmt = static_cast<const IfStmt *>(statement);
+            if (!if_stmt->has_condition_detector()) note_expr(if_stmt->condition());
+            analyze_branch_scope(if_stmt->true_branch(), locals, refs);
+            analyze_branch_scope(if_stmt->false_branch(), locals, refs);
+            break;
+        }
+        case Statement::Tag::LOOP:
+            analyze_branch_scope(static_cast<const LoopStmt *>(statement)->body(), locals, refs);
+            break;
+        case Statement::Tag::FOR: {
+            const auto *for_stmt = static_cast<const ForStmt *>(statement);
+            note_expr(for_stmt->var());
+            note_expr(for_stmt->condition());
+            note_expr(for_stmt->step());
+            analyze_branch_scope(for_stmt->body(), locals, refs);
+            break;
+        }
+        case Statement::Tag::SWITCH: {
+            const auto *switch_stmt = static_cast<const SwitchStmt *>(statement);
+            note_expr(switch_stmt->expression());
+            analyze_branch_scope(switch_stmt->body(), locals, refs);
+            break;
+        }
+        case Statement::Tag::SWITCH_CASE: {
+            const auto *switch_case = static_cast<const SwitchCaseStmt *>(statement);
+            note_expr(switch_case->expression());
+            analyze_branch_scope(switch_case->body(), locals, refs);
+            break;
+        }
+        case Statement::Tag::SWITCH_DEFAULT:
+            analyze_branch_scope(static_cast<const SwitchDefaultStmt *>(statement)->body(), locals, refs);
+            break;
+        default: break;
+    }
+}
+
+void analyze_branch_scope(const ScopeStmt *scope, const std::set<uint> &locals, PrunedRefs &refs) noexcept {
+    for (const Statement *statement : scope->statements()) {
+        analyze_branch_statement(statement, locals, refs);
+    }
+}
+
 }// namespace
 
 // ── visit(CallExpr) ──────────────────────────────────────────────────────────
@@ -243,9 +610,16 @@ EmittedSlangSource AstToSlangSource::generate(const Function &function, const Sh
     return {string(emitter.scratch().view()), function.func_name(), emitter.requires_half_rte_};
 }
 
-EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
-    const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
-    bool obfuscation, bool supports_warp32) noexcept {
+namespace {
+
+struct RasterPairSetup {
+    vector<Variable> uniforms;
+    vector<Variable> resources;
+};
+
+// Validate the vertex/fragment pair and collect the shared uniform/resource
+// lists. Both the normal and the branch-pruning raster generators use it.
+[[nodiscard]] RasterPairSetup prepare_raster_pair(const Function &vertex, const Function &fragment) noexcept {
     // The caller chooses which body is the vertex stage and which is the
     // fragment stage; the AST only has to satisfy the stage's interface.
     const auto fragment_inputs = fragment.input_vars();
@@ -295,14 +669,14 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     OC_ERROR_IF(!has_fragment_target,
                 "The fragment stage must write at least one target() output");
 
-    vector<Variable> uniforms;
+    RasterPairSetup setup;
     auto merge_uniforms = [&](const Function &function) {
         for (const Variable &uniform : function.uniform_vars()) {
-            const auto found = std::find_if(uniforms.begin(), uniforms.end(), [&](const Variable &existing) {
+            const auto found = std::find_if(setup.uniforms.begin(), setup.uniforms.end(), [&](const Variable &existing) {
                 return existing.final_name() == uniform.final_name();
             });
-            if (found == uniforms.end()) {
-                uniforms.push_back(uniform);
+            if (found == setup.uniforms.end()) {
+                setup.uniforms.push_back(uniform);
             } else {
                 OC_ERROR_IF(found->type()->hash() != uniform.type()->hash(),
                             "Raster stages use conflicting uniform types for '", uniform.final_name(), "'");
@@ -311,14 +685,13 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     };
     merge_uniforms(vertex);
     merge_uniforms(fragment);
-    vector<Variable> resources;
     auto merge_resources = [&](const Function &function) {
         function.for_each_captured_resource([&](const CapturedResource &resource) {
             const Variable &variable = resource.expression()->variable();
-            const auto found = std::find_if(resources.begin(), resources.end(), [&](const Variable &existing) {
+            const auto found = std::find_if(setup.resources.begin(), setup.resources.end(), [&](const Variable &existing) {
                 return existing.final_name() == variable.final_name();
             });
-            if (found == resources.end()) resources.push_back(variable);
+            if (found == setup.resources.end()) setup.resources.push_back(variable);
         });
     };
     merge_resources(vertex);
@@ -330,6 +703,17 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
     OC_ERROR_IF(uniform_layout.resource_size > 65536u,
                 "Raster resource descriptors need ", uniform_layout.resource_size,
                 " bytes, more than a Vulkan uniform buffer allows");
+    return setup;
+}
+
+}// namespace
+
+EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
+    const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
+    bool obfuscation, bool supports_warp32) noexcept {
+    RasterPairSetup setup = prepare_raster_pair(vertex, fragment);
+    const vector<Variable> &uniforms = setup.uniforms;
+    const vector<Variable> &resources = setup.resources;
 
     static std::mutex emission_mutex;
     std::lock_guard lock(emission_mutex);
@@ -363,6 +747,389 @@ void AstToSlangSource::emit(const Function &function) noexcept {
         });
     }
     AstToCppSource::emit(function, function.is_kernel() ? context_.description : function.description());
+}
+
+// ── Branch pruning (split Slang modules) ─────────────────────────────────────
+
+bool AstToSlangSource::has_host_branches(const Function &function) noexcept {
+    auto requirements = analyze_function_requirements(function);
+    for (const Function *reachable : requirements.reachable_functions) {
+        if (scope_has_host_branch(reachable->body())) return true;
+    }
+    return false;
+}
+
+EmittedSlangPrunedStage AstToSlangSource::generate_pruned(
+    const Function &function, const ShaderCompilationContext &context,
+    bool obfuscation, bool supports_warp32) noexcept {
+    OC_ERROR_IF(function.has_position_output(),
+                "Use generate_raster_pruned() for vertex/fragment shader pairs");
+    static std::mutex emission_mutex;
+    std::lock_guard lock(emission_mutex);
+    AstToSlangSource emitter{context, obfuscation, supports_warp32};
+    emitter.entry_function_ = &function;
+    emitter.entry_kind_ = function.has_raster_interface() ? EntryKind::RASTER_SINGLE : EntryKind::COMPUTE;
+    auto requirements = analyze_function_requirements(function);
+    OC_ERROR_IF(requirements.uses_trace && context.execution_mode == ShaderExecutionMode::Compute,
+                "Slang compute program contains trace operations");
+    if (emitter.native_pipeline() && !native_trace_compatible(requirements)) {
+        OC_ERROR("Slang ray generation is incompatible with ", requirements.diagnostic_sources.front());
+    }
+    emitter.reachable_functions_ = std::move(requirements.reachable_functions);
+    emitter.pruned_ = true;
+    emitter._emit_pruned_stage(function);
+    return emitter._pruned_result(function, 0ull);
+}
+
+EmittedSlangPrunedPipeline AstToSlangSource::generate_raster_pruned(
+    const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
+    bool obfuscation, bool supports_warp32) noexcept {
+    RasterPairSetup setup = prepare_raster_pair(vertex, fragment);
+    static std::mutex emission_mutex;
+    std::lock_guard lock(emission_mutex);
+    constexpr uint64_t vertex_stage_hash = 0x1ull;
+    constexpr uint64_t fragment_stage_hash = 0x2ull;
+    auto emit_stage = [&](const Function &function, EntryKind kind, uint64_t stage_hash) {
+        AstToSlangSource emitter{context, obfuscation, supports_warp32};
+        emitter.entry_kind_ = kind;
+        emitter.entry_function_ = &function;
+        emitter.raster_pipeline_uniforms_ = &setup.uniforms;
+        emitter.raster_pipeline_resources_ = &setup.resources;
+        auto requirements = analyze_function_requirements(function);
+        OC_ERROR_IF(requirements.uses_trace, "Raster pipeline shaders cannot use trace operations");
+        emitter.reachable_functions_ = std::move(requirements.reachable_functions);
+        emitter.pruned_ = true;
+        emitter._emit_pruned_stage(function);
+        return emitter._pruned_result(function, stage_hash);
+    };
+    return {emit_stage(vertex, EntryKind::RASTER_VERTEX, vertex_stage_hash),
+            emit_stage(fragment, EntryKind::RASTER_FRAGMENT, fragment_stage_hash)};
+}
+
+void AstToSlangSource::_emit_pruned_stage(const Function &function) noexcept {
+    OC_ERROR_IF(function.is_callable(), "Branch pruning requires a kernel entry");
+    {
+        SCRATCH_GUARD(pruned_header_types_)
+        _emit_comment(function.description());
+        _emit_newline();
+        function.for_each_header([&](string_view header) {
+            current_scratch() << "#include \"" << header << "\"\n";
+        });
+        function.for_each_embedded_source([&](const EmbeddedShaderFile &file) {
+            current_scratch() << "#include \"" << file.name << "\"\n";
+        });
+        std::function<void(const Function &)> emit_structs = [&](const Function &f) {
+            f.for_each_structure([&](const Type *type) { visit(type); });
+            f.for_each_custom_func([&](const Function *callee) {
+                if (reachable_functions_.contains(callee)) emit_structs(*callee);
+            });
+        };
+        emit_structs(function);
+    }
+
+    pruned_module_refs_.push_back({});
+    {
+        SCRATCH_GUARD(pruned_header_functions_)
+        function.for_each_custom_func([&](const Function *callee) { _emit_pruned_callable(callee); });
+    }
+    {
+        SCRATCH_GUARD(pruned_header_prologue_)
+        FUNCTION_GUARD(function)
+        if (is_raster_entry(function)) {
+            OC_ERROR_IF(!function.shared_vars().empty(), "Raster entry points cannot use shared()");
+            if (is_pipeline_vertex() || is_pipeline_fragment()) {
+                _emit_raster_pipeline_interfaces(function);
+            } else {
+                _emit_raster_interfaces(function);
+            }
+        } else {
+            _emit_kernel_params(function);
+            _emit_uniform_block(function);
+            for (const Variable &var : function.shared_vars()) {
+                current_scratch() << "groupshared ";
+                _emit_variable_define(var);
+                current_scratch() << ";";
+                _emit_newline();
+            }
+        }
+    }
+    pruned_header_refs_ = ocarina::move(pruned_module_refs_.back());
+    pruned_module_refs_.pop_back();
+
+    pruned_module_refs_.push_back({});
+    {
+        Scratch entry;
+        {
+            SCRATCH_GUARD(entry)
+            _emit_pruned_entry(function);
+        }
+        _flush_pruned_helpers();
+        SCRATCH_GUARD(pruned_core_)
+        current_scratch() << entry;
+    }
+    pruned_core_refs_ = ocarina::move(pruned_module_refs_.back());
+    pruned_module_refs_.pop_back();
+    _flush_pruned_helpers();
+}
+
+void AstToSlangSource::_emit_pruned_callable(const Function *function) noexcept {
+    if (function == nullptr || !reachable_functions_.contains(function) || has_generated(function)) return;
+    function->for_each_custom_func([&](const Function *callee) { _emit_pruned_callable(callee); });
+    Scratch source;
+    {
+        SCRATCH_GUARD(source)
+        _emit_function_body(*function);
+    }
+    _flush_pruned_helpers();
+    SCRATCH_GUARD(pruned_header_functions_)
+    current_scratch() << source;
+}
+
+void AstToSlangSource::_flush_pruned_helpers() noexcept {
+    if (storage_functions_.empty()) return;
+    pruned_header_helpers_ << storage_functions_;
+    storage_functions_.clear();
+}
+
+void AstToSlangSource::_emit_pruned_entry(const Function &f) noexcept {
+    FUNCTION_GUARD(f)
+    if (is_raster_entry(f)) {
+        OC_ERROR_IF(!f.shared_vars().empty(), "Raster entry points cannot use shared()");
+        if (is_pipeline_vertex() || is_pipeline_fragment()) {
+            current_scratch() << (is_pipeline_vertex() ? "[shader(\"vertex\")]" : "[shader(\"fragment\")]");
+            _emit_newline();
+            current_scratch() << (is_pipeline_vertex() ? "OcarinaVertexOutput" : "OcarinaFragmentOutput") << " main";
+            _emit_arguments(f);
+            _emit_body(f);
+            add_generated(&f);
+            _emit_newline();
+            return;
+        }
+        current_scratch() << "[shader(\"fragment\")]";
+        _emit_newline();
+        current_scratch() << "OcarinaFragmentOutput main";
+        _emit_arguments(f);
+        _emit_body(f);
+        add_generated(&f);
+        _emit_newline();
+        return;
+    }
+    if (native_pipeline()) {
+        current_scratch() << "[shader(\"raygeneration\")]";
+    } else {
+        current_scratch() << "[shader(\"compute\")] [numthreads(OC_WORKGROUP_X, OC_WORKGROUP_Y, OC_WORKGROUP_Z)]";
+    }
+    _emit_newline();
+    current_scratch() << "void main";
+    _emit_arguments(f);
+    _emit_body(f);
+    add_generated(&f);
+    _emit_newline();
+}
+
+string AstToSlangSource::_pruned_externs(const vector<size_t> &refs) const noexcept {
+    vector<size_t> sorted = refs;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    string result;
+    for (size_t index : sorted) {
+        result += string(pruned_branches_[index].returns ? "extern bool branch_" : "extern void branch_") +
+                  std::to_string(index) + "(" + pruned_branches_[index].signature + ");\n";
+    }
+    return result;
+}
+
+EmittedSlangPrunedStage AstToSlangSource::_pruned_result(const Function &function, uint64_t stage_hash) noexcept {
+    EmittedSlangPrunedStage result;
+    string header = string(pruned_header_types_.view());
+    // Declare every branch function in the shared header. Callables, storage
+    // helpers and specialized callable variants may emit calls while their
+    // module reference frame is not the header frame; declaring the complete
+    // branch set keeps those generated helpers linkable. Selected definitions
+    // are always part of the composite.
+    vector<size_t> all_branch_refs;
+    all_branch_refs.reserve(pruned_branches_.size());
+    for (size_t index = 0u; index < pruned_branches_.size(); ++index) all_branch_refs.push_back(index);
+    // Prologue first: raster branch signatures use OcarinaVertexOutput/
+    // OcarinaFragmentOutput, which the prologue declares. Helpers and
+    // callables then see both the prologue declarations and branch externs.
+    header += string(pruned_header_prologue_.view());
+    header += _pruned_externs(all_branch_refs);
+    header += string(pruned_header_helpers_.view());
+    header += string(pruned_header_functions_.view());
+    result.header_source = ocarina::move(header);
+    string core = "import type_header;\n";
+    core += _pruned_externs(pruned_core_refs_);
+    core += string(pruned_core_.view());
+    result.core_source = ocarina::move(core);
+    result.branches.reserve(pruned_branches_.size());
+    for (auto &branch : pruned_branches_) {
+        result.branches.push_back({ocarina::move(branch.true_module), ocarina::move(branch.false_module), branch.detector});
+    }
+    result.function_name = function.func_name(stage_hash);
+    result.requires_half_rte = requires_half_rte_;
+    return result;
+}
+
+void AstToSlangSource::_emit_pruned_if(const IfStmt *stmt) noexcept {
+    bool true_returns = false;
+    bool false_returns = false;
+    validate_branch_scope(stmt->true_branch(), 0u, 0u, true_returns);
+    validate_branch_scope(stmt->false_branch(), 0u, 0u, false_returns);
+    const bool branch_returns = true_returns || false_returns;
+    OC_ERROR_IF(branch_returns && !is_raster_entry(current_function()) &&
+                    current_function().is_callable() && current_function().return_type() != nullptr,
+                "A host-condition $if branch cannot early-return from the value-returning callable '",
+                current_function().description(), "'");
+
+    std::set<uint> locals;
+    collect_branch_locals(stmt->true_branch(), locals);
+    collect_branch_locals(stmt->false_branch(), locals);
+    PrunedRefs refs;
+    analyze_branch_scope(stmt->true_branch(), locals, refs);
+    analyze_branch_scope(stmt->false_branch(), locals, refs);
+
+    struct ParamEntry {
+        string name;
+        const Type *type{};
+        bool written{false};
+        bool output{false};
+        bool reference{false};
+    };
+    vector<ParamEntry> entries;
+    entries.reserve(refs.params.size() + (refs.uses_output ? 1u : 0u));
+    for (const auto &[name, param] : refs.params) {
+        if (param.reference && storage_reference_arguments_.contains(param.uid)) {
+            OC_ERROR("A host-condition $if branch cannot reference the storage-reference parameter '",
+                     param.name, "'");
+        }
+        entries.push_back({param.name, param.type, param.written, false, param.reference});
+    }
+    if (refs.uses_output) {
+        OC_ERROR_IF(!is_raster_entry(current_function()),
+                    "position()/target() is only valid in a raster entry point");
+        entries.push_back({"oc_output", nullptr, refs.writes_output, true, false});
+    }
+    // Custom callable calls receive the dispatch dimensions as trailing
+    // arguments from the emitter (their bounds checks need d_dim/d_idx); a
+    // branch function must forward the same hidden values.
+    OC_ERROR_IF(refs.params.contains("d_dim") || refs.params.contains("d_idx"),
+                "A host-condition $if branch cannot reference a variable reserved for dispatch dimensions");
+    entries.push_back({"d_dim", Type::of<uint3>(), false, false, false});
+    entries.push_back({"d_idx", Type::of<uint3>(), false, false, false});
+    std::sort(entries.begin(), entries.end(), [](const ParamEntry &a, const ParamEntry &b) {
+        return a.name < b.name;
+    });
+
+    Scratch signature_scratch;
+    {
+        SCRATCH_GUARD(signature_scratch)
+        for (size_t i = 0u; i < entries.size(); ++i) {
+            if (i != 0u) current_scratch() << ", ";
+            if (entries[i].output) {
+                current_scratch() << (entries[i].written ? "inout " : "in ");
+                current_scratch() << (is_pipeline_vertex() ? "OcarinaVertexOutput" : "OcarinaFragmentOutput");
+            } else if (entries[i].reference) {
+                // __ref preserves DSL aliasing semantics for callable capture
+                // and output arguments (non-buffer references only; buffers
+                // are handles and can be passed by value).
+                if (!entries[i].type->is_buffer()) current_scratch() << "__ref ";
+                else current_scratch() << "in ";
+                _emit_type_name(entries[i].type);
+            } else {
+                current_scratch() << (entries[i].written ? "inout " : "in ");
+                _emit_type_name(entries[i].type);
+            }
+            current_scratch() << " " << entries[i].name;
+        }
+    }
+    Scratch arguments_scratch;
+    {
+        SCRATCH_GUARD(arguments_scratch)
+        for (size_t i = 0u; i < entries.size(); ++i) {
+            if (i != 0u) current_scratch() << ", ";
+            current_scratch() << entries[i].name;
+        }
+    }
+    const string signature = string(signature_scratch.view());
+    const string arguments = string(arguments_scratch.view());
+
+    const size_t index = pruned_branches_.size();
+    PrunedBranch branch;
+    branch.signature = signature;
+    branch.arguments = arguments;
+    branch.detector = stmt->condition_detector();
+    branch.returns = branch_returns;
+    pruned_branches_.push_back(std::move(branch));
+    if (!pruned_module_refs_.empty()) pruned_module_refs_.back().push_back(index);
+
+    bool has_reference_parameter = false;
+    for (const ParamEntry &entry : entries) {
+        if (entry.reference && !entry.type->is_buffer()) has_reference_parameter = true;
+    }
+    if (has_reference_parameter) {
+        // Passing DSL __ref arguments to another __ref function intentionally
+        // allows aliases; suppress the same warning as direct callable calls.
+        current_scratch() << "#pragma warning(suppress : 30051)\n";
+        _emit_indent();
+    }
+    if (branch_returns) {
+        current_scratch() << "if (branch_" << std::to_string(index) << "(" << arguments << ")) ";
+        if (pruned_emitting_branch_) {
+            OC_ERROR_IF(!pruned_branch_returns_,
+                        "A returning host-condition $if branch cannot be nested in a non-returning branch");
+            current_scratch() << "return true;";
+        } else if (is_raster_entry(current_function())) {
+            current_scratch() << "return oc_output;";
+        } else {
+            current_scratch() << "return;";
+        }
+    } else {
+        // Terminate with ';' here: the call can also appear directly after
+        // `else` in an else-if chain, where no statement emitter adds a
+        // semicolon.
+        current_scratch() << "branch_" << std::to_string(index) << "(" << arguments << ");";
+    }
+
+    for (unsigned side = 0u; side < 2u; ++side) {
+        const ScopeStmt *scope = side == 0u ? stmt->true_branch() : stmt->false_branch();
+        Scratch body_scratch;
+        vector<size_t> nested_refs;
+        const bool previous_emitting = pruned_emitting_branch_;
+        const bool previous_returns = pruned_branch_returns_;
+        pruned_emitting_branch_ = true;
+        pruned_branch_returns_ = branch_returns;
+        {
+            SCRATCH_GUARD(body_scratch)
+            pruned_module_refs_.push_back({});
+            scope->accept(*this);
+            nested_refs = ocarina::move(pruned_module_refs_.back());
+            pruned_module_refs_.pop_back();
+        }
+        pruned_emitting_branch_ = previous_emitting;
+        pruned_branch_returns_ = previous_returns;
+        _flush_pruned_helpers();
+        string source = "import type_header;\n";
+        source += _pruned_externs(nested_refs);
+        // Keep the two modules of a branch distinct even when both bodies are
+        // identical (Slang deduplicates identical module sources by content).
+        source += "// branch_" + std::to_string(index) + (side == 0u ? " true\n" : " false\n");
+        if (branch_returns) {
+            // Slang has no goto: a bare DSL return inside the branch returns
+            // true from this helper and the caller returns from its function.
+            source += "export bool branch_" + std::to_string(index) + "(" + signature + ") {\n";
+            source += string(body_scratch.view());
+            source += "\nreturn false;\n}\n";
+        } else {
+            source += "export void branch_" + std::to_string(index) + "(" + signature + ") ";
+            source += string(body_scratch.view());
+        }
+        if (side == 0u) {
+            pruned_branches_[index].true_module = ocarina::move(source);
+        } else {
+            pruned_branches_[index].false_module = ocarina::move(source);
+        }
+    }
 }
 
 void AstToSlangSource::visit(const CallExpr *expr) noexcept {
@@ -779,7 +1546,7 @@ void AstToSlangSource::_emit_statements(span<const Statement *const> statements)
         // statement at all, so drop it here.
         if (stmt->tag() == Statement::Tag::RETURN &&
             static_cast<const ReturnStmt *>(stmt)->expression() == nullptr &&
-            !is_raster_entry(current_function())) {
+            !is_raster_entry(current_function()) && !pruned_emitting_branch_) {
             continue;
         }
         const Expression *expr = nullptr;
@@ -1211,6 +1978,10 @@ void AstToSlangSource::_emit_converted_value(const Type *target, const Expressio
 }
 
 void AstToSlangSource::visit(const IfStmt *stmt) noexcept {
+    if (pruned_ && stmt->has_condition_detector()) {
+        _emit_pruned_if(stmt);
+        return;
+    }
     current_scratch() << "if (";
     _emit_converted_value(Type::of<bool>(), stmt->condition());
     current_scratch() << ") ";
@@ -1276,6 +2047,14 @@ void AstToSlangSource::visit(const AssignStmt *stmt) noexcept {
 }
 
 void AstToSlangSource::visit(const ReturnStmt *stmt) noexcept {
+    if (pruned_emitting_branch_) {
+        // Bare DSL returns inside a branch function report early termination to
+        // the caller; non-bare returns were rejected by branch validation.
+        OC_ERROR_IF(!pruned_branch_returns_ || stmt->expression() != nullptr,
+                    "Branch-pruned return is only supported as a bare return");
+        current_scratch() << "return true;";
+        return;
+    }
     if (!is_raster_entry(current_function())) {
         AstToCppSource::visit(stmt);
         return;
@@ -2326,6 +3105,9 @@ void AstToSlangSource::_emit_kernel_argument_loads(const Function &f) noexcept {
     VkReadOnlyParameterLeaves reads{f};
     if (!inline_parameters_) reads.statement(f.body());
     if (inline_parameters_ || !reads.complete) reads.candidates.clear();
+    // Branch modules receive referenced values as parameters; a deferred
+    // aggregate member load would bypass the entry-side variable.
+    if (pruned_) reads.candidates.clear();
     // Same order as the host argument blob: arguments, then captured resources.
     size_t offset = 0;
     auto load = [&](const Variable &arg) {

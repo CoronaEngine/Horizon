@@ -11,15 +11,23 @@
 #include <vulkan/vulkan.h>
 
 #include <map>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 
 namespace ocarina {
 
 class VulkanComputeDevice;
+class SlangPrunedStage;
 
 class VkRasterPipeline final : public RasterPipeline::Impl {
 public:
     VkRasterPipeline(VulkanComputeDevice *device, const Function &vertex, const Function &fragment,
+                     const RasterPipelineDesc &desc, const string &description);
+    // Create a variant from already linked vertex/fragment SPIR-V.
+    VkRasterPipeline(VulkanComputeDevice *device, const VkShaderProgram &program,
+                     const Function &vertex, const Function &fragment,
                      const RasterPipelineDesc &desc, const string &description);
     ~VkRasterPipeline() noexcept override;
 
@@ -59,6 +67,29 @@ private:
 
     [[nodiscard]] Target &target_for(handle_ty color, handle_ty depth) noexcept;
     void release(Target &target) noexcept;
+};
+
+// A raster pipeline with host-condition `$if` branches in one or both stages.
+// The selected branch modules are linked into a VkRasterPipeline variant per
+// condition combination (cached) when a draw is recorded.
+class VkPrunedRasterPipeline final : public RasterPipeline::Impl {
+private:
+    VulkanComputeDevice *device_{};
+    const Function *vertex_{};
+    const Function *fragment_{};
+    RasterPipelineDesc desc_{};
+    string description_;
+    std::shared_ptr<SlangPrunedStage> vertex_stage_;
+    std::shared_ptr<SlangPrunedStage> fragment_stage_;
+    mutable std::mutex mutex_;
+    mutable std::unordered_map<string, handle_ty> variants_;
+
+public:
+    VkPrunedRasterPipeline(VulkanComputeDevice *device, const Function &vertex, const Function &fragment,
+                           const RasterPipelineDesc &desc, const string &description) noexcept;
+    ~VkPrunedRasterPipeline() noexcept override;
+    void launch(handle_ty stream, RasterDrawCommand *cmd) noexcept override { (void)stream; (void)cmd; }
+    [[nodiscard]] handle_ty entry_handle() const noexcept override;
 };
 
 }// namespace ocarina

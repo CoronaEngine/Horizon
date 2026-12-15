@@ -20,9 +20,21 @@
 //   $while (c) { ... }     $loop { ... }
 // A native `else` must not follow `$if` (the branch is recorded on the second
 // pass); write `$else { ... }` or `$else $if (...) { ... }` instead.
-#define $if(...)                                                                                   \
-    for (::ocarina::detail::IfContext _oc_if("if: " + $source_location, __VA_ARGS__);              \
-         _oc_if.next();)                                                                           \
+// A `$if` whose condition is a host-C++ bool expression (no DSL Var) is a
+// branch-pruning candidate: the Slang generator emits each branch as a separate
+// module and the host re-evaluates the condition at runtime to pick one.
+#define $if(...)                                                                                                \
+    for (::ocarina::detail::IfContext _oc_if("if: " + $source_location, __VA_ARGS__,                            \
+                                             [&]() -> bool {                                                    \
+                                                 using OC_IfCondition =                                         \
+                                                     std::remove_cvref_t<decltype(__VA_ARGS__)>;                \
+                                                 if constexpr (::ocarina::is_dsl_v<OC_IfCondition>) {           \
+                                                     return false;                                              \
+                                                 } else {                                                       \
+                                                     return static_cast<bool>(__VA_ARGS__);                     \
+                                                 }                                                              \
+                                             });                                                                \
+         _oc_if.next();)                                                                                        \
         if (_oc_if.branch())
 
 #define $else else for (::ocarina::detail::ElseContext _oc_else(_oc_if); _oc_else.once();)

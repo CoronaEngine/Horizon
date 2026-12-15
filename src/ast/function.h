@@ -126,6 +126,11 @@ private:
     Tag tag_{Tag::CALLABLE};
     ocarina::vector<SP<const Function>> used_custom_func_;
     StructureSet used_struct_;
+    // Owns the host callable this function was built from. Host-condition `$if`
+    // detectors capture host values inside that callable; keeping the callable
+    // alive lets the detectors (and branch pruning) reference those captures
+    // for as long as the function is alive.
+    std::shared_ptr<void> host_owner_;
     bool allow_dsl_capture_{false};
     mutable bool raytracing_{false};
     // Requires a native compute pipeline supporting inline ray queries. This
@@ -238,6 +243,8 @@ public:
     OC_MAKE_MEMBER_GETTER(all_call_expr, &)
     void set_description(string desc) const noexcept { description_ = ocarina::move(desc); }
     [[nodiscard]] string &description() const noexcept { return description_; }
+    void set_host_owner(std::shared_ptr<void> owner) noexcept { host_owner_ = ocarina::move(owner); }
+    [[nodiscard]] const std::shared_ptr<void> &host_owner() const noexcept { return host_owner_; }
     void set_allow_dsl_capture(bool v) noexcept { allow_dsl_capture_ = v; }
     [[nodiscard]] bool allow_dsl_capture() const noexcept { return allow_dsl_capture_; }
     template<typename Visitor>

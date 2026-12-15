@@ -108,7 +108,11 @@ RasterDrawCommand *RasterPipeline::draw(const Texture2D &color, const Texture2D 
     pack_resources(vertex_);
     pack_resources(fragment_);
 
-    return RasterDrawCommand::create(handle(), color.handle(), depth.handle(),
+    handle_ty pipeline_handle = handle();
+    if (valid() && pipeline_handle != 0u && pipeline_handle != InvalidUI64) {
+        pipeline_handle = impl()->entry_handle();
+    }
+    return RasterDrawCommand::create(pipeline_handle, color.handle(), depth.handle(),
                                      vertex_buffer, index_buffer, index_count,
                                      index_32bit, clear, clear_color, clear_depth,
                                      ocarina::move(uniforms), ocarina::move(resources),

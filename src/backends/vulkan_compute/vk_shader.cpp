@@ -264,4 +264,34 @@ VkShaderBase *VkShaderFactory::create(VulkanComputeDevice *device, const VkShade
     return new VkComputeShader(device, program, function, description, workgroup_size);
 }
 
+VkPrunedComputeShader::VkPrunedComputeShader(VulkanComputeDevice *device, const Function &function,
+                                             std::shared_ptr<SlangPrunedStage> stage, const string &description,
+                                             uint3 workgroup_size, ShaderExecutionMode mode) noexcept
+    : device_(device), function_(&function), description_(description),
+      workgroup_size_(workgroup_size), mode_(mode), stage_(ocarina::move(stage)) {
+    OC_ERROR_IF(stage_ == nullptr, "Branch-pruned shader has no compiled stage");
+}
+
+VkPrunedComputeShader::~VkPrunedComputeShader() noexcept {
+    for (auto &entry : variants_) {
+        delete reinterpret_cast<VkShaderBase *>(entry.second);
+    }
+}
+
+handle_ty VkPrunedComputeShader::entry_handle() const noexcept {
+    std::lock_guard lock(mutex_);
+    vector<bool> conditions;
+    conditions.reserve(stage_->conditions().size());
+    for (const auto &detector : stage_->conditions()) conditions.push_back(detector());
+    string bits;
+    bits.reserve(conditions.size());
+    for (bool value : conditions) bits.push_back(value ? '1' : '0');
+    if (auto iter = variants_.find(bits); iter != variants_.end()) return iter->second;
+    VkShaderProgram program = stage_->link(conditions);
+    auto *variant = VkShaderFactory::create(device_, program, *function_, description_, workgroup_size_);
+    const handle_ty handle = reinterpret_cast<handle_ty>(variant);
+    variants_.emplace(bits, handle);
+    return handle;
+}
+
 }// namespace ocarina

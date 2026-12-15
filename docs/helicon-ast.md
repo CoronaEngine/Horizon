@@ -949,72 +949,81 @@ auto kernel = Function::define_kernel([&] {
 
 #### 5.4 Branch Pruning 的 AST 设计
 
-这是扩展的重点。Ocarina 的 `IfStmt` 目前只有 `condition`、`true_branch`、
-`false_branch`，没有“宿主条件”概念，也没有 branch 模块。
+这是扩展的重点。实现前的 Ocarina `IfStmt` 只有 `condition`、`true_branch`、
+`false_branch`，没有“宿主条件”概念，也没有 branch 模块；现已按以下方案实现。
 
-**5.4.1 元数据**
+**5.4.1 元数据（已实现）**
 
-优先不改 `IfStmt` 的类布局，而是通过下面任一方式关联一份 branch 信息：
+实现直接扩展了仓库内的 AST 类型（`IfStmt` 和 `Function` 都在 `ocarina-ast` 中
+一起构建），没有引入旁表或 `PrunedIfStmt` 子类：
 
-- 旁表：`map<const IfStmt*, BranchInfo>`，由独立的 `BranchRegistry`（按
-  `Function*`/`IfStmt*` 关联）持有；不要直接加到 `Function`/`IfStmt` 成员上，
-  否则同样改变 `ocarina-ast` 的类布局；
-- 子类：`class PrunedIfStmt : public IfStmt`，只在新构造路径中使用，codegen 通过
-  `dynamic_cast` 识别；新增 `Function::if_pruned()` 工厂，现有 `Function::if_()`
-  的签名和返回类型保持不变；
-- 如果确实要加字段，必须接受 `ocarina-ast` 的 ABI/布局变化，并同步所有构造、
-  hash、拷贝/移动和导出符号的使用方。
+- `IfStmt` 增加 `std::function<bool()> condition_detector_`；`$if(host 条件)` 在
+  AST 构建时保存宿主条件的初始值作为普通 `condition`，同时把 detector 存入
+  `IfStmt`。DSL 条件的 `$if` 不设置 detector。
+- `IfStmt::compute_hash()` 在存在 detector 时跳过 `condition_`，只 hash 两个分支
+  的 `ScopeStmt`；普通 `if` 仍包含 condition。宿主条件的初始值和 detector 都不
+  进入 `Function::compute_hash()`、`func_name()` 和缓存键。
+- detector 的宿主生命周期由 `Function::host_owner_` 负责：`Kernel` 和捕获型
+  `Callable` 把宿主 lambda 放进对应 Function；`Lambda::operator()` 每次调用把
+  `std::function` 闭包复制到 heap 并随所生成 Callable Function 存活。这样
+  “宿主按值捕获 + `$if`” 的 detector 不会在 shader 编译/运行期间悬空。
+- 自己直接调用 `Function::define_kernel` 构造 AST 时，调用方仍需保证 detector
+  引用的宿主对象活到 pipeline 销毁。
+- 直接改变 `IfStmt`/`Function` 布局会改变 `ocarina-ast` 的 ABI，因此仓库内所有
+  使用方必须一起重建；不同版本的预编译二进制不保证兼容。
 
-无论哪种方式，branch 信息至少包含：
+真正的分支分析（参数、方向、返回、序号）在 codegen 阶段、也就是
+`Function::correct()` 之后进行，结果保存在 `AstToSlangSource` 的
+`PrunedBranch` 状态里，不写回 AST。
 
-```cpp
-struct BranchInfo
-{
-    uint32_t index = 0;                 // 分支序号，按 AST 遍历顺序稳定分配
-    uint64_t condition_key = 0;         // 宿主条件/缓存键，不参与设备端条件
-    std::function<bool()> detector;     // 可选；建议放编译器/pipeline 侧
-    bool pruned = true;                 // 普通 if 保持 false
-    // 分析结果：外部变量、参数方向、branch 函数名等
-};
-```
+**5.4.2 外部变量分析（已实现）**
 
-建议把 `detector` 放在编译器/pipeline 侧的 branch 表中，AST 只关联 `index` 和
-`condition_key`。如果把 `std::function` 直接放进 AST：
+`AstToSlangSource::_emit_pruned_if` 在 codegen 阶段（`Function::correct()` 之后、
+分支被展开成独立模块之前）收集参数：
 
-- 不要把它纳入 `IfStmt::compute_hash()` / `Function::compute_hash()`，否则同一
-  AST 的条件回调变化会导致函数名/缓存键变化；
-- 要保证回调生命周期不短于使用它的 pipeline；
-- 不要依赖它的执行次数（Helicon 的 `$IF` 会多次求值条件）。
-
-如果使用 `PrunedIfStmt` 子类，可以只在该子类里重写 `compute_hash()` 加入
-`pruned`/`index`，保持普通 `IfStmt` 的 hash 完全不变。
-
-**5.4.2 外部变量分析**
-
-分支函数需要知道哪些变量要从 `main` 传进来。建议在 `Function::correct()` 之后
-增加一个 branch 分析 pass：
-
-1. 遍历 `true_branch`/`false_branch` 的 `ScopeStmt`；
-2. 用 `RefExpr` 找到变量根；`MemberExpr`/`SubscriptExpr` 递归到 `range`/`parent`；
-3. 排除在分支 `ScopeStmt::local_vars()` 中声明的局部变量（它们属于分支函数）；
-4. 读取 `Variable::usage()`：`READ` -> `in`，`WRITE` -> `out`，
-   `READ_WRITE` -> `inout`；
-5. 用 uid/声明顺序排序，不要用指针地址排序（Helicon 用 `std::set<const Variate*>`
-   的顺序只在本进程内稳定，不适合作为 ABI 顺序）；
-6. 对 `CallExpr` 的 `REFERENCE` 参数、输出参数和 `AssignStmt` 左值额外标记写；
-7. `CapturedResource`/kernel arguments 不要整体作为分支函数参数；资源应通过
-   共享 preamble/模块可见，或只传 Ocarina 允许的资源句柄；
-8. 拒绝或特殊处理分支内的 `ReturnStmt`/`BreakStmt`/`ContinueStmt`/`SwitchStmt`：
-   独立 branch 函数无法 `return` 到 kernel，也不能 `break` 外层循环。
+1. 递归遍历 `true_branch`/`false_branch` 的 `ScopeStmt`，先收集所有
+   `ScopeStmt::local_vars()`（包括嵌套 `$if`/`$for`/`$switch` 的局部变量）并从
+   参数中排除。
+2. 用 `RefExpr` 找变量根；`MemberExpr`/`SubscriptExpr` 沿 `parent`/`range`
+   递归。`SHARED`（groupshared）和 `EXTERNAL` 由 type_header 中的模块级声明
+   提供，不作为参数；`RASTER_POSITION`/`RASTER_TARGET` 合并成合成的
+   `inout OcarinaVertexOutput`/`OcarinaFragmentOutput oc_output`。
+3. 写入方向来自语句本身：`AssignStmt` 左值根、CallExpr 的 `REFERENCE` 实参，以及
+   `coordinate_system`/`make_normal_tangent` 的输出参数会标记为写；非资源变量
+   写用 `inout`，只读用 `in`。资源/buffer/texture 句柄按值传 `in`。
+4. 参数按 `final_name()` 排序（不使用指针地址），模块函数声明、定义和调用点
+   使用同一顺序。
+5. kernel 参数、uniform、捕获的 buffer/texture、builtin、shared 变量都沿用现有的
+   Ocarina 名字；它们通过 `type_header` 或 entry 局部别名可见，因此不改变外部
+   pipeline layout。分支函数还统一追加隐藏的 `in uint3 d_dim`/`in uint3 d_idx`：
+   emitter 调用 custom callable 时会追加这两个实参（用于 bounds check 等 helper），
+   entry/callable/branch 调用点分别转交自己的局部量/形参，嵌套 branch 同样转发。
+   它们是分支函数内部 ABI，不进入外部 `VkShaderParameterLayout`。
+6. `Variable::Tag::REFERENCE`（callable 的捕获/输出参数）用 `__ref` 传递；
+   buffer reference 按 `in` 句柄传。对 `__ref` 调用沿用
+   `#pragma warning(suppress : 30051)`。当前明确拒绝
+   `storage_reference_arguments_`（地址型深层引用变体）出现在剪枝分支中。
+7. `ReturnStmt`：分支函数支持**裸 `$return()`**（包括 buffer 越界检查生成的
+   early return）。此时分支函数返回 `bool`，内部 `$return()` 变成
+   `return true;`，fallthrough 为 `return false;`，调用点生成
+   `if (branch_N(...)) return [oc_output];`。带返回值的 `return` 在剪枝分支中
+   被拒绝，因为 branch 函数没有对应的返回值 ABI。
+8. 分支内不能 `break`/`continue` 跨出 branch 函数边界（按分支内部的循环/switch
+   深度判断）；`SwitchStmt` 本身允许，buffer 越界检查产生的 early return 由
+   上一条处理。
 
 **5.4.3 分支标识与缓存**
 
-- 普通 `IfStmt` 的 hash 不变；只有 `PrunedIfStmt`/branch 元数据参与时，才在
-  子类或旁表中加入稳定 `index`/`pruned`，不要包含 `detector` 或条件值；
-- `Function::compute_hash()` 保持稳定的函数身份；条件组合由编译器缓存键单独
-  表示；
-- branch 函数名用稳定序号生成，例如 `branch_<index>`，不要用 AST 指针；
-- 同一个 AST 的不同条件值应复用 core 源码，只切换 branch module。
+- branch 序号由 Slang 生成顺序稳定分配：先按调用链发射 callable（被调用者先于
+  调用者），再发射 entry，嵌套 host-if 在父分支之后按 true/false 顺序编号；
+  `branch_<index>` 不依赖 AST 指针。
+- 宿主条件初始值不进入 `IfStmt`/`Function` 的 hash（detector 存在时忽略
+  condition）；同一 body 用不同初始宿主值构造的 Function 具有相同哈希，生成
+  的 header/core/branch 源码也相同。
+- detector 和当前条件值不进入 AST hash；条件组合由 `SlangPrunedStage` 的
+  `condition bits`、内存缓存和磁盘文件名单独表示。
+- 同一个 AST/不同条件值复用同一批 header/core/branch 模块，只做 Slang
+  compose/link。
 
 **5.4.4 与 FunctionCorrector 的交互**
 
@@ -1029,101 +1038,86 @@ branch 分析必须在它之后运行，否则：
 捕获/改写。如果 `IfStmt` 位于 callable 内，必须从 kernel 入口完成调用链的
 correct 后再分析，否则 callable 的捕获和参数结构可能尚未展开。
 
-#### 5.5 分支模块、type header 与 codegen
+#### 5.5 分支模块、type header 与 codegen（已实现）
 
-Helicon 的分支实现由三部分组成：core 里的 `extern` 声明和调用、独立的
-true/false branch 模块、以及共享的 `type_header` 模块。Ocarina 目前是
-“一个 Function -> 一个完整源码 -> 一个 `main`”，没有模块切分：
+`AstToSlangSource` 的 pruned 路径把原来的一次性源码拆成三部分：
 
-- `AstToSlangSource::_emit_function()` 生成 `[shader("compute")]` 和 `main`；
-- `SlangShaderCompiler::compile()` 只找 `main` entry point；
-- `Function::for_each_structure()`/`for_each_header()` 只服务于单个函数源码。
+1. **type_header module**：kernel includes/embedded includes、结构体、storage
+   helper、kernel 参数/uniform/push-constant 声明、`static` 组信息、
+   `groupshared` 声明、raster 接口结构、callable 函数，以及供 callable 内
+   branch 使用的 `extern` 声明。不包含 entry point。
+2. **core module**：`import type_header;` + 本 entry 调用的 branch `extern` +
+   `[shader(...)] main` 和 entry 体；branch 调用点替换为 `branch_N(args...)`
+   （裸 return 传播时为 `if (branch_N(...)) return ...`）。
+3. **branch module**：每个 host-if 有 `branch_i_true`/`branch_i_false` 两个模块，
+   各自 `import type_header;`、声明嵌套 branch 的 `extern`、定义
+   `export void|bool branch_i(<params>) { ... }`。裸 return 时函数返回 `bool`，
+   fallthrough 为 `return false;`。
+4. **模块名与链接**：每个 pruned stage 新建独立 Slang session，按顺序加载
+   `type_header`、所有 `branch_i_true/false`、`core_source`；core 与分支模块只
+   `import type_header;`，共享 struct/global 只定义一次。Slang 当前版本按精确
+   名字解析 `extern`/`export`，当前测试路径不依赖额外 `NoMangle` 选项。
+5. **相同分支体**：true/false 源码在分支体相同时也会带
+   `// branch_i true/false` 标记，避免 Slang 按源码内容去重时出现 Dictionary key
+   重复；模块名固定为 `branch_i_true/false`。
+6. **普通 if 与 C++ 路径**：非 pruned 的 `AstToSlangSource::generate()` 和
+   `AstToCppSource` 继续输出普通 `if (literal)`；只有 pruned 模式且
+   `IfStmt::has_condition_detector()` 才切分模块。branch 模块不含
+   `main`/`[shader]`，core 只保留一个 entry point。
 
-扩展时建议：
+`BranchOutput`/`type_header` 不是从 Helicon 拷贝字符串：类型、layout、资源声明
+仍由 Ocarina 现有的 `Type`/`LayoutResolver`/`VkShaderParameterLayout` 生成，避免
+与 ABI 脱节。
 
-1. **共享 preamble**：把结构体、资源声明（`OCPushConstants`、`oc_push`、
-   bindless 表等）和分支共用的类型放到一个共享 module/头中，core 和 branch
-   模块只 `import`/包含一次，避免同一 struct 或 push constant 重复定义。
-2. **core 模块**：保留 `main`，把剪枝 `IfStmt` 替换成 branch 函数调用，并生成
-   `extern`/import 声明。
-3. **branch 模块**：只生成 `export` 的分支函数，不生成 `[shader]`/`main`；
-   函数体直接来自 `IfStmt::true_branch()`/`false_branch()` 的 `ScopeStmt`。
-4. **命名与链接**：用稳定序号生成 `branch_<index>` 和唯一的 module 名，并确保
-   Slang 不做名字修饰；Ocarina 当前编译器没有设置 `NoMangle`，需要新增选项或
-   保证 `extern` 名字匹配。
-5. **类型集合**：core 需要所有用到的类型，branch 模块只需要自己用到的类型；
-   但共享类型必须在 preamble 中只定义一次。`Function::for_each_structure()`
-   可以给出当前 Function 的 used 集合，扩展时要区分“preamble 的 union”和
-   “branch 模块的子集”。
-6. **代码生成隔离**：`SourceEmitter` 的 scratch、缩进、`FUNCTION_GUARD`、
-   `generated_func_`/`generated_struct_` 都是生成期状态。branch 模块生成要使用
-   独立的 scratch/生成集合，不能把 branch 函数误标记成普通 `Function`。
-7. **C++ 路径**：`AstToCppSource` 是 `AstToSlangSource` 的基类；普通 `IfStmt`
-   必须继续生成普通 `if`，只有带剪枝元数据的 `IfStmt` 才走模块切分。
+#### 5.6 编译器、缓存与运行时（已实现）
 
-不建议把 Helicon 的 `BranchOutput`/`type_header` 字符串直接搬进 Ocarina：
-Ocarina 的类型定义来自 `Type`/`LayoutResolver`，资源声明来自 kernel ABI；
-字符串拼接会和 `Type` 的 size/alignment、`VkShaderParameterLayout` 脱节。
+`SlangShaderCompiler::compile_pruned_stage`/
+`compile_pruned_raster_stage` 生成 pruned 源码后：
 
-#### 5.6 编译器、缓存与运行时
+- 每个 stage 使用独立 Slang session，加载 `type_header`、全部 branch 模块和
+  core；entry 仍是 `main`。
+- `SlangPrunedStage` 保存 session/modules/detectors/缓存目录；`link(conditions)`
+  按条件选择每个分支的 true/false module，创建 composite
+  `[core, entry_point, type_header, selected branches...]`，调用 `link` 后由
+  `getEntryPointCode` 生成 SPIR-V，再执行与普通 `compile_program` 相同的
+  ray-query extension 归一化、half RTE 控制和 FMA 装饰，并按条件位写入内存/磁盘
+  缓存。
+- 缓存 base key 覆盖 header/core/全部 branch 源码（含 true/false 及顺序）、
+  description、workgroup、query/native/cull、builtin Slang 文件、Slang build
+  tag、浮点控制状态、literal header 内容和 embedded source；条件 bits 作为内存
+  key 和磁盘 `.spv` 文件名后缀。每个 stage 另写一个 `.slang` 诊断文件（全部模块
+  拼接），便于对比和排查。
+- 现有 `compile_program`/`compile_raster_program` 的 cache key、磁盘缓存和
+  `slang_source_cache_version` 不变；pruned 使用独立 cache 前缀和 API。
+- 运行时：`VkPrunedComputeShader`/`VkPrunedRasterPipeline` 在每次记录
+  dispatch/draw 时重新求值所有 detector，得到条件位字符串；首次遇到的组合懒调用
+  `stage->link` 并创建 `VkComputeShader`/`VkRasterPipeline` 变体，之后按 bits
+  复用。`Shader::operator()`/`RasterPipeline::draw()` 通过 `entry_handle()` 把
+  当前变体句柄写入命令；真正执行的是选定 SPIR-V，shader 内没有动态条件分支。
+  变体使用同一 Function 和 layout，因此 ABI 不随条件改变。
+- 限制：native ray tracing pipeline（多个 shader stage）不支持 branch pruning，
+  会明确报错；Compute、ComputeRayQuery 和 raster vertex/fragment 支持。
+- detector 生命周期：detector 随 stage 保存；宿主 lambda 由
+  `Function::host_owner_` 持有。宿主变量本身（`[&]` 引用的对象）仍需在
+  shader/pipeline 使用期间存活，这一点与 Helicon 保留 shader lambda 一致。
+- ray query 模式按 `ComputeRayQuery` 选择 session/capability；条件切换不会改
+  pipeline layout，分支内部参数只属于模块私有 ABI。
 
-Ocarina 的 `SlangShaderCompiler::compile()` 目前是：
+#### 5.7 stage 与资源语义（现状）
 
-```text
-Function -> emit_slang_source -> loadModuleFromSourceString
-         -> findEntryPoint("main") -> compose(module, entry_point)
-         -> link -> getEntryPointCode -> SPIR-V
-```
+Ocarina 仍然用 `Function::Tag` 的 `KERNEL`/`CALLABLE` 加 `set_raytracing()`
+区分 ray kernel；光栅入口不靠新的 tag，而是由 `position()`/`target()`、
+kernel 输入参数以及 raster pipeline API 表达，`AstToSlangSource` 会为 raster
+pair 分别生成 vertex/fragment 源码。本次 branch pruning 已覆盖 compute、
+ComputeRayQuery 和 raster vertex/fragment；native ray tracing pipeline 仍被拒绝。
 
-缓存键是 `function.func_name() + source_hash + workgroup`；其中 `source_hash` 已包含
-`slang_source_cache_version` 和 builtin 源码。它没有 branch 条件位，也没有多模块
-compose。扩展分支剪枝有两种落地方式：
-
-| 方案 | 做法 | 代价 |
-| --- | --- | --- |
-| 多模块 compose（接近 Helicon） | 首次编译加载 core/type_header/branch 模块，运行时按条件 compose/link | 需要改编译器 API、缓存和 pipeline 对象 |
-| 按条件重编译（简单） | 每个条件组合重新生成 core 源码并编译 | 语义正确，但没有剪枝收益，适合先打通 |
-
-如果选择多模块：
-
-- 缓存键必须包含 branch 条件位、branch 顺序和 branch 模块源码 hash；只复用
-  `function.func_name()` 会错误命中其他条件组合；
-- `slang_source_cache_version` 要递增，磁盘 cache 也要按条件分目录/分键；
-- branch 模块应以 library 方式加载（无 `main`），core 只保留一个 entry point；
-- 运行时切换只做 compose/link 和 pipeline 重建，不重新加载/解析模块（这是
-  Helicon 的行为，也是 `$IF` 相对普通 CPU `if` 的收益来源）。
-
-Ocarina 的 pipeline layout 由 `VkShaderParameterLayout` 从 `Function` 的
-arguments/captured resources 计算。分支变体必须保持同一 ABI：
-
-- 两个分支不能改变 `Function` 的 arguments/captured resources 集合；分支专用
-  资源会进入统一的 `VkShaderParameterLayout`，切换条件时不能改变该布局；
-- 如果确实需要按分支改变布局，Ocarina 的 pipeline layout 不能只按当前分支计算，
-  要么取并集/固定超集，要么在条件切换时重建 layout 和 pipeline；
-- 不要在 branch 模块里重新声明一份不同的 `OCPushConstants`，否则 core 与
-  branch 的 ABI 不一致。
-
-条件回调的生命周期也不同于 Helicon：Ocarina 的 `Function` 可能比 pipeline
-更早/更晚销毁。不要让 AST 持有一个指向临时宿主变量的 `std::function`；把
-detector 放到 pipeline/compiler 侧，AST 只保留稳定 key 更安全。
-
-#### 5.7 stage 与资源语义：哪些不要搬
-
-Ocarina AST 目前是 compute/raytracing AST：
-
-- `Function::Tag` 只有 `KERNEL`/`CALLABLE`，`set_raytracing()` 只区分 ray kernel；
-- `AstToSlangSource` 固定生成 `[shader("compute")]`/`main`；
-- 没有 VS/FS 的 `SV_POSITION`、`LOCATION`、`SV_TARGET`、MRT、`discard` 语义。
-
-因此：
-
-- 如果目标只是 Ocarina compute/RT：**不要迁移** Helicon 的 `ShaderStage`、
-  `EmbeddedShaderStructure` 的 input/output 分区、`RasterPipelineObject`、
-  `position()`、`SV_TARGET`、`discard`。这些在 Ocarina AST 里没有对应语义，
-  强行塞进 `Function` 会让 codegen 和 ABI 都变复杂。
-- 如果目标必须包含光栅 stage：需要单独设计 `EntryPoint`/stage/IO 元数据，
-  并扩展 Ocarina 的光栅 codegen 和 pipeline；不要用 `Function::Tag` 或
-  `Variable::Tag` 的临时值来“模拟”VS/FS。
+- 光栅分支没有搬运 Helicon 的 `ShaderStage`/input-output 分区/
+  `EmbeddedShaderStructure`；`position()`/`target()` 是 Ocarina 的
+  `RASTER_POSITION`/`RASTER_TARGET` 变量，分支参数合成
+  `inout OcarinaVertexOutput`/`OcarinaFragmentOutput`。
+- `discard`、MRT 等没有对应的 Ocarina AST/codegen 语义，本次没有为了剪枝引入。
+- 下面的资源语义表仍适用于本次实现：TextureCube/Sampler/UBO/ParameterBlock
+  没有对应的 Type/Tag；本次没有扩展它们。
 
 资源语义也不要 1:1 搬迁：
 
@@ -1145,6 +1139,10 @@ Ocarina AST 目前是 compute/raytracing AST：
 
 #### 5.8 推荐扩展顺序
 
+> 说明：本节保留为原始设计顺序记录；5.4–5.6 已按实际方案落地。主要偏差是
+> AST 直接扩展了 `IfStmt`/`Function`（见 5.4.1），而不是旁表/子类；运行时在
+> compute 和 raster 两条路径都增加了变体管理器（见 5.6）。
+
 1. **冻结 Ocarina AST 不变量**：先补 `IfStmt`/`ScopeStmt`/`Variable` 的测试，
    明确 hash、context、usage 和 corrector 的现有行为；保存现有 C++/Slang 源码
    作为 golden。
@@ -1163,6 +1161,10 @@ Ocarina AST 目前是 compute/raytracing AST：
    backend 文档。
 
 #### 5.9 验证
+
+> 以下为设计时的验收清单；实际实现与测试见 5.11。正式落地时，普通 `IfStmt`
+> 和 `Function` 的**布局**确实增加了 detector/host_owner（见 5.4.1），其他项的
+> 验证方法与清单仍适用。
 
 先确认 Ocarina AST 自身可构建，再验证新增的 AST 行为。示意命令：
 
@@ -1212,22 +1214,55 @@ python build_tools/dev.py build test-core-function-corrector --configuration Deb
 
 | 坑 | 后果 | 对策 |
 | --- | --- | --- |
-| 直接给 `IfStmt`/`Function` 加成员 | `ocarina-ast` 类布局/ABI 变化，旧调用方和缓存失配 | 用旁表或 `PrunedIfStmt` 子类；不改旧类布局 |
+| 直接给 `IfStmt`/`Function` 加成员 | `ocarina-ast` 类布局/ABI 变化，旧二进制调用方失配 | 本次接受并全仓重建；detector 不参与 hash，`Function::host_owner_` 保宿主闭包；跨版本不保证二进制兼容 |
 | 普通 `IfStmt` 也走 branch codegen | 现有源码/SPIR-V/hash 全变，旧测试和缓存失效 | 默认路径保持原样，只有 opt-in 分支才走新路径 |
 | 改现有 `compile()` 的 cache key/版本 | 旧磁盘缓存全部 miss，行为不可预期 | 新分支使用独立 key/版本，现有 key 保持不变 |
 | 给 `Type::Tag`/`Variable::Tag` 复用旧值 | 现有 switch、hash、序列化和 ABI 被破坏 | 追加新值并检查所有 switch；必要时版本化 |
-| 把 `std::function` detector 放进 `IfStmt` 并参与 hash | 函数名/缓存键随回调变化，或回调生命周期越界 | condition key 与 AST hash 分离；detector 放 pipeline/compiler 侧 |
+| 把 `std::function` detector 放进 `IfStmt` 并参与 hash | 函数名/缓存键随回调变化，或回调生命周期越界 | 本次放进 `IfStmt` 但不进 hash；detector 由 `host_owner` 保活并随 stage 复制；宿主变量本身仍需活到 shader 销毁 |
 | 把 `AccessPermissions` 直接当 `Usage` | Ocarina 的 WRITE 在 `FunctionCorrector` 里才标记，分析时机不对 | 在 `Function::correct()` 之后做 branch 分析 |
 | 复制 Helicon 的 `Variate`/`NameType` 字符串 | 与 Ocarina `Type`/layout 脱节，ABI 错误 | 全部换成 `Type`/`Variable`/`RefExpr` |
 | 用 `std::set<const Variate*>` 的顺序做参数顺序 | 指针顺序不稳定，跨构建 ABI 不一致 | 用 uid/声明顺序排序 |
 | 把 branch `ScopeStmt` 内定义的局部变量当外部参数 | 分支函数拿到未定义变量或重复参数 | 先收集 `ScopeStmt::local_vars()` 并排除 |
-| 忽略分支里的 `ReturnStmt`/`BreakStmt`/`ContinueStmt` | 独立 branch 函数无法 return 到 kernel 或 break 外层循环 | 限制剪枝分支只含局部语句；否则拒绝并报错 |
+| 忽略分支里的 `ReturnStmt`/`BreakStmt`/`ContinueStmt` | 独立 branch 函数无法 return 到 kernel 或 break 外层循环 | 支持裸 `$return()`（含越界检查 early return），分支函数返回 bool 并在调用点传播；带值 return 和跨分支的 break/continue 仍拒绝 |
 | 忽略 `FunctionCorrector` 的捕获/参数结构拆分 | 分支参数和实际表达式不一致 | 先 correct，再做 branch 分析；不要重复 correct |
 | branch 模块又声明一份 `OCPushConstants`/`oc_push`/struct | Slang link 冲突或 ABI 不一致 | 共享 preamble/type header 只定义一次 |
-| 没有 `NoMangle`/`export` 名字不匹配 | link 找不到 branch 函数 | 加编译器选项或统一 `extern`/`export` 名称 |
+| true/false 分支体完全相同，两个模块源码也完全相同 | Slang 按内容去重后加载第二个模块报 Dictionary key 重复 | 每个分支模块加 `// branch_i true/false` 唯一标记，并使用固定不同的模块名 |
+| callable 捕获/输出参数是 `REFERENCE`，直接按值传丢失别名语义 | 分支函数读写不到调用方实际存储 | 非 buffer reference 以 `__ref` 传递并加 E30051 抑制；`storage_reference_arguments_` 的地址变体暂不支持，明确报错 |
+| 没有 `NoMangle`/`export` 名字不匹配 | link 找不到 branch 函数 | 本次用精确的 `branch_N` + `extern`/`export` 已工作；若将来启用重载/修饰需加 `NoMangle` 或统一改名 |
 | 缓存键漏掉 branch 条件位/顺序 | 条件 B 复用了条件 A 的 SPIR-V | 缓存键包含 condition bits、branch 顺序、模块 hash |
 | 两个分支的资源布局不同 | Ocarina pipeline layout 只按一遍 AST 计算，绑定错位 | 约束同一 ABI，或切换时重建 layout/pipeline |
 | 用 `#include` 代替 Slang `import` | 模块隔离/预编译模块复用失效，重复定义 | 新增 module dependency；`headers_` 只用于文本 include |
 | 改动 `AstToCppSource` 的普通 `if` 路径 | C++ 代码生成回归 | 只有带 branch 元数据的 `IfStmt` 走新路径，并加 golden 测试 |
-| 把 VS/FS 语义塞进 `Function::Tag` | Ocarina compute/RT codegen 和 ABI 混乱 | 光栅 stage 单独设计；compute-only 明确排除 |
+| 把 VS/FS 语义塞进 `Function::Tag` | Ocarina codegen 和 ABI 混乱 | Ocarina 的光栅入口已由 `position()`/`target()` 和 raster pipeline 表达，未新增 tag；native ray tracing pipeline 本次不支持剪枝 |
 | 搬入 Helicon `ShaderCodeModule`/反射 | 与 Ocarina `Type`/`VkShaderParameterLayout` 形成两套真相 | 保留 Ocarina ABI；不要引入 Helicon 反射 |
+
+#### 5.11 实现落地与验证（分支剪枝）
+
+- **DSL/AST**：`src/dsl/api/syntax.h`/`stmt_builder.h` 的 `$if` 在宿主条件路径生成
+  detector；`src/ast/statement.{h,cpp}` 保存 detector 并让 host-if 的 hash 忽略
+  初始值；`src/dsl/api/func.h` 的 `Kernel`/捕获型 `Callable`/`Lambda` 负责宿主
+  闭包生命周期。
+- **Slang codegen**：`src/backends/vulkan_compute/ast_to_slang_source.{h,cpp}`
+  的 `has_host_branches`/`generate_pruned`/`generate_raster_pruned` 输出
+  `EmittedSlangPrunedStage`（header/core/每个 branch 的 true/false 源码和
+  detector），并处理参数、`__ref`、裸 return 传播、相同分支体标记。
+- **编译/变体**：`SlangShaderCompiler::compile_pruned_stage` /
+  `compile_pruned_raster_stage`、`SlangPrunedStage::link` 负责模块加载、compose/
+  link、条件位缓存；`VkPrunedComputeShader`/`VkPrunedRasterPipeline` 负责运行时
+  detector 求值和 variant 复用；`Shader::Impl::entry_handle`/
+  `RasterPipeline::Impl::entry_handle` 把当前 variant 句柄交给命令。
+- **测试**：
+  - `test-codegen-control-flow`：host-if 检测、模块拆分、detector、host 初始值不
+    影响 hash/生成源码（关闭 debug bounds check 后比较）。
+  - `test-runtime-branch-pruning`：compute 多 host 分支、nested、无 else、uniform/
+    资源/builtin/shared 参数、捕获型 Callable/Lambda、Kernel 按值捕获、相同分支
+    体、记录时切换、裸 return 早退，以及 host 分支内的 checked buffer write
+    （debug bounds check + printer callable + 隐藏 d_dim/d_idx 转发）。
+  - `test-runtime-raster-branch-pruning`：vertex/fragment 两阶段的 host 分支，
+    `OcarinaVertexOutput`/`OcarinaFragmentOutput` 参数，颜色/覆盖结果验证。
+- **示例**：`examples/OcarinaRasterization` 的 fragment kernel 使用
+  `$if(host_contrast_accent)` 在暖色高对比和冷色平滑两套 shading 间切换，交互模式
+  每两秒切换一次，snapshot 固定条件。
+- **限制**：native ray tracing pipeline、剪枝分支内带值 `return`、分支内引用
+  storage-reference 地址变体不支持并明确报错；`$if` 的宿主变量（不是其闭包副本）
+  必须活到 pipeline/shader 销毁。

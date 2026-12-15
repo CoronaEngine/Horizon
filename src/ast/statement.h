@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ast_node.h"
+#include <functional>
 
 namespace ocarina {
 
@@ -181,6 +182,13 @@ private:
     const Expression *condition_{nullptr};
     ScopeStmt true_branch_{};
     ScopeStmt false_branch_{};
+    // A `$if` whose condition is built from host (C++) values only. The
+    // condition literal stores the value seen while building the AST; the
+    // detector re-evaluates the same host expression at runtime so the code
+    // generator can select one of two precompiled branch modules (branch
+    // pruning). It is intentionally excluded from the AST hash: the generated
+    // sources do not depend on the current host value.
+    std::function<bool()> condition_detector_{};
 
 private:
     [[nodiscard]] uint64_t compute_hash() const noexcept override;
@@ -193,6 +201,15 @@ public:
     [[nodiscard]] const ScopeStmt *false_branch() const noexcept { return &false_branch_; }
     [[nodiscard]] ScopeStmt *true_branch() noexcept { return &true_branch_; }
     [[nodiscard]] ScopeStmt *false_branch() noexcept { return &false_branch_; }
+    void set_condition_detector(std::function<bool()> detector) noexcept {
+        condition_detector_ = ocarina::move(detector);
+    }
+    [[nodiscard]] bool has_condition_detector() const noexcept {
+        return condition_detector_ != nullptr;
+    }
+    [[nodiscard]] const std::function<bool()> &condition_detector() const noexcept {
+        return condition_detector_;
+    }
     OC_MAKE_STATEMENT_COMMON
 };
 

@@ -247,8 +247,8 @@ RAII 守卫对象，用户的 `{ ... }` 代码块就是该语句的循环体/分
 宏展开示意：
 
 ```cpp
-// $if(c) { A } $else { B }
-for (::ocarina::detail::IfContext _oc_if("if: ...", c); _oc_if.next();)
+// $if(c) { A } $else { B }   （第三个实参是宿主条件 detector；DSL 条件时返回 false）
+for (::ocarina::detail::IfContext _oc_if("if: ...", c, detector); _oc_if.next();)
     if (_oc_if.branch()) { A }
     else for (::ocarina::detail::ElseContext _oc_else(_oc_if); _oc_else.once();) { B }
 
@@ -268,6 +268,15 @@ for (::ocarina::detail::WhileContext _oc_while("while: ..."); _oc_while.once();)
   与 Helicon 的 `$IF` 一样，`$if` 的 `for` 会走**两趟**：`next()` 第一趟返回
   true 记录 then 分支，第二趟返回 true 记录 else 分支，所以 `$else` 不需要
   额外的状态变量。
+- `$if` 的条件分两类：`Var`/表达式等 DSL 条件（`is_dsl_v` 为真）生成普通的设备
+  `IfStmt`；普通 C++ 值（bool 表达式、宿主 `int` 比较等）走 branch pruning：
+  `IfContext` 把初始值作为 `condition` literal，并把 `$if(...)` 中捕获的宿主
+  表达式作为 `condition_detector` 存进 `IfStmt`。Slang 的 pruned codegen 会把
+  两个分支拆成独立模块，运行时 `Shader`/`RasterPipeline` 重新求值 detector 选择
+  已链接的变体；非 pruned codegen（包括 CPU 的 `AstToCppSource`）仍输出普通
+  `if`。带值 `return` 不支持放在剪枝分支中，裸 `$return()`（包括 buffer 越界
+  检查生成的 early return）会通过 branch 函数的 bool 返回值传播回调用方。详见
+  [`helicon-ast.md`](helicon-ast.md) 的 5.4–5.6。
 - `$for` 的宿主 `for` 只走一趟、只用来建 AST：init 是普通的 DSL 声明或赋值
   （`Uint i = start + 1` 生成的声明和初值在循环之前）；条件（DSL bool，可能是
   `Var<bool>` 变量或运算结果）通过 `operator bool()` 的 host 转换捕获——第一次

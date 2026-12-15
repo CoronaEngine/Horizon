@@ -2,8 +2,13 @@
 
 #include "generator/uniforms.h"
 #include "rhi/resources/shader.h"
+#include "slang_compiler.h"
 #include "vk_shader_parameters.h"
 #include "vk_shader_program.h"
+
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace ocarina {
 
@@ -68,6 +73,31 @@ public:
 struct VkShaderFactory {
     [[nodiscard]] static VkShaderBase *create(VulkanComputeDevice *device, const VkShaderProgram &program,
                                               const Function &function, const string &description, uint3 workgroup_size);
+};
+
+// A compute shader with host-condition `$if` branches. Each branch is compiled
+// as its own Slang module; entry_handle() evaluates the captured host
+// conditions, links the matching branch modules into a shader variant (cached
+// per combination) and returns that variant for the dispatch being recorded.
+class VkPrunedComputeShader final : public Shader<>::Impl {
+private:
+    VulkanComputeDevice *device_{};
+    const Function *function_{};
+    string description_;
+    uint3 workgroup_size_{};
+    ShaderExecutionMode mode_{ShaderExecutionMode::Compute};
+    std::shared_ptr<SlangPrunedStage> stage_;
+    mutable std::mutex mutex_;
+    mutable std::unordered_map<string, handle_ty> variants_;
+
+public:
+    VkPrunedComputeShader(VulkanComputeDevice *device, const Function &function,
+                          std::shared_ptr<SlangPrunedStage> stage, const string &description,
+                          uint3 workgroup_size, ShaderExecutionMode mode) noexcept;
+    ~VkPrunedComputeShader() noexcept override;
+    void launch(handle_ty stream, ShaderDispatchCommand *cmd) noexcept override { (void)stream; (void)cmd; }
+    [[nodiscard]] ShaderExecutionMode execution_mode() const noexcept override { return mode_; }
+    [[nodiscard]] handle_ty entry_handle() const noexcept override;
 };
 
 }// namespace ocarina

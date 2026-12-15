@@ -202,6 +202,8 @@ ocarina_add_test(test-compute-dispatch-parity GPU CATEGORY runtime SOURCES runti
     CASES compute)
 target_link_libraries(test-runtime-compute-dispatch-parity PRIVATE horizon::vulkan_headers)
 ocarina_add_test(test-compute-math-parity GPU CATEGORY runtime SOURCES runtime/test_compute_math_parity.cpp)
+ocarina_add_test(test-branch-pruning GPU CATEGORY runtime SOURCES runtime/test_branch_pruning.cpp)
+ocarina_add_test(test-raster-branch-pruning GPU CATEGORY runtime SOURCES runtime/test_raster_branch_pruning.cpp)
 ocarina_add_test(test-compute-atomic-parity GPU CATEGORY runtime SOURCES runtime/test_compute_atomic_parity.cpp
     CASES compute int64)
 if(TARGET ocarina-backend-vulkan-compute)

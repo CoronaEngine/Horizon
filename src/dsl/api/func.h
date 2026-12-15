@@ -218,6 +218,21 @@ private:
             }
         });
     }
+    // Capturing callables may contain host-condition detectors that reference
+    // the closure's captured host values. Keep the closure alive with the
+    // callable's Function, mirroring Kernel.
+    template<typename Func>
+    void _init_owned(ocarina::shared_ptr<std::remove_cvref_t<Func>> owner) noexcept {
+        function_ = Function::define_callable([&] {
+            Function::current()->set_host_owner(owner);
+            if constexpr (std::is_same_v<void, Ret>) {
+                detail::create<Args...>(*owner, ocarina::index_sequence_for<Args...>());
+            } else {
+                decltype(auto) ret = detail::create<Args...>(*owner, ocarina::index_sequence_for<Args...>());
+                Function::current()->return_(ret.expression());
+            }
+        });
+    }
 
 public:
     Callable() = default;
@@ -230,7 +245,8 @@ public:
     }
     template<typename Func>
     Callable(Func &&func, detail::allow_capture_tag_t) noexcept {
-        _init(OC_FORWARD(func));
+        auto owner = ocarina::make_shared<std::remove_cvref_t<Func>>(OC_FORWARD(func));
+        _init_owned<Func>(ocarina::move(owner));
     }
 
     auto operator()(prototype_to_callable_invocation_t<Args>... args) const noexcept {
@@ -291,15 +307,21 @@ public:
     requires std::is_invocable_v<F, Args...>
     auto operator()(Args &&...args) const noexcept {
         using ret_type = decltype(func_(OC_FORWARD(args)...));
+        // The callable host_owner may retain host-condition detectors that
+        // reference by-value captures. Execute a heap-held copy of the closure
+        // so those captures stay alive as long as the generated callable
+        // Function does.
         if constexpr (std::is_same_v<ret_type, void>) {
-            detail::callable_wrap([&] {
-                func_(OC_FORWARD(args)...);
+            auto body = std::make_shared<std::function<F>>(func_);
+            detail::callable_wrap([&, body] {
+                (*body)(OC_FORWARD(args)...);
             },
                                   desc_);
         } else {
             optional<ret_type> ret;
-            detail::callable_wrap([&] {
-                ret.emplace(func_(OC_FORWARD(args)...));
+            auto body = std::make_shared<std::function<F>>(func_);
+            detail::callable_wrap([&, body] {
+                ret.emplace((*body)(OC_FORWARD(args)...));
             },
                                   desc_);
             return ret.value();
@@ -362,21 +384,26 @@ private:
 public:
     Kernel() = default;
     template<typename Func>
-    Kernel(Func &&func) noexcept
-        : FuncWrapper(std::move(Function::define_kernel([&] {
-              if constexpr (std::is_void_v<Ret>) {
-                  detail::create_inputs<Args...>(OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
-                  Function::current()->return_(nullptr);
-              } else {
-                  decltype(auto) ret = detail::create_inputs<Args...>(
-                      OC_FORWARD(func), ocarina::index_sequence_for<Args...>());
-                  static_assert(is_var_v<decltype(ret)>,
-                                "A non-void Ocarina Kernel must return a Var<T> "
-                                "(for example Float4 or Var<Vector<float, 4>>).");
-                  Function::current()->return_(ret.expression());
-              }
-              clear_global_vars();
-          }))) {}
+    Kernel(Func &&func) noexcept {
+        // Keep the host callable alive: host-condition `$if` detectors capture
+        // its captures by reference for runtime branch pruning.
+        auto owner = ocarina::make_shared<std::remove_cvref_t<Func>>(OC_FORWARD(func));
+        function_ = Function::define_kernel([&] {
+            Function::current()->set_host_owner(owner);
+            if constexpr (std::is_void_v<Ret>) {
+                detail::create_inputs<Args...>(*owner, ocarina::index_sequence_for<Args...>());
+                Function::current()->return_(nullptr);
+            } else {
+                decltype(auto) ret = detail::create_inputs<Args...>(
+                    *owner, ocarina::index_sequence_for<Args...>());
+                static_assert(is_var_v<decltype(ret)>,
+                              "A non-void Ocarina Kernel must return a Var<T> "
+                              "(for example Float4 or Var<Vector<float, 4>>).");
+                Function::current()->return_(ret.expression());
+            }
+            clear_global_vars();
+        });
+    }
 
     template<typename... A>
     requires std::is_invocable_v<signature, expr_value_t<A>...>

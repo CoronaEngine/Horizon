@@ -522,7 +522,7 @@ VkShaderProgram SlangShaderCompiler::compile_program(const Function &function, u
     OC_ERROR_IF(function.has_raster_interface(),
                 "Raster shader compilation requires a raster pipeline, not the Vulkan compute compiler");
     switch_profile::Scope profile{"SlangShaderCompiler::compile_program", "slang"};
-    std::lock_guard lock(compile_mutex_);
+    std::lock_guard lock(*compile_mutex_);
     const auto fma_mode = context.options.float32_fma_mode;
     const bool use_native_float32_fma = fma_mode == Float32FmaMode::Native ||
         (fma_mode == Float32FmaMode::Auto && device_->supports_native_float32_fma());
@@ -625,7 +625,7 @@ VkShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vert
                                                             const Function &fragment,
                                                             const ShaderCompilationContext &context) const noexcept {
     switch_profile::Scope profile{"SlangShaderCompiler::compile_raster_program", "slang"};
-    std::lock_guard lock(compile_mutex_);
+    std::lock_guard lock(*compile_mutex_);
     auto *session = session_for(ShaderExecutionMode::Compute);
     // Embedded shader libraries are served to the compiles below from memory.
     Slang::ComPtr<slang::ISession> embedded_session;
@@ -689,6 +689,279 @@ VkShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vert
         program.modules.push_back({raster_stages[index].stage, raster_stages[index].entry, std::move(spirv)});
     }
     return program;
+}
+
+// ── Branch pruning ───────────────────────────────────────────────────────────
+
+struct SlangPrunedStage::State {
+    // Slang may retain source locations while modules are alive; keep every
+    // module source string until after the modules and session are released.
+    vector<string> module_sources;
+    std::shared_ptr<std::mutex> compiler_mutex;
+    Slang::ComPtr<slang::IGlobalSession> global_session;
+    Slang::ComPtr<slang::ISession> session;
+    Slang::ComPtr<slang::IModule> header;
+    Slang::ComPtr<slang::IModule> core;
+    Slang::ComPtr<slang::IEntryPoint> entry_point;
+    struct Branch {
+        Slang::ComPtr<slang::IModule> true_module;
+        Slang::ComPtr<slang::IModule> false_module;
+    };
+    vector<Branch> branches;
+    vector<std::function<bool()>> detectors;
+    ShaderExecutionMode mode{ShaderExecutionMode::Compute};
+    VkShaderStageFlagBits stage{VK_SHADER_STAGE_COMPUTE_BIT};
+    string label;
+    string entry_name{"main"};
+    string cache_prefix;
+    fs::path cache_dir;
+    bool query{false};
+    bool requires_half_rte{false};
+    bool preserve_float16{false};
+    uint32_t rte_widths{0};
+    uint32_t rounding_independence{0};
+    mutable std::unordered_map<string, vector<uint32_t>> variants;
+};
+
+SlangPrunedStage::SlangPrunedStage(std::shared_ptr<State> state) noexcept
+    : state_(std::move(state)) {}
+
+SlangPrunedStage::~SlangPrunedStage() noexcept = default;
+
+const vector<std::function<bool()>> &SlangPrunedStage::conditions() const noexcept {
+    return state_->detectors;
+}
+
+VkShaderProgram SlangPrunedStage::link(const vector<bool> &conditions) const noexcept {
+    OC_ERROR_IF(state_->detectors.size() != conditions.size(),
+                "Branch pruning condition count mismatch for '", state_->cache_prefix, "'");
+    string bits;
+    bits.reserve(conditions.size());
+    for (bool value : conditions) bits.push_back(value ? '1' : '0');
+    std::lock_guard lock(*state_->compiler_mutex);
+    vector<uint32_t> spirv;
+    if (auto iter = state_->variants.find(bits); iter != state_->variants.end()) {
+        spirv = iter->second;
+    } else {
+        const auto path = state_->cache_dir / (state_->cache_prefix + "_" + bits + ".spv");
+        spirv = read_spirv(path);
+        if (!spirv.empty()) {
+            OC_INFO_FORMAT("pruned shader SPIR-V cache hit: {}", path.string());
+            state_->variants.emplace(bits, spirv);
+        }
+    }
+    if (spirv.empty()) {
+        const string name = state_->cache_prefix + "_" + bits;
+        OC_INFO_FORMAT("pruned shader SPIR-V cache miss: {}.spv", name);
+        const auto start = std::chrono::steady_clock::now();
+        vector<slang::IComponentType *> components;
+        components.reserve(3u + state_->branches.size());
+        components.push_back(state_->core.get());
+        components.push_back(state_->entry_point.get());
+        components.push_back(state_->header.get());
+        for (size_t index = 0u; index < state_->branches.size(); ++index) {
+            components.push_back(conditions[index] ? state_->branches[index].true_module.get()
+                                                   : state_->branches[index].false_module.get());
+        }
+        Slang::ComPtr<slang::IComponentType> composite;
+        Slang::ComPtr<slang::IBlob> diagnostics;
+        auto result = state_->session->createCompositeComponentType(
+            components.data(), SlangInt(components.size()), composite.writeRef(), diagnostics.writeRef());
+        report_diagnostics(diagnostics.get());
+        OC_ERROR_IF(SLANG_FAILED(result) || !composite, "Slang branch composition failed for ", name);
+        Slang::ComPtr<slang::IComponentType> linked;
+        Slang::ComPtr<slang::IBlob> link_diagnostics;
+        result = composite->link(linked.writeRef(), link_diagnostics.writeRef());
+        report_diagnostics(link_diagnostics.get());
+        OC_ERROR_IF(SLANG_FAILED(result) || !linked, "Slang branch link failed for ", name);
+        Slang::ComPtr<slang::IBlob> code_diagnostics, blob;
+        result = linked->getEntryPointCode(0, 0, blob.writeRef(), code_diagnostics.writeRef());
+        report_diagnostics(code_diagnostics.get());
+        OC_ERROR_IF(SLANG_FAILED(result) || !blob, "Slang SPIR-V generation failed for ", name);
+        const auto *words = static_cast<const uint32_t *>(blob->getBufferPointer());
+        spirv.assign(words, words + blob->getBufferSize() / sizeof(uint32_t));
+        if (state_->query) normalize_ray_query_extensions(spirv);
+        if (state_->requires_half_rte) {
+            set_float_control_mode(spirv, 4466u, 4461u, 2u);
+            require_half_fused_rounding(spirv, state_->rte_widths, state_->rounding_independence, state_->preserve_float16);
+        }
+        decorate_glsl_fma(spirv);
+#ifdef __APPLE__
+        mark_physical_storage_loads_volatile(spirv);
+#endif
+        const auto path = state_->cache_dir / (name + ".spv");
+        write_cache_file(path, spirv.data(), spirv.size() * sizeof(uint32_t));
+        state_->variants.emplace(bits, spirv);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        OC_INFO_FORMAT("task Slang link {} is take {} ms", name, ms);
+    }
+    VkShaderProgram program{state_->mode, {}};
+    program.modules.push_back({state_->stage, state_->entry_name, std::move(spirv)});
+    return program;
+}
+
+std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
+    const Function &vertex, const Function &fragment, bool raster, bool vertex_stage,
+    uint3 workgroup_size, const ShaderCompilationContext &context) const noexcept {
+    std::lock_guard lock(*compile_mutex_);
+    const auto mode = raster ? ShaderExecutionMode::Compute : context.execution_mode;
+    OC_ERROR_IF(mode == ShaderExecutionMode::RayTracingPipeline,
+                "Branch pruning is not supported with the native ray tracing pipeline; use compute or ray queries");
+    const bool query = mode == ShaderExecutionMode::ComputeRayQuery;
+    OC_ERROR_IF(query && !device_->has_ray_query(), "Slang ray query unavailable on device");
+    const VkShaderStageFlagBits stage_flag = raster
+        ? (vertex_stage ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT)
+        : VK_SHADER_STAGE_COMPUTE_BIT;
+    const string label = raster ? (vertex_stage ? "vertex" : "fragment") : mode_label(mode);
+    const bool use_native_float32_fma = context.options.float32_fma_mode == Float32FmaMode::Native ||
+        (context.options.float32_fma_mode == Float32FmaMode::Auto && device_->supports_native_float32_fma());
+    const auto builtin_dir = device_->context()->runtime_directory() / "slang";
+
+    EmittedSlangPrunedStage emitted;
+    if (raster) {
+        auto pipeline = AstToSlangSource::generate_raster_pruned(
+            vertex, fragment, context, Env::code_obfuscation(), device_->supports_warp32());
+        emitted = vertex_stage ? ocarina::move(pipeline.vertex) : ocarina::move(pipeline.fragment);
+    } else {
+        emitted = AstToSlangSource::generate_pruned(
+            vertex, context, Env::code_obfuscation(), device_->supports_warp32());
+    }
+    bool has_literal_header = false;
+    const Function *functions[] = {&vertex, raster ? &fragment : nullptr};
+    for (const Function *function : functions) {
+        if (!function) continue;
+        function->for_each_header([&](string_view) { has_literal_header = true; });
+    }
+    const bool embedded = vertex.has_embedded_sources() ||
+                          (raster && fragment.has_embedded_sources());
+    Slang::ComPtr<slang::ISession> session;
+    if (has_literal_header || embedded) {
+        session.attach(raster ? create_session(mode, &vertex, &fragment) : create_session(mode, &vertex));
+    } else {
+        session.attach(create_session(mode));
+    }
+    OC_ERROR_IF(emitted.requires_half_rte && (!preserve_float32_ || !(rte_widths_ & 2u)),
+                "Half fused operations require float32 RTE and signed-zero/NaN/Inf preservation on this device");
+
+    const string defines = ocarina::format(
+        "#define OC_RAY_QUERY {}\n#define OC_RAY_PIPELINE 0\n#define OC_PRIMITIVE_CULLING 0\n"
+        "#define OC_WORKGROUP_X {}\n#define OC_WORKGROUP_Y {}\n#define OC_WORKGROUP_Z {}\n",
+        int(query), workgroup_size.x, workgroup_size.y, workgroup_size.z) +
+        (use_native_float32_fma ? "#define OC_NATIVE_FLOAT32_FMA 1\n" : "");
+    const string header_source = defines +
+        "#include \"slang_device_resource.slang\"\n#include \"slang_device_math.slang\"\n" +
+        emitted.header_source;
+    const string core_source = defines + emitted.core_source;
+    vector<string> true_sources, false_sources;
+    true_sources.reserve(emitted.branches.size());
+    false_sources.reserve(emitted.branches.size());
+    for (const auto &branch : emitted.branches) {
+        true_sources.push_back(defines + branch.true_source);
+        false_sources.push_back(defines + branch.false_source);
+    }
+
+    auto key = hash64(header_source, core_source, context.description, string_view(label),
+                      slang_source_cache_version,
+                      RHIContext::read_file(builtin_dir / "slang_device_math.slang"),
+                      RHIContext::read_file(builtin_dir / "slang_device_resource.slang"),
+                      string_view(global_session_->getBuildTagString()),
+                      string_view("spirv_1_5-precise-triangle-payload-v1"),
+                      preserve_float32_, preserve_float16_, emitted.requires_half_rte,
+                      rte_widths_, rounding_independence_, workgroup_size.x, workgroup_size.y, workgroup_size.z,
+                      int(query), int(use_native_float32_fma), int(stage_flag));
+    for (size_t index = 0u; index < emitted.branches.size(); ++index) {
+        key = hash64(key, true_sources[index], false_sources[index]);
+    }
+    for (const Function *function : functions) {
+        if (!function) continue;
+        function->for_each_header([&](string_view path) {
+            const fs::path header{path};
+            key = hash64(key, RHIContext::read_file(header));
+            if (header.is_relative()) key = hash64(key, RHIContext::read_file(builtin_dir / header));
+        });
+        function->for_each_embedded_source([&](const EmbeddedShaderFile &file) {
+            key = hash64(key, string_view{file.name}, string_view{file.source});
+        });
+    }
+
+    const auto cache_dir = device_->context()->cache_directory() / "slang_cache";
+    fs::create_directories(cache_dir);
+    const string cache_prefix = raster
+        ? ocarina::format("ocarina_pruned_raster_{}_{}_{:x}", context.description, label, key)
+        : ocarina::format("ocarina_pruned_{}_{:x}", emitted.function_name, key);
+
+    const auto diagnostic = cache_dir / (cache_prefix + ".slang");
+    if (!fs::exists(diagnostic)) {
+        string debug = "// type_header\n" + header_source + "\n// core\n" + core_source + "\n";
+        for (size_t index = 0u; index < emitted.branches.size(); ++index) {
+            debug += "// branch_" + std::to_string(index) + " true\n" + true_sources[index] +
+                     "\n// branch_" + std::to_string(index) + " false\n" + false_sources[index] + "\n";
+        }
+        write_cache_file(diagnostic, debug.data(), debug.size());
+    }
+
+    auto load_module = [&](const string &name, const string &source) {
+        Slang::ComPtr<slang::IBlob> diagnostics;
+        // ISession keeps ownership of loaded modules; the returned pointer is
+        // borrowed, so let ComPtr add its own reference instead of attaching.
+        Slang::ComPtr<slang::IModule> module;
+        module = session->loadModuleFromSourceString(name.c_str(), nullptr, source.c_str(), diagnostics.writeRef());
+        report_diagnostics(diagnostics.get());
+        OC_ERROR_IF(!module, "Slang branch-pruning module failed to load: ", name);
+        return module;
+    };
+    Slang::ComPtr<slang::IModule> header = load_module("type_header", header_source);
+    auto state = std::make_shared<SlangPrunedStage::State>();
+    for (size_t index = 0u; index < emitted.branches.size(); ++index) {
+        SlangPrunedStage::State::Branch branch;
+        branch.true_module = load_module("branch_" + std::to_string(index) + "_true", true_sources[index]);
+        branch.false_module = load_module("branch_" + std::to_string(index) + "_false", false_sources[index]);
+        state->branches.push_back(ocarina::move(branch));
+    }
+    Slang::ComPtr<slang::IModule> core = load_module("core_source", core_source);
+    Slang::ComPtr<slang::IEntryPoint> entry;
+    auto result = core->findEntryPointByName("main", entry.writeRef());
+    OC_ERROR_IF(SLANG_FAILED(result) || !entry, "Slang branch-pruning entry point missing: main");
+
+    state->module_sources.push_back(header_source);
+    state->module_sources.push_back(core_source);
+    for (size_t index = 0u; index < emitted.branches.size(); ++index) {
+        state->module_sources.push_back(true_sources[index]);
+        state->module_sources.push_back(false_sources[index]);
+    }
+    state->compiler_mutex = compile_mutex_;
+    state->global_session = Slang::ComPtr<slang::IGlobalSession>(global_session_);
+    state->session = session;
+    state->header = header;
+    state->core = core;
+    state->entry_point = entry;
+    state->detectors.reserve(emitted.branches.size());
+    for (auto &branch : emitted.branches) state->detectors.push_back(ocarina::move(branch.condition_detector));
+    state->mode = mode;
+    state->stage = stage_flag;
+    state->label = label;
+    state->entry_name = "main";
+    state->cache_prefix = cache_prefix;
+    state->cache_dir = cache_dir;
+    state->query = query;
+    state->requires_half_rte = emitted.requires_half_rte;
+    state->preserve_float16 = preserve_float16_;
+    state->rte_widths = rte_widths_;
+    state->rounding_independence = rounding_independence_;
+    return std::make_shared<SlangPrunedStage>(ocarina::move(state));
+}
+
+std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_stage(
+    const Function &function, uint3 workgroup_size, const ShaderCompilationContext &context) const noexcept {
+    OC_ERROR_IF(function.has_raster_interface(),
+                "Raster shader compilation requires a raster pipeline, not the Vulkan compute compiler");
+    return compile_pruned_impl(function, function, false, false, workgroup_size, context);
+}
+
+std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_raster_stage(
+    const Function &vertex, const Function &fragment, bool vertex_stage,
+    const ShaderCompilationContext &context) const noexcept {
+    return compile_pruned_impl(vertex, fragment, true, vertex_stage, make_uint3(1u), context);
 }
 
 }// namespace ocarina

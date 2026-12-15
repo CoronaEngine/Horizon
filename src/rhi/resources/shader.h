@@ -305,6 +305,13 @@ public:
         virtual void launch(handle_ty stream, ShaderDispatchCommand *cmd) noexcept = 0;
         virtual void compute_fit_size() noexcept {};
         [[nodiscard]] virtual ShaderExecutionMode execution_mode() const noexcept { return ShaderExecutionMode::Compute; }
+        // The entry a dispatch should record. Branch pruning returns the shader
+        // variant selected for the current host conditions; plain shaders return
+        // themselves.
+        [[nodiscard]] virtual handle_ty entry_handle() const noexcept {
+            return reinterpret_cast<handle_ty>(const_cast<Impl *>(this));
+        }
+        virtual void destroy() noexcept { delete this; }
         uint8_t get_push_constant_size() const noexcept {
             return push_constant_size_;// Default implementation, can be overridden
         }
@@ -400,7 +407,9 @@ public:
             argument_list->push_memory_block(var.block(), var.type()->is_accel());
         }
         argument_list->move_argument_data();
-        return ShaderInvoke{handle(), ocarina::move(argument_list), uniform_bytes_};
+        handle_ty entry = handle();
+        if (valid() && entry != 0u && entry != InvalidUI64) entry = impl()->entry_handle();
+        return ShaderInvoke{entry, ocarina::move(argument_list), uniform_bytes_};
     }
 };
 

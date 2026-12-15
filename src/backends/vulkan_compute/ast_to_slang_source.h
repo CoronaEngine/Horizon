@@ -22,6 +22,29 @@ struct EmittedSlangPipeline {
     EmittedSlangSource fragment;
 };
 
+// Branch pruning output: every branch body is its own Slang module ("branch_N"
+// with a true and a false variant) that imports the shared "type_header"
+// module. The core module imports the header and calls the branch functions
+// (declared extern); at runtime one variant per branch is selected and linked.
+struct EmittedSlangPrunedBranch {
+    string true_source;
+    string false_source;
+    std::function<bool()> condition_detector;
+};
+
+struct EmittedSlangPrunedStage {
+    string header_source;
+    string core_source;
+    vector<EmittedSlangPrunedBranch> branches;
+    string function_name;
+    bool requires_half_rte{false};
+};
+
+struct EmittedSlangPrunedPipeline {
+    EmittedSlangPrunedStage vertex;
+    EmittedSlangPrunedStage fragment;
+};
+
 class AstToSlangSource : public AstToCppSource {
 private:
     // Entry ABI the emitter uses for the function it is currently generating.
@@ -38,6 +61,35 @@ private:
     unordered_set<const Function *> reachable_functions_;
     EntryKind entry_kind_{EntryKind::COMPUTE};
     const Function *entry_function_{nullptr};
+    // Branch pruning (split Slang modules) emission state.
+    struct PrunedBranch {
+        string signature;
+        string arguments;
+        string true_module;
+        string false_module;
+        std::function<bool()> detector;
+        bool returns{false};
+    };
+    bool pruned_{false};
+    bool pruned_emitting_branch_{false};
+    bool pruned_branch_returns_{false};
+    Scratch pruned_header_types_;
+    Scratch pruned_header_helpers_;
+    Scratch pruned_header_prologue_;
+    Scratch pruned_header_functions_;
+    Scratch pruned_core_;
+    vector<PrunedBranch> pruned_branches_;
+    vector<vector<size_t>> pruned_module_refs_;
+    vector<size_t> pruned_header_refs_;
+    vector<size_t> pruned_core_refs_;
+    void _emit_pruned_stage(const Function &function) noexcept;
+    void _emit_pruned_callable(const Function *function) noexcept;
+    void _emit_pruned_entry(const Function &function) noexcept;
+    void _flush_pruned_helpers() noexcept;
+    void _emit_pruned_if(const IfStmt *stmt) noexcept;
+    [[nodiscard]] string _pruned_externs(const vector<size_t> &refs) const noexcept;
+    [[nodiscard]] EmittedSlangPrunedStage _pruned_result(const Function &function,
+                                                         uint64_t stage_hash) noexcept;
     const vector<Variable> *raster_pipeline_uniforms_{nullptr};
     // Captured textures/buffers of both stages, appended to the same block.
     const vector<Variable> *raster_pipeline_resources_{nullptr};
@@ -143,6 +195,17 @@ public:
     // Emit a matching vertex/fragment pair. Both shaders share one uniform
     // block containing the union of the uniforms used by either stage.
     [[nodiscard]] static EmittedSlangPipeline generate_raster_pipeline(
+        const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
+        bool obfuscation, bool supports_warp32) noexcept;
+    // True when the function (or any reachable callable) contains a host-value
+    // `$if`, i.e. an IfStmt with a runtime condition detector.
+    [[nodiscard]] static bool has_host_branches(const Function &function) noexcept;
+    // Split-module emission for branch pruning (compute/raytracing-query entry).
+    [[nodiscard]] static EmittedSlangPrunedStage generate_pruned(
+        const Function &function, const ShaderCompilationContext &context,
+        bool obfuscation, bool supports_warp32) noexcept;
+    // Split-module emission for one stage of a vertex/fragment raster pair.
+    [[nodiscard]] static EmittedSlangPrunedPipeline generate_raster_pruned(
         const Function &vertex, const Function &fragment, const ShaderCompilationContext &context,
         bool obfuscation, bool supports_warp32) noexcept;
 };

@@ -541,12 +541,21 @@ private:
     }
 
 public:
-    template<typename Condition>
+    // `detector` is only used when the condition is built from host (C++)
+    // values: the Slang generator then emits the branch body as a separate
+    // module and re-evaluates `detector` at runtime to select the module.
+    template<typename Condition, typename Detector>
     requires concepts::bool_able<expr_value_t<Condition>>
-    IfContext(const string &location, Condition &&condition)
+    IfContext(const string &location, Condition &&condition, Detector &&detector)
         : function_(Function::current()) {
         comment(location);
-        if_ = function_->if_(extract_expression(OC_FORWARD(condition)));
+        if constexpr (is_dsl_v<Condition>) {
+            if_ = function_->if_(extract_expression(OC_FORWARD(condition)));
+        } else {
+            const bool initial = static_cast<bool>(condition);
+            if_ = function_->if_(extract_expression(initial));
+            if_->set_condition_detector(std::function<bool()>(OC_FORWARD(detector)));
+        }
         enter(if_->true_branch());
     }
 

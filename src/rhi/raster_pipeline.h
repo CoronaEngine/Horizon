@@ -41,6 +41,12 @@ public:
     public:
         virtual ~Impl() = default;
         virtual void launch(handle_ty stream, RasterDrawCommand *cmd) noexcept = 0;
+        // Branch pruning returns the pipeline variant selected for the current
+        // host conditions; plain pipelines return themselves.
+        [[nodiscard]] virtual handle_ty entry_handle() const noexcept {
+            return reinterpret_cast<handle_ty>(const_cast<Impl *>(this));
+        }
+        virtual void destroy() noexcept { delete this; }
     };
 
     using RHIResource::RHIResource;

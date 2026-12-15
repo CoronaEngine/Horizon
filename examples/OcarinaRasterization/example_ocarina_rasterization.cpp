@@ -165,6 +165,13 @@ int main(int argc, char **argv) {
         // shader's uniform block and are bound per draw with pipeline.set(...).
         Float4x4 view_projection;
 
+        // A host (CPU) condition for the fragment kernel's `$if` below. The
+        // fragment kernel captures it by reference, and the `$if` macro records
+        // a host condition detector that the runtime re-evaluates on every draw.
+        // The shader is compiled once; changing this bool selects a pre-linked
+        // branch variant instead of recompiling the shader.
+        bool host_contrast_accent = true;
+
         // A sampled texture: the fragment kernel captures it like the compute
         // examples do, so there is no binding call for it.
         constexpr uint32_t texture_size = 64u;
@@ -284,9 +291,26 @@ int main(int argc, char **argv) {
             // sample() records the texture as a captured resource; the draw
             // packs its descriptor with the uniforms automatically.
             Float3 texel = albedo_texture.sample(4, uv).as_vec4().xyz() * palette_tint;
+
+            // Host-condition $if (branch pruning): the condition is a plain
+            // C++ bool, not a DSL Var. The generator emits the two bodies as
+            // separate Slang branch modules and the runtime links the selected
+            // one into the shader variant per condition combination. Toggling
+            // `host_contrast_accent` between frames switches the look (warm
+            // punchy bands vs. cool smooth bands) with no shader recompilation.
+            Float3 accent = make_float3(1.f);
+            $if(host_contrast_accent) {
+                contrast *= 1.12f;
+                accent = make_float3(1.10f, 0.98f, 0.82f) * (0.9f + 0.1f * texel.x);
+            }
+            $else {
+                contrast *= 0.82f;
+                accent = make_float3(0.82f, 0.95f, 1.12f) * (0.95f + 0.05f * texel.y);
+            }
+
             Float3 shaded = shader_library::lighting_hlsl::shadeMaterial(material, normal) +
                             shader_library::lighting_hlsl::gAmbient;
-            target() = make_float4(shaded * (0.45f + 0.55f * texel * contrast) * exposure * rim, 1.f);
+            target() = make_float4(shaded * (0.45f + 0.55f * texel * contrast) * accent * exposure * rim, 1.f);
         };
 
         // The vertex ABI comes from the vertex kernel's parameter list
@@ -372,6 +396,13 @@ int main(int argc, char **argv) {
             const auto rotated = rotate_cube(source_vertices, animation_time);
             std::vector<Vertex> vertices(rotated.begin(), rotated.end());
             vertices.insert(vertices.end(), rotated.begin(), rotated.end());
+
+            // Branch pruning: alternate the host condition every two seconds so
+            // the running example shows both linked variants. Snapshots keep a
+            // fixed condition so the rendered image is reproducible.
+            host_contrast_accent = snapshot_path.empty()
+                                       ? ((static_cast<uint32_t>(now) / 2u) % 2u == 0u)
+                                       : true;
 
             // Uniforms are per draw: set(...) before each draw rebinds the block
             // the next command carries, like compute's shader(args...).

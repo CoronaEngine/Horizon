@@ -27,6 +27,9 @@ void check(bool condition, const char *message) {
 // `$switch` all expand to plain C++ statements with RAII guards, and `$for`
 // takes a native `for (init; cond; step)` header.
 int main() {
+    // Host (CPU) condition: not a DSL Var, so `$if` becomes a branch-pruning
+    // candidate whose branches are emitted as separate Slang modules.
+    bool host_branch = true;
     Kernel kernel = [&](BufferVar<uint32_t> output) {
         const Uint index = dispatch_idx().x;
         Uint branch = 0u;
@@ -85,6 +88,15 @@ int main() {
                 branch += 5u;
                 $break;
             }
+        }
+
+        // Host-condition $if: the branches become separate Slang modules and
+        // the host re-evaluates `host_branch` to choose one at runtime.
+        $if(host_branch) {
+            branch += 7u;
+        }
+        $else {
+            branch += 11u;
         }
 
         // eval() results are usable like ordinary Vars: assignment to an auto
@@ -156,6 +168,62 @@ int main() {
         }
     }
     check(for_count == 4u, "the $for loops did not become ForStmt nodes");
+
+    // Branch pruning: the host-condition $if yields one branch with a true and
+    // a false Slang module; the core module imports the shared type header and
+    // calls the branch function.
+    check(AstToSlangSource::has_host_branches(*kernel.function()), "host-condition $if was not detected");
+    const auto pruned = AstToSlangSource::generate_pruned(*kernel.function(), context, false, false);
+    check(pruned.branches.size() == 1u, "host-condition $if did not produce one branch");
+    check(contains(pruned.core_source, "import type_header;"), "core module does not import the type header");
+    check(contains(pruned.core_source, "extern void branch_0("), "core module does not declare the branch function");
+    check(contains(pruned.core_source, "branch_0("), "core module does not call the branch function");
+    check(contains(pruned.branches[0].true_source, "import type_header;"),
+          "true branch module does not import the type header");
+    check(contains(pruned.branches[0].true_source, "export void branch_0("),
+          "true branch module does not export the branch function");
+    check(contains(pruned.branches[0].false_source, "export void branch_0("),
+          "false branch module does not export the branch function");
+    check(pruned.branches[0].true_source != pruned.branches[0].false_source,
+          "true and false branch modules must differ");
+    check(pruned.branches[0].condition_detector() == true, "host condition detector must see the initial true value");
+    host_branch = false;
+    check(pruned.branches[0].condition_detector() == false, "host condition detector must see the updated value");
+    host_branch = true;
+
+    // The initial host value is only recorded for non-pruned emitters; the AST
+    // hash and split module sources must not depend on it. Disable the debug
+    // bounds-check printer so the only difference between the two kernels is the
+    // host condition's initial value.
+    const bool previous_valid_check = Env::valid_check();
+    Env::set_valid_check(false);
+    bool hash_condition = true;
+    auto make_hash_kernel = [&]() {
+        Kernel result = [&](BufferVar<uint32_t> output) {
+            Uint index = dispatch_id();
+            $if(hash_condition) {
+                output.write(index, 1u);
+            }
+            $else {
+                output.write(index, 2u);
+            }
+        };
+        return result;
+    };
+    auto hash_true = make_hash_kernel();
+    hash_condition = false;
+    auto hash_false = make_hash_kernel();
+    Env::set_valid_check(previous_valid_check);
+    check(hash_true.function()->hash() == hash_false.function()->hash(),
+          "host condition value must not change the AST hash");
+    const auto pruned_true = AstToSlangSource::generate_pruned(*hash_true.function(), context, false, false);
+    const auto pruned_false = AstToSlangSource::generate_pruned(*hash_false.function(), context, false, false);
+    check(pruned_true.header_source == pruned_false.header_source &&
+              pruned_true.core_source == pruned_false.core_source &&
+              pruned_true.branches.size() == 1u && pruned_false.branches.size() == 1u &&
+              pruned_true.branches[0].true_source == pruned_false.branches[0].true_source &&
+              pruned_true.branches[0].false_source == pruned_false.branches[0].false_source,
+          "host condition value must not change the generated branch modules");
 
     return EXIT_SUCCESS;
 }

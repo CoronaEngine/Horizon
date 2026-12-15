@@ -251,9 +251,15 @@ VkPipeline create_graphics_pipeline(VkDevice device, const RasterPipelineDesc &d
 VkRasterPipeline::VkRasterPipeline(VulkanComputeDevice *device, const Function &vertex,
                                    const Function &fragment, const RasterPipelineDesc &desc,
                                    const string &description)
+    : VkRasterPipeline(device,
+                       device->compiler()->compile_raster_program(
+                           vertex, fragment, ShaderCompilationContext{{}, ShaderExecutionMode::Compute, description}),
+                       vertex, fragment, desc, description) {}
+
+VkRasterPipeline::VkRasterPipeline(VulkanComputeDevice *device, const VkShaderProgram &program,
+                                   const Function &vertex, const Function &fragment,
+                                   const RasterPipelineDesc &desc, const string &description)
     : device_(device), desc_(desc), description_(description) {
-    const ShaderCompilationContext context{{}, ShaderExecutionMode::Compute, description};
-    const auto program = device->compiler()->compile_raster_program(vertex, fragment, context);
     OC_ERROR_IF(program.modules.size() != 2u, "Raster program must contain a vertex and a fragment stage");
     vertex_module_ = create_shader_module(device->logical_device(), program.modules[0].spirv);
     fragment_module_ = create_shader_module(device->logical_device(), program.modules[1].spirv);
@@ -508,6 +514,48 @@ void VkRasterPipeline::launch(handle_ty stream, RasterDrawCommand *cmd) noexcept
     } else {
         device_->immediate_submit(std::function<void(VkCommandBuffer)>{body});
     }
+}
+
+// ── Branch pruning ───────────────────────────────────────────────────────────
+
+VkPrunedRasterPipeline::VkPrunedRasterPipeline(VulkanComputeDevice *device, const Function &vertex,
+                                               const Function &fragment, const RasterPipelineDesc &desc,
+                                               const string &description) noexcept
+    : device_(device), vertex_(&vertex), fragment_(&fragment), desc_(desc), description_(description) {
+    const ShaderCompilationContext context{{}, ShaderExecutionMode::Compute, description};
+    vertex_stage_ = device_->compiler()->compile_pruned_raster_stage(vertex, fragment, true, context);
+    fragment_stage_ = device_->compiler()->compile_pruned_raster_stage(vertex, fragment, false, context);
+    OC_ERROR_IF(vertex_stage_ == nullptr || fragment_stage_ == nullptr,
+                "Branch-pruned raster pipeline has no compiled stage");
+}
+
+VkPrunedRasterPipeline::~VkPrunedRasterPipeline() noexcept {
+    for (auto &entry : variants_) {
+        delete reinterpret_cast<VkRasterPipeline *>(entry.second);
+    }
+}
+
+handle_ty VkPrunedRasterPipeline::entry_handle() const noexcept {
+    std::lock_guard lock(mutex_);
+    vector<bool> vertex_conditions, fragment_conditions;
+    for (const auto &detector : vertex_stage_->conditions()) vertex_conditions.push_back(detector());
+    for (const auto &detector : fragment_stage_->conditions()) fragment_conditions.push_back(detector());
+    string key;
+    key.reserve(vertex_conditions.size() + fragment_conditions.size() + 1u);
+    for (bool value : vertex_conditions) key.push_back(value ? '1' : '0');
+    key.push_back('|');
+    for (bool value : fragment_conditions) key.push_back(value ? '1' : '0');
+    if (auto iter = variants_.find(key); iter != variants_.end()) return iter->second;
+    VkShaderProgram vertex_program = vertex_stage_->link(vertex_conditions);
+    VkShaderProgram fragment_program = fragment_stage_->link(fragment_conditions);
+    OC_ERROR_IF(vertex_program.modules.size() != 1u || fragment_program.modules.size() != 1u,
+                "Branch-pruned raster stages must each produce one module");
+    VkShaderProgram combined{vertex_program.execution_mode,
+                             {ocarina::move(vertex_program.modules[0]), ocarina::move(fragment_program.modules[0])}};
+    auto *variant = new VkRasterPipeline(device_, combined, *vertex_, *fragment_, desc_, description_);
+    const handle_ty handle = reinterpret_cast<handle_ty>(variant);
+    variants_.emplace(key, handle);
+    return handle;
 }
 
 }// namespace ocarina

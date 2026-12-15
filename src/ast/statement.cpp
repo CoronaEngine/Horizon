@@ -39,7 +39,9 @@ uint64_t AssignStmt::compute_hash() const noexcept {
     return hash64(hl, hr);
 }
 uint64_t IfStmt::compute_hash() const noexcept {
-    auto ret = condition_->hash();
+    // A host-condition branch's literal only records the value seen while
+    // building the AST; generated branch-pruning modules do not depend on it.
+    auto ret = has_condition_detector() ? Hash64::default_seed : condition_->hash();
     ret = hash64(ret, true_branch()->hash());
     return hash64(ret, false_branch()->hash());
 }
