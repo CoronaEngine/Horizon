@@ -52,6 +52,7 @@ install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/"
     FILES_MATCHING
         PATTERN "*.h"
         PATTERN "*.hpp"
+        PATTERN "*.inl"
     PATTERN "tests" EXCLUDE)
 
 # ------------------------------------------------------------------------------
@@ -189,6 +190,9 @@ foreach(_source IN ITEMS build_system.cpp file_tool.cpp hotfix.cpp
     install(FILES "${PROJECT_SOURCE_DIR}/src/hotfix/${_source}"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/horizon/hotfix/src/hotfix")
 endforeach()
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/hotfix/"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/horizon/hotfix/src/hotfix"
+    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
 foreach(_target IN ITEMS horizon-hotfix-build-cmake)
     if(TARGET ${_target})
         install(TARGETS ${_target}
