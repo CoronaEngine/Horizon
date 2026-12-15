@@ -13,12 +13,16 @@
 #   -> 预处理展开为 #include "shaders/example.hlsl.hpp"
 # ============================================================================
 
-if(NOT TARGET ShaderCompileScripts
+if(NOT DEFINED HORIZON_SHADER_COMPILE_SCRIPTS_TARGET)
+    set(HORIZON_SHADER_COMPILE_SCRIPTS_TARGET ShaderCompileScripts)
+endif()
+
+if(NOT TARGET ${HORIZON_SHADER_COMPILE_SCRIPTS_TARGET}
    AND DEFINED HORIZON_SHADER_COMPILE_SCRIPTS_EXECUTABLE
    AND NOT HORIZON_SHADER_COMPILE_SCRIPTS_EXECUTABLE STREQUAL ""
    AND EXISTS "${HORIZON_SHADER_COMPILE_SCRIPTS_EXECUTABLE}")
-    add_executable(ShaderCompileScripts IMPORTED GLOBAL)
-    set_target_properties(ShaderCompileScripts PROPERTIES
+    add_executable(${HORIZON_SHADER_COMPILE_SCRIPTS_TARGET} IMPORTED GLOBAL)
+    set_target_properties(${HORIZON_SHADER_COMPILE_SCRIPTS_TARGET} PROPERTIES
         IMPORTED_LOCATION "${HORIZON_SHADER_COMPILE_SCRIPTS_EXECUTABLE}")
 endif()
 
@@ -152,9 +156,9 @@ function(_helicon_compile_stage source header language stage module_output depen
     string(TOLOWER "${language}" language)
     add_custom_command(
         OUTPUT ${_outputs}
-        COMMAND $<TARGET_FILE:ShaderCompileScripts> -l "${language}" -s "${source}" -o "${_directory}"
+        COMMAND $<TARGET_FILE:${HORIZON_SHADER_COMPILE_SCRIPTS_TARGET}> -l "${language}" -s "${source}" -o "${_directory}"
                 -output-file-extension "${_extension}.hpp" ${_options} ${ARGN}
-        DEPENDS "${source}" ${dependencies} ShaderCompileScripts
+        DEPENDS "${source}" ${dependencies} ${HORIZON_SHADER_COMPILE_SCRIPTS_TARGET}
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
         COMMENT "[Helicon] Compiling shader: ${source}"
         VERBATIM)
@@ -165,7 +169,7 @@ endfunction()
 # RAY_TRACE_PIPELINES uses header, raygen, miss, closest-hit.
 # Shader sources are relative to the target's source directory or absolute.
 function(helicon_compile_shaders target_name)
-    if(NOT TARGET ShaderCompileScripts)
+    if(NOT TARGET ${HORIZON_SHADER_COMPILE_SCRIPTS_TARGET})
         message(FATAL_ERROR
             "helicon_compile_shaders requires the ShaderCompileScripts target. "
             "When consuming Horizon as a package, build/package Horizon with with_tools=True "
@@ -284,9 +288,9 @@ function(helicon_compile_shaders target_name)
         file(MAKE_DIRECTORY "${_directory}")
         add_custom_command(
             OUTPUT "${_output}"
-            COMMAND $<TARGET_FILE:ShaderCompileScripts> -raster-pair -o "${_output}"
+            COMMAND $<TARGET_FILE:${HORIZON_SHADER_COMPILE_SCRIPTS_TARGET}> -raster-pair -o "${_output}"
                     ${_stage_args}
-            DEPENDS ${_stage_modules} ShaderCompileScripts
+            DEPENDS ${_stage_modules} ${HORIZON_SHADER_COMPILE_SCRIPTS_TARGET}
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
             COMMENT "[Helicon] Generating shader pipeline: ${_pair_header}"
             VERBATIM)
