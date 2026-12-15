@@ -23,9 +23,7 @@ class MsvcIncrementalTests(unittest.TestCase):
             self.skipTest("CMake and Ninja required")
         env = dict(os.environ)
         if not shutil.which("cl"):
-            if not (workflow.generators_dir(REPO_ROOT, "RelWithDebInfo", "core") / "conanbuild.bat").is_file():
-                self.skipTest("MSVC environment or installed core profile required")
-            env = workflow.load_conan_build_environment(REPO_ROOT, "RelWithDebInfo", "core")
+            env = workflow.load_build_environment(REPO_ROOT, "RelWithDebInfo", "core")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             snapshot = {name: workflow._environment_value(env, name)

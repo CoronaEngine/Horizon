@@ -9,6 +9,7 @@ CMakeUserPresets.json
 !.github/workflows/
 !.github/workflows/core-tests.yml
 .venv/
+/.workspace/
 
 # 本地代码索引/工具运行态
 .codegraph/

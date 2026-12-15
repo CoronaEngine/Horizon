@@ -897,7 +897,7 @@ kernel 代码在 [`example_ocarina_dsl.cpp:134`](https://github.com/CoronaEngine
 
 ```powershell
 python build_tools/dev.py build HorizonExamples --configuration RelWithDebInfo --with-ocarina
-.\build\conan\examples\relwithdebinfo\bin\RelWithDebInfo\HorizonExamples.exe `
+.\build\examples\relwithdebinfo\bin\RelWithDebInfo\HorizonExamples.exe `
     ocarina_dsl --size 960x540 --output .\build\ocarina_dsl_integrated_output
 ```
 

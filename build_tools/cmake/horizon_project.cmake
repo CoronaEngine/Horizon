@@ -4,6 +4,7 @@ horizon_msvc_build_environment()
 
 include(horizon_options)
 include(horizon_compile_config)
+include(horizon_third_party)
 include(horizon_dependencies)
 
 # IDEs may discover the OS Python before the bootstrapped developer Python.

@@ -9,7 +9,6 @@ permissions:
   contents: read
 
 env:
-  HORIZON_CONAN_EXPORT_LOCAL_RECIPES: "true"
 
 jobs:
   corrector:
@@ -32,6 +31,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -115,7 +116,7 @@ jobs:
           echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
 
       - name: Install build tools
-        run: python -m pip install --upgrade "conan>=2.28,<3" "cmake>=4.0" ninja
+        run: python -m pip install --upgrade "cmake>=4.0" ninja
 
       - name: Prefer pip build tools
         shell: python
@@ -138,7 +139,7 @@ jobs:
         run: |
           from pathlib import Path
           import subprocess
-          build = Path("build/conan/ocarina-tests/relwithdebinfo")
+          build = Path("build/ocarina-tests/relwithdebinfo")
           if (build / "CMakeCache.txt").is_file():
               result = subprocess.run([
                   "cmake", "--build", str(build), "--config", "RelWithDebInfo",
@@ -147,13 +148,13 @@ jobs:
 
       - name: Run Horizon checks that require Ocarina
         run: >-
-          ctest --test-dir build/conan/ocarina-tests/relwithdebinfo -C RelWithDebInfo
+          ctest --test-dir build/ocarina-tests/relwithdebinfo -C RelWithDebInfo
           -R '^horizon\.core\.(function_requirements|shader_options_api)$' --no-tests=error --output-on-failure
 
       - name: Execute and verify the Ocarina CI cases
         run: >-
           python src/tests/run_ci_suite.py
-          --build-dir build/conan/ocarina-tests/relwithdebinfo
+          --build-dir build/ocarina-tests/relwithdebinfo
           --configuration RelWithDebInfo
           --output build/verification/ocarina-ci
           ${{ matrix.suite_args }}
@@ -180,7 +181,7 @@ jobs:
           name: ocarina-execution-${{ matrix.os }}
           path: |
             build/verification/ocarina-ci
-            build/conan/ocarina-tests/relwithdebinfo/src/tests/ci/RelWithDebInfo/targets.json
-            build/conan/ocarina-tests/relwithdebinfo/Testing/Temporary/LastTest.log
-            build/conan/ocarina-tests/relwithdebinfo/Testing/Temporary/LastTestsFailed.log
+            build/ocarina-tests/relwithdebinfo/src/tests/ci/RelWithDebInfo/targets.json
+            build/ocarina-tests/relwithdebinfo/Testing/Temporary/LastTest.log
+            build/ocarina-tests/relwithdebinfo/Testing/Temporary/LastTestsFailed.log
           if-no-files-found: warn

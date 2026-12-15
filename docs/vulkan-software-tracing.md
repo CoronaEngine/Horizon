@@ -31,9 +31,9 @@ buffer device address、descriptor indexing、scalar block layout、timeline sem
 
 ## 构建与验证
 
-独立 Horizon 构建由 Conan 自动导出、安装 `tinybvh/1.9.2`，无需手动放置头文件。
-将 Horizon 嵌入其他工程时，消费方的 Conan 配方也需要声明此依赖，并导出
-`build_tools/conan/recipes/tinybvh`；CMake 需要可找到 `tinybvh::tinybvh`。
+独立 Horizon 构建使用 `third_party/tinybvh` 子模块并通过 in-tree 目标提供 `tinybvh::tinybvh`，无需手动放置头文件。
+将 Horizon 嵌入其他工程时，消费方需要在 CMake 中提供同名目标，或直接包含本仓库的
+`build_tools/cmake/horizon_third_party.cmake`。
 
 ```powershell
 cmake --preset ocarina-tests-local-release
@@ -73,5 +73,5 @@ GPU 变形加 BLAS 重建和 TLAS 更新 1.543 / 6.169 ms。此简单分层网�
 失败用例修复；软件 BLAS 重建会等待其他流的已提交查询再释放旧存储。
 
 验证层 1.3.280.0 对既有 `VK_KHR_shader_fma` 的新结构报未识别，原生和软件路径均有
-该诊断；因此未宣称验证层零诊断。独立 Horizon 构建和测试已验证，CoronaEngine 消费方
-仍需按上文加入 Conan 依赖并重新配置。
+该诊断；因此未宣称验证层零诊断。独立 Horizon 构建和测试已验证，嵌入消费方
+需要按上文提供 `tinybvh::tinybvh` 目标并重新配置。

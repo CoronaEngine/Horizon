@@ -10,7 +10,7 @@
       "name": "core-debug",
       "displayName": "Core - Debug",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/core/debug",
+      "binaryDir": "${sourceDir}/build/core/debug",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Debug",
         "HORIZON_DEV_TARGET_FAMILY": "core"
@@ -20,7 +20,7 @@
       "name": "core-relwithdebinfo",
       "displayName": "Core - RelWithDebInfo",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/core/relwithdebinfo",
+      "binaryDir": "${sourceDir}/build/core/relwithdebinfo",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "RelWithDebInfo",
         "HORIZON_DEV_TARGET_FAMILY": "core"
@@ -30,7 +30,7 @@
       "name": "core-release",
       "displayName": "Core - Release",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/core/release",
+      "binaryDir": "${sourceDir}/build/core/release",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Release",
         "HORIZON_DEV_TARGET_FAMILY": "core"
@@ -40,7 +40,7 @@
       "name": "core-minsizerel",
       "displayName": "Core - MinSizeRel",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/core/minsizerel",
+      "binaryDir": "${sourceDir}/build/core/minsizerel",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "MinSizeRel",
         "HORIZON_DEV_TARGET_FAMILY": "core"
@@ -50,7 +50,7 @@
       "name": "engine-debug",
       "displayName": "Engine - Debug",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/engine/debug",
+      "binaryDir": "${sourceDir}/build/engine/debug",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Debug",
         "HORIZON_DEV_TARGET_FAMILY": "engine",
@@ -61,7 +61,7 @@
       "name": "engine-relwithdebinfo",
       "displayName": "Engine - RelWithDebInfo",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/engine/relwithdebinfo",
+      "binaryDir": "${sourceDir}/build/engine/relwithdebinfo",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "RelWithDebInfo",
         "HORIZON_DEV_TARGET_FAMILY": "engine",
@@ -72,7 +72,7 @@
       "name": "engine-release",
       "displayName": "Engine - Release",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/engine/release",
+      "binaryDir": "${sourceDir}/build/engine/release",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Release",
         "HORIZON_DEV_TARGET_FAMILY": "engine",
@@ -83,7 +83,7 @@
       "name": "engine-minsizerel",
       "displayName": "Engine - MinSizeRel",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/engine/minsizerel",
+      "binaryDir": "${sourceDir}/build/engine/minsizerel",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "MinSizeRel",
         "HORIZON_DEV_TARGET_FAMILY": "engine",
@@ -94,7 +94,7 @@
       "name": "tools-debug",
       "displayName": "Tools - Debug",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/tools/debug",
+      "binaryDir": "${sourceDir}/build/tools/debug",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Debug",
         "HORIZON_DEV_TARGET_FAMILY": "tools"
@@ -104,7 +104,7 @@
       "name": "tools-relwithdebinfo",
       "displayName": "Tools - RelWithDebInfo",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/tools/relwithdebinfo",
+      "binaryDir": "${sourceDir}/build/tools/relwithdebinfo",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "RelWithDebInfo",
         "HORIZON_DEV_TARGET_FAMILY": "tools"
@@ -114,7 +114,7 @@
       "name": "tools-release",
       "displayName": "Tools - Release",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/tools/release",
+      "binaryDir": "${sourceDir}/build/tools/release",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Release",
         "HORIZON_DEV_TARGET_FAMILY": "tools"
@@ -124,7 +124,7 @@
       "name": "tools-minsizerel",
       "displayName": "Tools - MinSizeRel",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/tools/minsizerel",
+      "binaryDir": "${sourceDir}/build/tools/minsizerel",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "MinSizeRel",
         "HORIZON_DEV_TARGET_FAMILY": "tools"
@@ -134,7 +134,7 @@
       "name": "examples-debug",
       "displayName": "Examples - Debug",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/examples/debug",
+      "binaryDir": "${sourceDir}/build/examples/debug",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Debug",
         "HORIZON_DEV_TARGET_FAMILY": "examples",
@@ -145,7 +145,7 @@
       "name": "examples-relwithdebinfo",
       "displayName": "Examples - RelWithDebInfo",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/examples/relwithdebinfo",
+      "binaryDir": "${sourceDir}/build/examples/relwithdebinfo",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "RelWithDebInfo",
         "HORIZON_DEV_TARGET_FAMILY": "examples",
@@ -156,7 +156,7 @@
       "name": "examples-release",
       "displayName": "Examples - Release",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/examples/release",
+      "binaryDir": "${sourceDir}/build/examples/release",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Release",
         "HORIZON_DEV_TARGET_FAMILY": "examples",
@@ -167,7 +167,7 @@
       "name": "examples-minsizerel",
       "displayName": "Examples - MinSizeRel",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/examples/minsizerel",
+      "binaryDir": "${sourceDir}/build/examples/minsizerel",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "MinSizeRel",
         "HORIZON_DEV_TARGET_FAMILY": "examples",
@@ -178,7 +178,7 @@
       "name": "ocarina-debug",
       "displayName": "Ocarina - Debug",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/ocarina/debug",
+      "binaryDir": "${sourceDir}/build/ocarina/debug",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Debug",
         "HORIZON_DEV_TARGET_FAMILY": "ocarina"
@@ -188,7 +188,7 @@
       "name": "ocarina-relwithdebinfo",
       "displayName": "Ocarina - RelWithDebInfo",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/ocarina/relwithdebinfo",
+      "binaryDir": "${sourceDir}/build/ocarina/relwithdebinfo",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "RelWithDebInfo",
         "HORIZON_DEV_TARGET_FAMILY": "ocarina"
@@ -198,7 +198,7 @@
       "name": "ocarina-release",
       "displayName": "Ocarina - Release",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/ocarina/release",
+      "binaryDir": "${sourceDir}/build/ocarina/release",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Release",
         "HORIZON_DEV_TARGET_FAMILY": "ocarina"
@@ -208,7 +208,7 @@
       "name": "ocarina-minsizerel",
       "displayName": "Ocarina - MinSizeRel",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/ocarina/minsizerel",
+      "binaryDir": "${sourceDir}/build/ocarina/minsizerel",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "MinSizeRel",
         "HORIZON_DEV_TARGET_FAMILY": "ocarina"
@@ -218,7 +218,7 @@
       "name": "ocarina-tests-debug",
       "displayName": "Ocarina Tests - Debug",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/ocarina-tests/debug",
+      "binaryDir": "${sourceDir}/build/ocarina-tests/debug",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Debug",
         "HORIZON_DEV_TARGET_FAMILY": "ocarina-tests"
@@ -228,7 +228,7 @@
       "name": "ocarina-tests-relwithdebinfo",
       "displayName": "Ocarina Tests - RelWithDebInfo",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/ocarina-tests/relwithdebinfo",
+      "binaryDir": "${sourceDir}/build/ocarina-tests/relwithdebinfo",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "RelWithDebInfo",
         "HORIZON_DEV_TARGET_FAMILY": "ocarina-tests"
@@ -238,7 +238,7 @@
       "name": "ocarina-tests-release",
       "displayName": "Ocarina Tests - Release",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/ocarina-tests/release",
+      "binaryDir": "${sourceDir}/build/ocarina-tests/release",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "Release",
         "HORIZON_DEV_TARGET_FAMILY": "ocarina-tests"
@@ -248,7 +248,7 @@
       "name": "ocarina-tests-minsizerel",
       "displayName": "Ocarina Tests - MinSizeRel",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/conan/ocarina-tests/minsizerel",
+      "binaryDir": "${sourceDir}/build/ocarina-tests/minsizerel",
       "cacheVariables": {
         "HORIZON_DEV_CONFIGURATION": "MinSizeRel",
         "HORIZON_DEV_TARGET_FAMILY": "ocarina-tests"
@@ -258,7 +258,7 @@
       "name": "ocarina-tests-local-release",
       "displayName": "Ocarina Tests and Local GPU Tests - Release",
       "inherits": "ocarina-tests-release",
-      "binaryDir": "${sourceDir}/build/conan/ocarina-tests/local-release",
+      "binaryDir": "${sourceDir}/build/ocarina-tests/local-release",
       "cacheVariables": {
         "HORIZON_BUILD_TESTS": true,
         "HORIZON_BUILD_TRACE_MODE_TESTS": true,

@@ -1,7 +1,7 @@
 """Locate a working Ninja, installing it from PyPI into the project environment.
 
 Ninja is the only build tool that ships as a self-contained wheel, so it belongs
-with Conan in ``build_tools/requirements-build.txt`` rather than being a system
+in ``build_tools/requirements-build.txt`` rather than being a system
 prerequisite. A machine that already has Ninja on PATH (or a build directory that
 cached one) is still accepted, so existing checkouts keep working.
 """
