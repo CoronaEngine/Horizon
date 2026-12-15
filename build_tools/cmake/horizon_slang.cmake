@@ -31,6 +31,7 @@ if(NOT EXISTS "${_horizon_slang_root}/include/slang.h")
 endif()
 
 set(HORIZON_SLANG_VERSION "2026.11" CACHE STRING "Slang binary distribution version")
+set(HORIZON_SLANG_ROOT "${_horizon_slang_root}")
 set(HORIZON_SLANG_RUNTIME_FILES)
 if(WIN32)
     file(GLOB _horizon_slang_dlls CONFIGURE_DEPENDS "${_horizon_slang_root}/bin/*.dll")

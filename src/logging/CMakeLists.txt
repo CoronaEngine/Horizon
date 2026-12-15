@@ -9,10 +9,15 @@ if(HORIZON_BUILD_OCARINA)
 else()
     add_library(horizon-logging STATIC logging.cpp)
 endif()
+set_target_properties(horizon-logging PROPERTIES EXPORT_NAME logging)
 
-target_include_directories(horizon-logging PUBLIC "${PROJECT_SOURCE_DIR}/include")
+target_include_directories(horizon-logging PUBLIC
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(horizon-logging PUBLIC cxx_std_20)
-target_link_libraries(horizon-logging PUBLIC quill::quill)
+target_link_libraries(horizon-logging PUBLIC
+    $<BUILD_INTERFACE:quill::quill>
+    $<INSTALL_INTERFACE:Horizon::vendor::quill>)
 if(MSVC)
     # The public logging header contains UTF-8 text.
     target_compile_options(horizon-logging PUBLIC /utf-8)

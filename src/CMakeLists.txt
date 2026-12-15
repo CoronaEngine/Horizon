@@ -25,25 +25,34 @@ if(HORIZON_BUILD_ENGINE)
     add_subdirectory(Helicon)
 
     add_library(Horizon STATIC ${SOURCE_FILES} ${PUBLIC_HEADERS})
+    target_compile_features(Horizon PUBLIC cxx_std_20)
     if(MSVC)
         target_compile_options(Horizon PRIVATE /utf-8)
     endif()
 
     target_include_directories(Horizon
         PUBLIC
-        "${PROJECT_SOURCE_DIR}/include"
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
         PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
     )
 
     target_link_libraries(Horizon PUBLIC
-        horizon-logging
-        Helicon
-        quill::quill
-        horizon::volk
-        horizon::vulkan_headers
-        horizon::vma
+        $<BUILD_INTERFACE:horizon-logging>
+        $<BUILD_INTERFACE:Helicon>
+        $<BUILD_INTERFACE:quill::quill>
+        $<BUILD_INTERFACE:horizon::volk>
+        $<BUILD_INTERFACE:horizon::vulkan_headers>
+        $<BUILD_INTERFACE:horizon::vma>
+        $<INSTALL_INTERFACE:Horizon::logging>
+        $<INSTALL_INTERFACE:Horizon::Helicon>
+        $<INSTALL_INTERFACE:Horizon::vendor::quill>
+        $<INSTALL_INTERFACE:Horizon::vendor::volk>
+        $<INSTALL_INTERFACE:Horizon::vendor::vulkan-headers>
+        $<INSTALL_INTERFACE:Horizon::vendor::vma>
     )
+    set_target_properties(Horizon PROPERTIES EXPORT_NAME Horizon)
 
     # 忽略第三方库（VulkanMemoryAllocator）的 nullability 警告
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")

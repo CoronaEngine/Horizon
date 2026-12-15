@@ -161,6 +161,11 @@ $examples = Resolve-Path build/examples/release/bin/Release/HorizonExamples.exe
 第三方源码依赖由根目录 `.gitmodules` 固定在 `third_party/` 下（浅克隆）；`build_tools/binary_dependencies.py`
 负责下载并校验 Slang 二进制 SDK。`tools/` 保留 ShaderCompileScripts 的 C++ 源码和资产处理工具。
 
+Horizon 也可以安装为独立的 CMake 包，供其他工程通过 `find_package(Horizon CONFIG REQUIRED)`
+链接 `Horizon::Horizon`；依赖会以私有 `Horizon::vendor::*` 目标封装，不向父工程泄漏通用上游目标。
+构建、安装与消费方式见 [CMake 独立包文档](docs/cmake-package.md)，最小消费示例在
+[tests/package](tests/package/CMakeLists.txt)。
+
 构建工具与源码检查可分别运行：
 
 ```powershell

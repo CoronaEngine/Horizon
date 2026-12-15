@@ -1,0 +1,134 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+set(_horizon_prefix "${PACKAGE_PREFIX_DIR}")
+set(_horizon_include_dir "@HORIZON_PACKAGE_INCLUDE_DIR@")
+set(_horizon_lib_dir "@HORIZON_PACKAGE_LIB_DIR@")
+set(_horizon_bin_dir "@HORIZON_PACKAGE_BIN_DIR@")
+set(_horizon_slang_dir "@HORIZON_PACKAGE_SLANG_DIR@")
+foreach(_var IN ITEMS _horizon_include_dir _horizon_lib_dir _horizon_bin_dir _horizon_slang_dir)
+    if(NOT IS_ABSOLUTE "${${_var}}")
+        set(${_var} "${_horizon_prefix}/${${_var}}")
+    endif()
+endforeach()
+
+set(_horizon_vendor_include "${_horizon_include_dir}/horizon/vendor")
+set(_horizon_vendor_lib "${_horizon_lib_dir}/horizon/vendor")
+set(_horizon_static_suffix "${CMAKE_STATIC_LIBRARY_SUFFIX}")
+
+# Header-only / header-only-style dependencies exposed only through private
+# Horizon::vendor::* targets, never as upstream global target names.
+foreach(_name IN ITEMS ktm pfr quill vulkan-headers vma)
+    if(NOT TARGET Horizon::vendor::${_name})
+        add_library(Horizon::vendor::${_name} INTERFACE IMPORTED GLOBAL)
+        set_target_properties(Horizon::vendor::${_name} PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${_horizon_vendor_include}")
+    endif()
+endforeach()
+set_target_properties(Horizon::vendor::ktm PROPERTIES INTERFACE_COMPILE_FEATURES "cxx_std_17")
+set_target_properties(Horizon::vendor::pfr PROPERTIES INTERFACE_COMPILE_FEATURES "cxx_std_17")
+set_target_properties(Horizon::vendor::quill PROPERTIES
+    INTERFACE_COMPILE_FEATURES "cxx_std_20"
+    INTERFACE_LINK_LIBRARIES "Threads::Threads")
+set_target_properties(Horizon::vendor::vma PROPERTIES
+    INTERFACE_LINK_LIBRARIES "Horizon::vendor::vulkan-headers")
+
+function(_horizon_import_static target_name file_name)
+    if(TARGET ${target_name})
+        return()
+    endif()
+    add_library(${target_name} STATIC IMPORTED GLOBAL)
+    set_target_properties(${target_name} PROPERTIES
+        IMPORTED_LOCATION "${_horizon_vendor_lib}/${file_name}${_horizon_static_suffix}"
+        INTERFACE_INCLUDE_DIRECTORIES "${_horizon_vendor_include}")
+endfunction()
+
+_horizon_import_static(Horizon::vendor::volk volk)
+if(UNIX AND NOT APPLE)
+    set_property(TARGET Horizon::vendor::volk APPEND PROPERTY INTERFACE_LINK_LIBRARIES "dl")
+endif()
+_horizon_import_static(Horizon::vendor::spirv-tools-link SPIRV-Tools-link)
+_horizon_import_static(Horizon::vendor::spirv-tools-opt SPIRV-Tools-opt)
+_horizon_import_static(Horizon::vendor::spirv-tools SPIRV-Tools-static)
+set_target_properties(Horizon::vendor::spirv-tools-link PROPERTIES
+    INTERFACE_LINK_LIBRARIES "Horizon::vendor::spirv-tools-opt")
+set_target_properties(Horizon::vendor::spirv-tools-opt PROPERTIES
+    INTERFACE_LINK_LIBRARIES "Horizon::vendor::spirv-tools")
+
+function(_horizon_import_slang component file_name)
+    if(TARGET Horizon::vendor::${component})
+        return()
+    endif()
+    add_library(Horizon::vendor::${component} SHARED IMPORTED GLOBAL)
+    set_target_properties(Horizon::vendor::${component} PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${_horizon_vendor_include}")
+    if(WIN32)
+        set_target_properties(Horizon::vendor::${component} PROPERTIES
+            IMPORTED_IMPLIB "${_horizon_slang_dir}/lib/${file_name}.lib"
+            IMPORTED_LOCATION "${_horizon_slang_dir}/bin/${file_name}.dll")
+    elseif(APPLE)
+        set_target_properties(Horizon::vendor::${component} PROPERTIES
+            IMPORTED_LOCATION "${_horizon_slang_dir}/lib/lib${file_name}.dylib")
+    else()
+        set_target_properties(Horizon::vendor::${component} PROPERTIES
+            IMPORTED_LOCATION "${_horizon_slang_dir}/lib/lib${file_name}.so")
+    endif()
+endfunction()
+
+_horizon_import_slang(slang slang)
+set_target_properties(Horizon::vendor::slang PROPERTIES
+    INTERFACE_COMPILE_DEFINITIONS "SLANG_DYNAMIC")
+_horizon_import_slang(slang-rt slang-rt)
+_horizon_import_slang(gfx gfx)
+set_target_properties(Horizon::vendor::slang-rt PROPERTIES
+    INTERFACE_LINK_LIBRARIES "Horizon::vendor::slang")
+set_target_properties(Horizon::vendor::gfx PROPERTIES
+    INTERFACE_LINK_LIBRARIES "Horizon::vendor::slang"
+    INTERFACE_COMPILE_DEFINITIONS "SLANG_GFX_DYNAMIC")
+
+include("${CMAKE_CURRENT_LIST_DIR}/HorizonTargets.cmake")
+
+# Copies the runtime DLLs needed by a target linked against Horizon::Horizon
+# (Slang, the bundled Vulkan loader on Windows and a shared logging runtime if
+# one was built) next to that target's executable.
+function(horizon_copy_runtime_dependencies target_name)
+    if(NOT TARGET ${target_name})
+        message(FATAL_ERROR "horizon_copy_runtime_dependencies: unknown target '${target_name}'")
+    endif()
+    if(NOT WIN32)
+        return()
+    endif()
+    set(_files)
+    file(GLOB _slang_runtime "${_horizon_slang_dir}/bin/*.dll")
+    list(APPEND _files ${_slang_runtime})
+    foreach(_candidate IN ITEMS
+            "${_horizon_bin_dir}/vulkan-1.dll"
+            "${_horizon_bin_dir}/horizon-logging.dll")
+        if(EXISTS "${_candidate}")
+            list(APPEND _files "${_candidate}")
+        endif()
+    endforeach()
+    if(_files)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target_name}>"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${_files}
+                    "$<TARGET_FILE_DIR:${target_name}>"
+            VERBATIM)
+    endif()
+endfunction()
+
+unset(_horizon_prefix)
+unset(_horizon_include_dir)
+unset(_horizon_lib_dir)
+unset(_horizon_vendor_include)
+unset(_horizon_vendor_lib)
+unset(_horizon_static_suffix)
+unset(_var)
+unset(_name)
+unset(_files)
+unset(_slang_runtime)
+unset(_candidate)
+
+check_required_components(Horizon)

@@ -4,6 +4,7 @@ horizon_msvc_build_environment()
 
 include(horizon_options)
 include(horizon_compile_config)
+include(GNUInstallDirs)
 include(horizon_third_party)
 include(horizon_dependencies)
 
@@ -57,3 +58,7 @@ if (MSVC)
 endif()
 
 include(horizon_ocarina)
+
+if(HORIZON_INSTALL_PACKAGE)
+    include(horizon_package)
+endif()
