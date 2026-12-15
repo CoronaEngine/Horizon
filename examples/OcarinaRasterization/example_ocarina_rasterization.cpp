@@ -374,7 +374,8 @@ int main(int argc, char **argv) {
         uint32_t benchmark_count = 0u;
         uint32_t frames = 0u;
 
-        double previous = static_cast<double>(SDL_GetTicks()) / 1000.0;
+        auto fps_window_start = benchmark_start;
+        uint32_t fps_window_frames = 0u;
         bool running = true;
         SDL_Event event;
         while (running) {
@@ -384,15 +385,28 @@ int main(int argc, char **argv) {
                 }
             }
 
-            const double now = static_cast<double>(SDL_GetTicks()) / 1000.0;
-            const double elapsed = now - previous;
-            previous = now;
-            const auto title = std::format("ocarina_rasterization | {:.1f} FPS | {:.2f} ms",
-                                           1.0 / elapsed, elapsed * 1000.0);
-            SDL_SetWindowTitle(window, title.c_str());
+            // SDL_GetTicks() only has millisecond resolution. At the frame rates
+            // this example reaches it reports 0 ms (infinite FPS) or 1 ms (a
+            // suspiciously exact 1000 FPS). Use steady_clock and display a
+            // rolling average over half a second so the title stays stable.
+            const auto frame_now = std::chrono::steady_clock::now();
+            const double elapsed =
+                std::chrono::duration<double>(frame_now - benchmark_start).count();
+            ++fps_window_frames;
+            const double fps_window_seconds =
+                std::chrono::duration<double>(frame_now - fps_window_start).count();
+            if (fps_window_seconds >= 0.5) {
+                const double fps = fps_window_frames / fps_window_seconds;
+                const double frame_ms = 1000.0 * fps_window_seconds / fps_window_frames;
+                const auto title = std::format("ocarina_rasterization | {:.1f} FPS | {:.2f} ms",
+                                               fps, frame_ms);
+                SDL_SetWindowTitle(window, title.c_str());
+                fps_window_start = frame_now;
+                fps_window_frames = 0u;
+            }
 
             // Snapshots use a fixed pose so two runs are comparable.
-            const float animation_time = snapshot_path.empty() ? static_cast<float>(now) : 1.f;
+            const float animation_time = snapshot_path.empty() ? static_cast<float>(elapsed) : 1.f;
             const auto rotated = rotate_cube(source_vertices, animation_time);
             std::vector<Vertex> vertices(rotated.begin(), rotated.end());
             vertices.insert(vertices.end(), rotated.begin(), rotated.end());
@@ -401,7 +415,7 @@ int main(int argc, char **argv) {
             // the running example shows both linked variants. Snapshots keep a
             // fixed condition so the rendered image is reproducible.
             host_contrast_accent = snapshot_path.empty()
-                                       ? ((static_cast<uint32_t>(now) / 2u) % 2u == 0u)
+                                       ? ((static_cast<uint32_t>(elapsed) / 2u) % 2u == 0u)
                                        : true;
 
             // Uniforms are per draw: set(...) before each draw rebinds the block
