@@ -1,5 +1,9 @@
 include_guard(GLOBAL)
 
+if(NOT DEFINED HORIZON_HOTFIX_RUNTIME_API_TARGET)
+    set(HORIZON_HOTFIX_RUNTIME_API_TARGET horizon-hotfix-runtime-api)
+endif()
+
 function(horizon_generate_hotfix_manifest target)
     if(NOT TARGET "${target}")
         message(FATAL_ERROR "Hotfix module target does not exist: ${target}")
@@ -35,7 +39,7 @@ function(horizon_register_hotfix_module target)
     horizon_generate_hotfix_manifest("${target}")
     target_sources("${target}" PRIVATE
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../src/hotfix/module_interface.cpp")
-    target_link_libraries("${target}" PRIVATE horizon-hotfix-runtime-api)
+    target_link_libraries("${target}" PRIVATE ${HORIZON_HOTFIX_RUNTIME_API_TARGET})
     target_compile_definitions("${target}" PRIVATE HORIZON_HOTFIX_MODULE=1)
     set_target_properties("${target}" PROPERTIES
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
