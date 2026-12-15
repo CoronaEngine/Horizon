@@ -36,6 +36,8 @@ private:
     ocarina::Buffer<ocarina::float4> material_buffer_;
     ocarina::Texture2D radiance_atlas_;
     ocarina::Texture2D irradiance_atlas_;
+    // Host-known material feature for the clearcoat branch-pruning `$if`.
+    std::vector<uint8_t> material_clearcoat_;
 
     ocarina::Float4x4 view_projection_;
     ocarina::Float4 cam_pos_;
@@ -44,6 +46,9 @@ private:
     ocarina::float4x4 view_projection_value_{};
     ocarina::float4 cam_pos_value_{};
     ocarina::float4 light_dir_value_{};
+    // Updated before each draw; the fragment kernel's branch-pruning detector
+    // reads it to select the clearcoat variant.
+    bool host_clearcoat_{false};
 
     uint32_t index_count_{0};
 };

@@ -58,6 +58,7 @@ DisneyRaster::DisneyRaster(void *native_window)
     vertices.reserve(static_cast<size_t>(instance_count) * vertices_per_instance);
     indices.reserve(static_cast<size_t>(instance_count) * indices_per_instance);
     materials.reserve(static_cast<size_t>(instance_count) * 4u);
+    material_clearcoat_.reserve(instance_count);
 
     const float yaw = ktm::pi<float>, pitch = 0.42f * ktm::pi<float>;
     for (int column = 0; column < columns; ++column) {
@@ -65,6 +66,7 @@ DisneyRaster::DisneyRaster(void *native_window)
         for (int row = 0; row < rows; ++row) {
             const float y = ((rows - 1) * 0.5f - static_cast<float>(row)) * spacing;
             const Material material = material_at(column, row);
+            material_clearcoat_.push_back(material.clearcoat > 0.f ? 1u : 0u);
             materials.push_back(ocarina::make_float4(material.base_color.r, material.base_color.g,
                                                      material.base_color.b, material.metallic));
             materials.push_back(ocarina::make_float4(material.roughness, material.specular,
@@ -244,13 +246,19 @@ DisneyRaster::DisneyRaster(void *native_window)
         g_spec = g_spec * smith(n_dot_v, ocarina::dot(view, aniso_x), ocarina::dot(view, aniso_y), ax, ay);
         const ocarina::Float3 f_sheen = f_h * sheen * c_sheen;
 
-        const ocarina::Float d_clear = gtr1(n_dot_h, mix(0.1f, 0.001f, clearcoat_gloss));
-        const ocarina::Float f_clear = mix(0.04f, 1.f, f_h);
-        const ocarina::Float g_clear = smith_iso(n_dot_l, 0.25f) * smith_iso(n_dot_v, 0.25f);
-
         const ocarina::Float3 diffuse = ((1.f / 3.14159265f) * mix(fd, ss, subsurface) * cd_lin + f_sheen) *
                                         (1.f - metallic);
-        const ocarina::Float3 specular_part = g_spec * f_spec * d_spec + 0.25f * clearcoat * g_clear * f_clear * d_clear;
+        ocarina::Float3 specular_part = g_spec * f_spec * d_spec;
+        // Material branch pruning: only the clearcoat rows of the material grid
+        // need this lobe. The host bool is set per draw from the material, so
+        // the branch is compiled as a separate Slang module and pruned for all
+        // non-clearcoat materials instead of being evaluated with clearcoat == 0.
+        $if (host_clearcoat_) {
+            const ocarina::Float d_clear = gtr1(n_dot_h, mix(0.1f, 0.001f, clearcoat_gloss));
+            const ocarina::Float f_clear = mix(0.04f, 1.f, f_h);
+            const ocarina::Float g_clear = smith_iso(n_dot_l, 0.25f) * smith_iso(n_dot_v, 0.25f);
+            specular_part += 0.25f * clearcoat * g_clear * f_clear * d_clear;
+        }
         const ocarina::Float3 direct = (diffuse + specular_part) * ocarina::clamp(n_dot_l, 0.f, 1.f) * 2.f;
 
         // Cubemap sampling from the packed atlases: pick the face, then blend
@@ -312,6 +320,7 @@ void DisneyRaster::run(float) {
     pipeline_.set(cam_pos_, cam_pos_value_);
     pipeline_.set(light_dir_, light_dir_value_);
     for (int instance = 0; instance < instance_count; ++instance) {
+        host_clearcoat_ = material_clearcoat_[static_cast<size_t>(instance)] != 0u;
         pipeline_.set(material_index_, static_cast<uint32_t>(instance));
         host_.stream << pipeline_.draw(target, host_.depth, vertex_buffer_, index_buffer_, indices_per_instance,
                                        true, instance == 0,
