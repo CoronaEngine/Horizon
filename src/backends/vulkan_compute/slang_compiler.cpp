@@ -676,6 +676,7 @@ VkShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vert
         auto spirv = read_spirv(path);
         if (spirv.empty()) {
             OC_INFO_FORMAT("raster shader SPIR-V cache miss: {}.spv", name);
+            const auto start = std::chrono::steady_clock::now();
             Slang::ComPtr<slang::IBlob> diagnostics;
             module.attach(session->loadModuleFromSourceString(name.c_str(), nullptr, source.c_str(),
                                                              diagnostics.writeRef()));
@@ -683,6 +684,8 @@ VkShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vert
             OC_ERROR_IF(!module, "Slang raster source failed for ", diagnostic.string());
             spirv = compile_entry(session, module.get(), raster_stages[index]);
             write_cache_file(path, spirv.data(), spirv.size() * sizeof(uint32_t));
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            OC_INFO_FORMAT("task Slang raster compile {}.slang is take {} ms", name, ms);
         } else {
             OC_INFO_FORMAT("raster shader SPIR-V cache hit: {}.spv", name);
         }
@@ -910,6 +913,7 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
         OC_ERROR_IF(!module, "Slang branch-pruning module failed to load: ", name);
         return module;
     };
+    const auto modules_start = std::chrono::steady_clock::now();
     Slang::ComPtr<slang::IModule> header = load_module("type_header", header_source);
     auto state = std::make_shared<SlangPrunedStage::State>();
     for (size_t index = 0u; index < emitted.branches.size(); ++index) {
@@ -922,6 +926,9 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
     Slang::ComPtr<slang::IEntryPoint> entry;
     auto result = core->findEntryPointByName("main", entry.writeRef());
     OC_ERROR_IF(SLANG_FAILED(result) || !entry, "Slang branch-pruning entry point missing: main");
+    const double modules_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - modules_start).count();
+    OC_INFO_FORMAT("task Slang pruned modules {} is take {} ms", cache_prefix, modules_ms);
 
     state->module_sources.push_back(header_source);
     state->module_sources.push_back(core_source);
