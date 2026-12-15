@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include <ktm/ktm.h>
 
 #include "Horizon.h"
@@ -115,6 +117,14 @@ struct ResourceManager
     BindlessDescriptorSet bindlessDescriptors[3];
     
   private:
+    // Minimal deferred destruction: the GPU handles are captured here and freed
+    // once every queue passed the recorded timeline. destroyBuffer/destroyImage
+    // no longer block and never call vkDeviceWaitIdle.
+    struct RetireQueue;
+    std::unique_ptr<RetireQueue> retireQueue_;
+    void captureQueueTimelines(std::vector<VkSemaphore> &semaphores,
+                               std::vector<uint64_t> &values);
+    void reclaimRetiredResources(bool force = false);
     uint32_t allocateDescriptorIndex(uint32_t binding);
     void reserveDescriptorIndex(uint32_t binding, uint32_t index, int32_t automaticIndex);
     void retireDescriptorIndex(uint32_t binding, int32_t &index);

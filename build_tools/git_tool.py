@@ -6,6 +6,7 @@ worth depending on. The build therefore never installs it; it only fails with an
 actionable message when it is missing.
 """
 
+from __future__ import annotations
 import os
 from pathlib import Path
 import shutil

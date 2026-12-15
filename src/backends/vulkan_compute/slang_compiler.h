@@ -29,7 +29,8 @@ private:
     mutable uint32_t rounding_independence_{};
 
     slang::ISession *session_for(ShaderExecutionMode mode) const noexcept;
-    slang::ISession *create_session(ShaderExecutionMode mode) const noexcept;
+    slang::ISession *create_session(ShaderExecutionMode mode, const Function *first = nullptr,
+                                    const Function *second = nullptr) const noexcept;
 
 public:
     explicit SlangShaderCompiler(VulkanComputeDevice *device) noexcept;
@@ -37,6 +38,11 @@ public:
 
     [[nodiscard]] VkShaderProgram compile_program(const Function &function, uint3 workgroup_size,
                                                   const ShaderCompilationContext &context) const noexcept;
+
+    // Compile the vertex/fragment pair the Ocarina raster code generator emits.
+    // The returned program holds one module per stage in that order.
+    [[nodiscard]] VkShaderProgram compile_raster_program(const Function &vertex, const Function &fragment,
+                                                         const ShaderCompilationContext &context) const noexcept;
 };
 
 }// namespace ocarina

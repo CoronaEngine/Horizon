@@ -4,6 +4,7 @@
 #include "vk_command_visitor.h"
 #include "vk_compute_device.h"
 #include "vk_shader.h"
+#include "vk_raster_pipeline.h"
 #include "vk_stream.h"
 #include "vk_mesh.h"
 #include "vk_accel.h"
@@ -393,9 +394,17 @@ void VkComputeCommandVisitor::visit(const ShaderDispatchCommand *cmd) noexcept {
         return;
     }
     record([&](VkCommandBuffer cb) {
-        shader->dispatch(cb, dim, const_cast<ShaderDispatchCommand *>(cmd)->argument_data());
+        auto *command = const_cast<ShaderDispatchCommand *>(cmd);
+        shader->dispatch(cb, dim, command->argument_data(), 0, true, VK_NULL_HANDLE, 0u, command->uniforms());
         shader->dispatch_barrier(cb);
     });
+}
+
+void VkComputeCommandVisitor::visit(const RasterDrawCommand *cmd) noexcept {
+    auto *pipeline = reinterpret_cast<RasterPipeline::Impl *>(cmd->pipeline());
+    if (!pipeline || cmd->index_count() == 0u) return;
+    pipeline->launch(stream_ ? reinterpret_cast<handle_ty>(stream_) : 0u,
+                     const_cast<RasterDrawCommand *>(cmd));
 }
 
 void VkComputeCommandVisitor::visit(const HostFunctionCommand *cmd) noexcept {

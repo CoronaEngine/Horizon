@@ -28,6 +28,13 @@ Texture2D::Texture2D(Device::Impl *device, uint2 res,
               device->create_texture2d(res, pixel_storage,
                                        detail::compute_mip_level_num(make_uint3(res, 1), level_num), desc)) {}
 
+Texture2D::Texture2D(Device::Impl *device, uint2 res,
+                     PixelStorage pixel_storage, uint level_num,
+                     TextureUsageFlags usage, const string &desc)
+    : Texture(device, Tag::TEXTURE2D,
+              device->create_texture2d(res, pixel_storage,
+                                       detail::compute_mip_level_num(make_uint3(res, 1), level_num), desc, usage)) {}
+
 Texture2D::Texture2D(Device::Impl *device, Image *image_resource, const TextureViewCreation &texture_view)
     : Texture(device, Tag::TEXTURE2D,
               device->create_texture2d(image_resource, texture_view)) {}

@@ -125,6 +125,34 @@ ocarina_add_test(test-slang-conversions GPU CATEGORY codegen SOURCES codegen/tes
 target_link_libraries(test-codegen-slang-conversions PRIVATE slang::slang)
 ocarina_add_test(test-slang-alias-diagnostics GPU CATEGORY codegen SOURCES codegen/test_slang_alias_diagnostics.cpp)
 target_link_libraries(test-codegen-slang-alias-diagnostics PRIVATE slang::slang)
+ocarina_add_test(test-raster-dsl CATEGORY codegen SOURCES
+    codegen/test_raster_dsl.cpp
+    ../backends/vulkan_compute/ast_to_slang_source.cpp)
+target_link_libraries(test-codegen-raster-dsl PRIVATE ocarina-generator
+    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+# Compute/raytracing entries bind external Vars as uniforms too (set 2), so the
+# uniform model is the same for every stage.
+ocarina_add_test(test-compute-uniforms CATEGORY codegen SOURCES
+    codegen/test_compute_uniforms.cpp
+    ../backends/vulkan_compute/ast_to_slang_source.cpp)
+target_link_libraries(test-codegen-compute-uniforms PRIVATE ocarina-generator
+    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+ocarina_add_test(test-raster-pipeline CATEGORY codegen SOURCES
+    codegen/test_raster_pipeline.cpp
+    ../backends/vulkan_compute/ast_to_slang_source.cpp)
+target_link_libraries(test-codegen-raster-pipeline PRIVATE ocarina-generator ocarina-rhi
+    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+helicon_install_runtime_deps(test-codegen-raster-pipeline)
+ocarina_add_test(test-external-shader CATEGORY codegen SOURCES
+    codegen/test_external_shader.cpp
+    ../backends/vulkan_compute/ast_to_slang_source.cpp)
+target_link_libraries(test-codegen-external-shader PRIVATE ocarina-generator
+    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+# The generated header exercises the build-time reflection path end to end.
+ocarina_shader_library(test-codegen-external-shader
+    OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/external_shader_headers"
+    BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/codegen"
+    FILES shaders/test_library.hlsl)
 if(TEST ocarina.test-codegen-slang-alias-diagnostics.vulkan-compute)
     # Exercise backend and Slang builtin discovery from outside the executable directory.
     set_tests_properties(ocarina.test-codegen-slang-alias-diagnostics.vulkan-compute PROPERTIES

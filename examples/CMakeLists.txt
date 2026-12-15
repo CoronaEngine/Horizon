@@ -6,16 +6,22 @@ add_executable(HorizonExamples
     Baseline/Slang/example_baseline_slang.cpp
     Baseline/Mesh/example_baseline_mesh.cpp
     Baseline/Ocarina/example_baseline_ocarina.cpp
+    Baseline/Raster/BaselineRaster.h
+    Baseline/Raster/example_baseline_raster.cpp
     Disney/EDSL/example_disney_edsl.cpp
     Disney/Slang/DisneySlang.h
     Disney/Slang/example_disney_slang.cpp
     Disney/Mesh/example_disney_mesh.cpp
     Disney/Ocarina/example_disney_ocarina.cpp
+    Disney/Raster/DisneyRaster.h
+    Disney/Raster/example_disney_raster.cpp
     DrawStress/EDSL/example_drawstress_edsl.cpp
     DrawStress/Slang/DrawStressSlang.h
     DrawStress/Slang/example_drawstress_slang.cpp
     DrawStress/Mesh/example_drawstress_mesh.cpp
     DrawStress/Ocarina/example_drawstress_ocarina.cpp
+    DrawStress/Raster/DrawStressRaster.h
+    DrawStress/Raster/example_drawstress_raster.cpp
     Baseline/RayTrace/example_baseline_raytrace.cpp
     Disney/RayTrace/example_disney_raytrace.cpp
     DrawStress/RayTrace/example_drawstress_raytrace.cpp
@@ -43,8 +49,34 @@ set_property(SOURCE Baseline/Tutorial/28_model_loading.cpp APPEND PROPERTY
 set_target_properties(HorizonExamples PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 target_include_directories(HorizonExamples PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(HorizonExamples PRIVATE
-    Horizon ocarina-native horizon::ktm horizon::glm horizon::glfw horizon::stb horizon::tinyobjloader)
+    Horizon ocarina-native horizon::ktm horizon::glm horizon::sdl horizon::stb horizon::tinyobjloader)
 helicon_install_runtime_deps(HorizonExamples)
+
+if(HORIZON_BUILD_OCARINA)
+    # Renders through the Ocarina RHI (src/rhi) and presents the result the same
+    # way the Baseline Ocarina example does.
+    add_executable(OcarinaRasterizationExample
+        OcarinaRasterization/example_ocarina_rasterization.cpp)
+    target_include_directories(OcarinaRasterizationExample PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(OcarinaRasterizationExample PRIVATE
+        Horizon
+        ocarina-native
+        horizon::glfw
+        horizon::vulkan_headers
+        vulkan-memory-allocator::vulkan-memory-allocator)
+    # Reflect the external shader files into typed C++ proxies at build time.
+    ocarina_shader_library(OcarinaRasterizationExample
+        OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/ocarina_shader_library"
+        BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/OcarinaRasterization"
+        FILES
+            shaders/face_tint.glsl
+            shaders/lighting.hlsl
+            shaders/pattern.slang)
+    set_target_properties(OcarinaRasterizationExample PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    helicon_install_runtime_deps(OcarinaRasterizationExample)
+endif()
+
 helicon_compile_shaders(HorizonExamples
     RASTER_PAIRS
     Baseline/Slang/baseline.pipeline.hpp Baseline/Slang/baseline_vert.slang Baseline/Slang/baseline_frag.slang
