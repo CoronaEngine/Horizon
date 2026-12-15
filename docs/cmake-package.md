@@ -19,8 +19,10 @@ cmake --install build/engine/relwithdebinfo `
 ```
 
 `HORIZON_INSTALL_PACKAGE` 在 Horizon 作为顶层项目时默认开启，在作为子项目嵌入时默认关闭。
-也可以从 `examples-*` 构建安装；此时 `horizon-logging` 是共享库，运行时辅助函数会把它的
-DLL 一并复制到消费方可执行文件旁边。
+要生成 CoronaEngine 使用的完整包，请同时开启 `HORIZON_BUILD_OCARINA=ON` 和
+`HORIZON_BUILD_TOOLS=ON`；`HorizonPackageArtifacts` 目标会一次构建全部导出产物
+（`Horizon`、`Helicon`、`horizon-logging`、Ocarina 共享库/后端模块、hotfix 辅助库和
+`ShaderCompileScripts`）。`examples-*` / `engine-*` 的完整安装也可以使用。
 
 ## 消费
 
@@ -48,6 +50,12 @@ Vulkan 驱动/加载器仍由运行环境提供，和普通 Vulkan 程序一致�
   `Horizon::Horizon` 即可。
 - `Horizon::logging`：`horizon/core/logging.h` 对应的日志库；由 `Horizon::Horizon`
   自动传播，通常不需要直接链接。
+- 开启 Ocarina 时还会导出 `Horizon::ocarina`、`Horizon::ocarina-native`、
+  `Horizon::ocarina-core` 等 Ocarina 组件，以及
+  `Horizon::ocarina-backend-vulkan-compute` 后端模块。
+- hotfix 辅助目标以 `Horizon::hotfix-*` 导出；包同时携带
+  `share/horizon/hotfix` 下的 manifest 和构建热更新模块所需的实现源码，
+  消费方无需读取 Horizon 源码目录。
 
 内部第三方依赖只以 `Horizon::vendor::*` 命名空间存在，例如：
 
@@ -76,14 +84,15 @@ Vulkan 驱动/加载器仍由运行环境提供，和普通 Vulkan 程序一致�
 
 这是方案三的第一阶段：
 
-- `Horizon::Horizon`、`Horizon::Helicon`、`Horizon::logging` 已可独立导出和消费；
-  Ocarina 共享库和 hotfix 目标暂未纳入导出集合。
+- `Horizon::Horizon`、`Horizon::Helicon`、`Horizon::logging` 以及 Ocarina / hotfix
+  组件均已导出；工具目标 `ShaderCompileScripts` 在开启 `HORIZON_BUILD_TOOLS` 时安装，
+  包配置会自动加载 `HeliconShaderCompile.cmake` 并提供 `helicon_compile_shaders`。
 - 公共头文件目前仍包含 `ktm`、`pfr`、Slang、SPIRV-Tools 头文件，因此包仍携带这些头文件；
   若要在同一编译目标中同时使用另一个版本的 `ktm` 等，需要后续把第三方类型从公共 API
   中隐藏（PIMPL/不透明接口）或进一步重写 include 命名空间。
 - 当前一次安装只包含构建时选择的配置（例如 `RelWithDebInfo`），消费方的构建配置需与其
   CRT/迭代器调试设置一致（`Release`/`RelWithDebInfo` 可共用 `/MD`，`Debug` 使用 `/MDd`）；
   需要多配置分发时请分别安装到独立前缀或后续扩展多配置安装。
-- Windows 包默认不构建/打包 `vulkan-1.dll`，使用系统 Vulkan 运行时；如确实需要随包携带，
-  可在后续阶段增加可选 loader 安装项。
+- 开启 Ocarina 时 Windows 包会随附构建出的 `vulkan-1.dll`；仅 engine 的包使用系统
+  Vulkan 运行时。运行时辅助函数会把包 `bin` 中的 DLL 复制到消费方可执行文件旁边。
 - 第三方依赖在本包内编译为私有静态库/共享 SDK，不依赖父工程的 `third_party` 子模块或缓存。
