@@ -1096,7 +1096,9 @@ correct 后再分析，否则 callable 的捕获和参数结构可能尚未展�
   当前变体句柄写入命令；真正执行的是选定 SPIR-V，shader 内没有动态条件分支。
   变体使用同一 Function 和 layout，因此 ABI 不随条件改变。
 - 限制：native ray tracing pipeline（多个 shader stage）不支持 branch pruning，
-  会明确报错；Compute、ComputeRayQuery 和 raster vertex/fragment 支持。
+  会明确报错；Compute、ComputeRayQuery、ComputeSoftwareTrace 和 raster
+  vertex/fragment 支持。software trace 的 pruned 模块带 `OC_SOFTWARE_TRACE=1`
+  和 TinyBVH builtins，cache key 也包含对应 builtin 源码。
 - detector 生命周期：detector 随 stage 保存；宿主 lambda 由
   `Function::host_owner_` 持有。宿主变量本身（`[&]` 引用的对象）仍需在
   shader/pipeline 使用期间存活，这一点与 Helicon 保留 shader lambda 一致。
@@ -1109,7 +1111,8 @@ Ocarina 仍然用 `Function::Tag` 的 `KERNEL`/`CALLABLE` 加 `set_raytracing()`
 区分 ray kernel；光栅入口不靠新的 tag，而是由 `position()`/`target()`、
 kernel 输入参数以及 raster pipeline API 表达，`AstToSlangSource` 会为 raster
 pair 分别生成 vertex/fragment 源码。本次 branch pruning 已覆盖 compute、
-ComputeRayQuery 和 raster vertex/fragment；native ray tracing pipeline 仍被拒绝。
+ComputeRayQuery、ComputeSoftwareTrace 和 raster vertex/fragment；native ray
+tracing pipeline 仍被拒绝。
 
 - 光栅分支没有搬运 Helicon 的 `ShaderStage`/input-output 分区/
   `EmbeddedShaderStructure`；`position()`/`target()` 是 Ocarina 的

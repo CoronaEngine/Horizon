@@ -1017,7 +1017,7 @@ handle_ty VulkanComputeDevice::create_shader(const Function &function, ShaderCom
     if (AstToSlangSource::has_host_branches(function)) {
         OC_ERROR_IF(selected.execution_mode == ShaderExecutionMode::RayTracingPipeline,
                     "Branch pruning is not supported with the native ray tracing pipeline; "
-                    "use Compute or ComputeRayQuery for shader '", description, "'");
+                    "use Compute, ComputeRayQuery, or ComputeSoftwareTrace for shader '", description, "'");
         auto stage = compiler_->compile_pruned_stage(function, wg, context);
         auto *shader = new VkPrunedComputeShader(this, function, ocarina::move(stage),
                                                  description, wg, selected.execution_mode);

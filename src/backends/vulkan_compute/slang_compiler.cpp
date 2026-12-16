@@ -813,8 +813,10 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
     std::lock_guard lock(*compile_mutex_);
     const auto mode = raster ? ShaderExecutionMode::Compute : context.execution_mode;
     OC_ERROR_IF(mode == ShaderExecutionMode::RayTracingPipeline,
-                "Branch pruning is not supported with the native ray tracing pipeline; use compute or ray queries");
+                "Branch pruning is not supported with the native ray tracing pipeline; "
+                "use Compute, ComputeRayQuery, or ComputeSoftwareTrace");
     const bool query = mode == ShaderExecutionMode::ComputeRayQuery;
+    const bool software = mode == ShaderExecutionMode::ComputeSoftwareTrace;
     OC_ERROR_IF(query && !device_->has_ray_query(), "Slang ray query unavailable on device");
     const VkShaderStageFlagBits stage_flag = raster
         ? (vertex_stage ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT)
@@ -852,8 +854,9 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
 
     const string defines = ocarina::format(
         "#define OC_RAY_QUERY {}\n#define OC_RAY_PIPELINE 0\n#define OC_PRIMITIVE_CULLING 0\n"
+        "#define OC_SOFTWARE_TRACE {}\n"
         "#define OC_WORKGROUP_X {}\n#define OC_WORKGROUP_Y {}\n#define OC_WORKGROUP_Z {}\n",
-        int(query), workgroup_size.x, workgroup_size.y, workgroup_size.z) +
+        int(query), int(software), workgroup_size.x, workgroup_size.y, workgroup_size.z) +
         (use_native_float32_fma ? "#define OC_NATIVE_FLOAT32_FMA 1\n" : "");
     const string header_source = defines +
         "#include \"slang_device_resource.slang\"\n#include \"slang_device_math.slang\"\n" +
@@ -871,11 +874,13 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
                       slang_source_cache_version,
                       RHIContext::read_file(builtin_dir / "slang_device_math.slang"),
                       RHIContext::read_file(builtin_dir / "slang_device_resource.slang"),
+                      RHIContext::read_file(builtin_dir / "slang_software_bvh.slang"),
+                      RHIContext::read_file(builtin_dir / "tinybvh_cwbvh.slang"),
                       string_view(global_session_->getBuildTagString()),
                       string_view("spirv_1_5-precise-triangle-payload-v1"),
                       preserve_float32_, preserve_float16_, emitted.requires_half_rte,
                       rte_widths_, rounding_independence_, workgroup_size.x, workgroup_size.y, workgroup_size.z,
-                      int(query), int(use_native_float32_fma), int(stage_flag));
+                      int(query), int(software), int(use_native_float32_fma), int(stage_flag));
     for (size_t index = 0u; index < emitted.branches.size(); ++index) {
         key = hash64(key, true_sources[index], false_sources[index]);
     }

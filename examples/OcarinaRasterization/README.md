@@ -148,7 +148,7 @@ Branch-pruning details and limits:
 - the Slang SPIR-V cache uses `ocarina_pruned_*_<basekey>_<condition bits>.spv`,
   with a `.slang` file containing all modules for inspection;
 - native ray-tracing pipelines are not supported with branch pruning; compute,
-  ray-query compute and raster vertex/fragment stages are.
+  ray-query compute, software-trace compute and raster vertex/fragment stages are.
 
 See the branch-pruning codegen/compiler in
 `src/backends/vulkan_compute/ast_to_slang_source.cpp` and
