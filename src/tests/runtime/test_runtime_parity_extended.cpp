@@ -2,126 +2,100 @@
 #include "tests/runtime/trace_scene_oracle.h"
 #include "dsl/dsl.h"
 #include "math/geometry.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
-
-#include <atomic>
-#include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdlib>
 #include <iostream>
-#include <mutex>
 #include <string_view>
-#include <thread>
 
 using namespace ocarina;
 
 namespace {
 using namespace ocarina::test;
 
-struct DelayedGate {
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool entered{}, released{};
-    std::atomic<bool> expired{};
-
-    void wait() {
-        std::unique_lock lock(mutex);
-        entered = true;
-        changed.notify_all();
-        if (!changed.wait_for(lock, std::chrono::seconds(10), [&] { return released; })) expired = true;
-    }
-    void release_when_entered() {
-        std::unique_lock lock(mutex);
-        if (!changed.wait_for(lock, std::chrono::seconds(10), [&] { return entered; })) expired = true;
-        lock.unlock();
-        // Do not require pageable DSL uploads/commit to be nonblocking.
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        lock.lock();
-        released = true;
-        lock.unlock();
-        changed.notify_all();
-    }
-};
-
-void test_ray_scene_and_clear(Device &device) {
+void test_ray_scene_and_clear(bool software) {
     Scene scene;
     const auto dim = make_uint3(16u, 11u, 2u);
     const auto rays = make_test_rays(dim);
-    auto vertices = device.create_buffer<float3>(scene.vertices.size());
-    auto triangles = device.create_buffer<Triangle>(scene.triangles.size());
-    auto ray_buffer = device.create_buffer<Ray>(rays.size());
-    auto hit_buffer = device.create_buffer<TriangleHit>(rays.size());
-    auto metadata_buffer = device.create_buffer<uint4>(rays.size() * 2u);
-    auto stream = device.create_stream();
-    stream << vertices.upload(scene.vertices.data()) << triangles.upload(scene.triangles.data())
-           << ray_buffer.upload(rays.data()) << synchronize() << commit();
-    auto accel = device.create_accel(FAST_UPDATE);
-    for (const auto &transform : scene.transforms) {
-        auto mesh = device.create_mesh(vertices.view(), triangles.view(), FAST_TRACE, DISABLE_ANYHIT);
-        stream << mesh.build_bvh() << commit();
-        accel.add_instance(ocarina::move(mesh), transform);
+    HardwareBuffer ray_buffer(rays, storage);
+    HardwareBuffer hit_buffer(static_cast<uint>(rays.size()), sizeof(TriangleHit), storage);
+    HardwareBuffer metadata_buffer(static_cast<uint>(rays.size() * 2u), sizeof(uint4), storage);
+    HardwareExecutor gpu;
+    NativeAS mesh, tlas;
+    Accel accel;
+    if (software) {
+        const auto geometry = build_software_mesh(scene.vertices, scene.triangles);
+        const auto layout = software_scene(geometry, scene.transforms);
+        accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
+                      std::array{HardwareBuffer(geometry.bytes, storage)}};
+    } else {
+        gpu << mesh.build(HardwareBuffer(scene.vertices, storage), HardwareBuffer(scene.triangles, storage),
+                          triangle_range(scene.vertices.size(), scene.triangles.size()));
+        gpu << tlas.build(instances(mesh, scene.transforms), true);
+        accel = Accel{tlas};
     }
-    stream << accel.build_bvh() << synchronize() << commit();
 
-    Kernel kernel = [&accel](BufferVar<Ray> input, BufferVar<TriangleHit> hits, BufferVar<uint4> metadata) {
+    Kernel kernel = [](Var<Accel> accel, BufferVar<Ray> input, BufferVar<TriangleHit> hits, BufferVar<uint4> metadata) {
         Uint i = dispatch_id();
         Var<Ray> ray = input.read(i);
         hits.write(i, accel.trace_closest(ray));
         metadata.write(2u * i, make_uint4(dispatch_idx(), i));
         metadata.write(2u * i + 1u, make_uint4(dispatch_dim(), cast<uint>(accel.trace_occlusion(ray))));
     };
-    // ray tracing raygen ignores the configured compute grid. Vulkan ray queries must
+    // ray tracing raygen ignores the configured compute grid. Ray queries must
     // still cover every requested pixel, including partial groups in 3D.
     kernel.function()->configure(make_uint3(1u), make_uint3(4u, 3u, 2u));
-    auto shader = device.compile(kernel, "runtime-parity-transformed-ray-scene");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "runtime-parity-transformed-ray-scene");
     vector<TriangleHit> hits(rays.size());
     vector<uint4> metadata(rays.size() * 2u);
-    auto render = [&] {
-        stream << metadata_buffer.byte_set(0xcdu)
-               << shader(ray_buffer, hit_buffer, metadata_buffer).dispatch(dim)
-               << hit_buffer.download(hits.data()) << metadata_buffer.download(metadata.data())
-               << synchronize() << commit();
-        validate_scene(scene, dim, rays, hits, metadata);
+    HardwareBuffer hit_sentinel(vector<unsigned char>(hits.size() * sizeof(TriangleHit), 0xcd), storage);
+    HardwareBuffer metadata_sentinel(vector<uint4>(metadata.size(), make_uint4(0xcdcdcdcdu)), storage);
+    auto run = [&](const auto &pipeline) {
+        for (uint pass = 0; pass < 4; ++pass) {
+            if (pass == 1) {
+                scene.transforms[1][3].x -= 1.4f;
+                scene.transforms[1][3].z += .6f;
+                scene.transforms[2][0].x = -.6f;
+                if (software) {
+                    const auto geometry = build_software_mesh(scene.vertices, scene.triangles);
+                    const auto layout = software_scene(geometry, scene.transforms);
+                    accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
+                                  std::array{HardwareBuffer(geometry.bytes, storage)}};
+                } else {
+                    gpu << tlas.update(instances(mesh, scene.transforms), tlas);
+                    accel = Accel{tlas};
+                }
+            }
+            gpu << hit_sentinel.copyTo(hit_buffer) << metadata_sentinel.copyTo(metadata_buffer);
+            {
+                const auto args = shader.encode(dim, accel, ray_buffer, hit_buffer, metadata_buffer);
+                for (const auto &part : args.parts)
+                    gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                             args.arguments, args.address_offset, args.pointers);
+            }
+            if (pass == 2) {
+                // Drop host references before submission. The queued dispatch must
+                // keep the refitted scene alive, and the next pass must see no scene.
+                accel = {};
+                tlas = {};
+                mesh = {};
+            }
+            gpu.commit().wait();
+            require(hit_buffer.copyToData(hits), "failed to read hit_buffer");
+            require(metadata_buffer.copyToData(metadata), "failed to read metadata_buffer");
+            if (pass < 3) {
+                validate_scene(scene, dim, rays, hits, metadata);
+            } else {
+                for (size_t i = 0; i < rays.size(); ++i)
+                    require(has_miss_payload(hits[i]) && metadata[2 * i + 1].w == 0, "empty scene returned a hit");
+            }
+        }
     };
-    render();
-    scene.transforms[1][3].x -= 1.4f;
-    scene.transforms[1][3].z += .6f;
-    scene.transforms[2][0].x = -.6f;
-    for (uint i = 0u; i < scene.transforms.size(); ++i) accel.set_transform(i, scene.transforms[i]);
-    stream << accel.update_bvh() << synchronize() << commit();
-    require(accel.last_build_action() == Accel::BuildAction::UPDATE, "transform-only ray scene update must refit");
-    render();
-
-    // The clear test must observe this dispatch's writes, never results left by
-    // the preceding refit render or a download that did not run.
-    stream << hit_buffer.byte_set(0xcdu) << metadata_buffer.byte_set(0xcdu)
-           << synchronize() << commit();
-    for (auto &hit : hits) {
-        hit.inst_id = 0xcdcdcdcdu;
-        hit.prim_id = 0xcdcdcdcdu;
-        hit.bary = make_float2(-1234.5f);
-    }
-    for (auto &value : metadata) value = make_uint4(0xcdcdcdcdu);
-
-    DelayedGate gate;
-    std::thread releaser([&] { gate.release_when_entered(); });
-    stream << [&] { gate.wait(); }
-           << shader(ray_buffer, hit_buffer, metadata_buffer).dispatch(dim)
-           << hit_buffer.download(hits.data()) << metadata_buffer.download(metadata.data()) << commit();
-    // The resource remains a valid Accel object, but its internal AS storage is
-    // cleared while committed work still refers to its previous handle.
-    accel.clear();
-    releaser.join();
-    stream << synchronize() << commit();
-    require(!gate.expired.load(), "clear of an in-flight acceleration structure deadlocked");
-    require(accel.mesh_num() == 0u && accel.handle() == 0u && accel.last_build_action() == Accel::BuildAction::NONE,
-            "cleared acceleration structure retained state");
-    validate_scene(scene, dim, rays, hits, metadata);
+    const auto &variant = shader.variant();
+    if (shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline) run(RayTracePipeline<>(variant.rays));
+    else run(ComputePipeline<>(variant.compute));
 }
 
-void test_accept_all_triangle_queries(Device &device) {
+void test_accept_all_triangle_queries(bool software) {
     // Six overlapping depth layers force nearest selection rather than merely
     // accepting the first encountered triangle. Two BLASes are non-opaque;
     // current public tracing commits every non-opaque triangle unconditionally.
@@ -150,34 +124,52 @@ void test_accept_all_triangle_queries(Device &device) {
     append(make_float3(0.f), make_float3(0.f, 0.f, 2.f), .001f, .99f);
     append(make_float3(0.f), make_float3(0.f, 0.f, 2.f), .001f, 1.01f);
 
-    auto vertices = device.create_buffer<float3>(scene.vertices.size());
-    auto triangles = device.create_buffer<Triangle>(scene.triangles.size());
-    auto inputs = device.create_buffer<Ray>(rays.size());
-    auto output = device.create_buffer<TriangleHit>(rays.size());
-    auto visibility = device.create_buffer<uint>(rays.size());
-    auto stream = device.create_stream();
-    stream << vertices.upload(scene.vertices.data()) << triangles.upload(scene.triangles.data())
-           << inputs.upload(rays.data()) << synchronize() << commit();
-    auto accel = device.create_accel(FAST_TRACE);
-    const array<AccelGeomTag, 3> tags{DISABLE_ANYHIT, NONE, SINGLE_ANYHIT_CALL};
-    for (uint i = 0u; i < scene.transforms.size(); ++i) {
-        auto mesh = device.create_mesh(vertices.view(), triangles.view(), FAST_TRACE, tags[i]);
-        stream << mesh.build_bvh() << commit();
-        accel.add_instance(ocarina::move(mesh), scene.transforms[i]);
+    HardwareBuffer inputs(rays, storage);
+    HardwareBuffer output(static_cast<uint>(rays.size()), sizeof(TriangleHit), storage);
+    HardwareBuffer visibility(vector<uint>(rays.size(), 0xcdcdcdcdu), storage);
+    HardwareExecutor gpu;
+    Accel accel;
+    if (software) {
+        const auto geometry = build_software_mesh(scene.vertices, scene.triangles);
+        const auto layout = software_scene(geometry, scene.transforms);
+        accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
+                      std::array{HardwareBuffer(geometry.bytes, storage)}};
+    } else {
+        HardwareBuffer vertices(scene.vertices, storage), triangles(scene.triangles, storage);
+        NativeAS mesh, tlas;
+        std::vector<NativeTrace::Instance> items;
+        for (uint i = 0; i < scene.transforms.size(); ++i) {
+            auto range = triangle_range(scene.vertices.size(), scene.triangles.size());
+            range.opaque = i == 0;
+            range.noDuplicateAnyHit = i == 2;
+            gpu << mesh.build(vertices, triangles, range);
+            items.push_back({mesh, bridge::as_ktm(scene.transforms[i]), i});
+        }
+        gpu << tlas.build(items);
+        accel = Accel{tlas};
     }
-    stream << accel.build_bvh() << synchronize() << commit();
     Kernel query = [&accel](BufferVar<Ray> input, BufferVar<TriangleHit> hits, BufferVar<uint> visible) {
         Uint i = dispatch_id();
         Var<Ray> ray = input.read(i);
         hits.write(i, accel.trace_closest(ray));
         visible.write(i, cast<uint>(accel.trace_occlusion(ray)));
     };
-    auto shader = device.compile(query, "runtime-parity-accept-all-triangle-queries");
+    auto shader = compile_kernel(query, ComputePipeline<>::capabilities(), "runtime-parity-accept-all-triangle-queries");
     vector<TriangleHit> hits(rays.size());
     vector<uint> visible(rays.size());
-    stream << output.byte_set(0xcdu) << visibility.byte_set(0xcdu)
-           << shader(inputs, output, visibility).dispatch(uint(rays.size()))
-           << output.download(hits.data()) << visibility.download(visible.data()) << synchronize() << commit();
+    gpu << HardwareBuffer(vector<unsigned char>(hits.size() * sizeof(TriangleHit), 0xcd), storage).copyTo(output);
+    auto run = [&](const auto &pipeline) {
+        const auto args = shader.encode(uint(rays.size()), inputs, output, visibility);
+        for (const auto &part : args.parts)
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
+    };
+    const auto &variant = shader.variant();
+    if (shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline) run(RayTracePipeline<>(variant.rays));
+    else run(ComputePipeline<>(variant.compute));
+    gpu.commit().wait();
+    require(output.copyToData(hits), "failed to read output");
+    require(visibility.copyToData(visible), "failed to read visibility");
     array<bool, 6> seen{};
     uint miss_count = 0u;
     for (uint i = 0u; i < rays.size(); ++i) {
@@ -197,33 +189,39 @@ void test_accept_all_triangle_queries(Device &device) {
     require(miss_count >= 4u, "accept-all fixture needs bounded and geometric misses");
 }
 
-void test_async_compile_and_stream_destruction(Device &device) {
+void test_async_compile_and_submission() {
     constexpr uint count = 37u;
-    auto intermediate = device.create_buffer<uint>(count);
-    auto output = device.create_buffer<uint>(count);
+    HardwareBuffer intermediate(count, sizeof(uint), storage);
+    HardwareBuffer output(count, sizeof(uint), storage);
     Kernel first_kernel = [](BufferVar<uint> out, Uint seed) { out.write(dispatch_id(), seed + dispatch_id() * 17u); };
     Kernel second_kernel = [](BufferVar<uint> in, BufferVar<uint> out, Uint mask) {
         Uint i = dispatch_id();
         out.write(i, in.read(i) ^ mask);
     };
-    auto first_future = device.async_compile(ocarina::move(first_kernel), "runtime-parity-async-first");
-    auto second_future = device.async_compile(ocarina::move(second_kernel), "runtime-parity-async-second");
+    const auto caps = ::ComputePipeline<>::capabilities();
+    auto first_future = async_compile_kernel(ocarina::move(first_kernel), caps, "runtime-parity-async-first");
+    auto second_future = async_compile_kernel(ocarina::move(second_kernel), caps, "runtime-parity-async-second");
     const auto &first = first_future.get();
     const auto &second = second_future.get();
+    ::ComputePipeline<> write(first.variant().compute), consume(second.variant().compute);
     array<uint, count> values{};
-    std::atomic<uint> callbacks{};
     for (uint round = 0u; round < 3u; ++round) {
-        {
-            auto stream = device.create_stream();
-            stream << first(intermediate, 301u + round).dispatch(count) << commit();
-            stream << second(intermediate, output, 0x9a5100ffu + round).dispatch(count)
-                   << output.download(values.data()) << [&] { ++callbacks; } << commit();
-            // Stream destruction is the only completion boundary here.
-        }
-        require(callbacks.load() == round + 1u, "stream destruction did not drain committed host callbacks");
+        HardwareExecutor producer, consumer;
+        const auto a = first.encode(count, intermediate, 301u + round);
+        for (const auto &part : a.parts)
+            producer << write.dispatch(part.groups, part.push, a.bindings, a.uniform,
+                                       a.arguments, a.address_offset, a.pointers);
+        producer.commit();
+        consumer.wait(&producer);
+        const auto b = second.encode(count, intermediate, output, 0x9a5100ffu + round);
+        for (const auto &part : b.parts)
+            consumer << consume.dispatch(part.groups, part.push, b.bindings, b.uniform,
+                                         b.arguments, b.address_offset, b.pointers);
+        consumer.commit().wait();
+        require(output.copyToData(values), "failed to read output");
         for (uint i = 0u; i < count; ++i)
             require(values[i] == ((301u + round + i * 17u) ^ (0x9a5100ffu + round)),
-                    "asynchronously compiled shaders or stream destruction lost submitted work");
+                    "asynchronously compiled shaders or executor dependency lost submitted work");
     }
 }
 }
@@ -233,16 +231,15 @@ int main(int argc, char **argv) {
                               ? std::string_view(argv[2]) : std::string_view{};
     require(argc == 1 || selected == "compute" || selected == "ray-tracing",
             "usage: test-runtime-parity-extended [--case compute|ray-tracing]");
-    auto device = create_test_device();
     if (selected != "compute") {
-        if (skip_without_feature(device.supports_raytracing(), "ray tracing")) {
+        const auto caps = trace_capabilities(::ComputePipeline<>::capabilities());
+        if (skip_without_feature(has_tracing(caps), "ray tracing")) {
             if (selected == "ray-tracing") return 77;
         } else {
-            device.init_rtx();
-            test_ray_scene_and_clear(device);
-            test_accept_all_triangle_queries(device);
+            test_ray_scene_and_clear(caps.software);
+            test_accept_all_triangle_queries(caps.software);
         }
     }
-    if (selected != "ray-tracing") test_async_compile_and_stream_destruction(device);
+    if (selected != "ray-tracing") test_async_compile_and_submission();
     std::cout << "extended runtime parity checks passed" << std::endl;
 }

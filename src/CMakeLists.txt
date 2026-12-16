@@ -32,7 +32,6 @@ if(HORIZON_BUILD_ENGINE)
         PUBLIC
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/horizon/src>
         PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
     )
@@ -41,15 +40,16 @@ if(HORIZON_BUILD_ENGINE)
         $<BUILD_INTERFACE:horizon-logging>
         $<BUILD_INTERFACE:Helicon>
         $<BUILD_INTERFACE:quill::quill>
-        $<BUILD_INTERFACE:horizon::volk>
-        $<BUILD_INTERFACE:horizon::vulkan_headers>
-        $<BUILD_INTERFACE:horizon::vma>
         $<INSTALL_INTERFACE:Horizon::logging>
         $<INSTALL_INTERFACE:Horizon::Helicon>
         $<INSTALL_INTERFACE:Horizon::vendor::quill>
+        PRIVATE
+        # The static library needs volk at final link, but its consumers
+        # compile against Horizon.h without Vulkan or allocator headers.
+        $<BUILD_INTERFACE:horizon::volk>
+        $<BUILD_INTERFACE:horizon::vulkan_headers>
+        $<BUILD_INTERFACE:horizon::vma>
         $<INSTALL_INTERFACE:Horizon::vendor::volk>
-        $<INSTALL_INTERFACE:Horizon::vendor::vulkan-headers>
-        $<INSTALL_INTERFACE:Horizon::vendor::vma>
     )
     set_target_properties(Horizon PROPERTIES EXPORT_NAME Horizon)
 

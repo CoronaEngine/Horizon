@@ -24,6 +24,101 @@ template<class CS>
 ComputePipeline<CS>::ComputePipeline() = default;
 
 template<class CS>
+void ComputePipeline<CS>::Capabilities::validateRayDispatch(ktm::uvec3 dims) const
+{
+    if (!dims.x || !dims.y || !dims.z) return;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (dims[i] > maxRayDimensions[i])
+            throw std::out_of_range("Ray dispatch dimension " + std::to_string(dims[i]) + " exceeds axis " +
+                                    std::to_string(i) + " limit " + std::to_string(maxRayDimensions[i]));
+    }
+    // Only two uint32_t factors are guaranteed to fit in a uint64_t.
+    if (uint64_t(dims.x) * dims.y > maxRayDispatchInvocationCount / dims.z)
+        throw std::out_of_range("Ray dispatch " + std::to_string(dims.x) + " x " + std::to_string(dims.y) +
+                                " x " + std::to_string(dims.z) + " exceeds maxRayDispatchInvocationCount " +
+                                std::to_string(maxRayDispatchInvocationCount));
+}
+
+template<class CS>
+auto ComputePipeline<CS>::capabilities() -> Capabilities
+{
+    const auto& device = getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils();
+    const auto& limits = device.supportedProperties.properties.limits;
+    const auto& features = device.featuresChain;
+    const auto& fp = device.floatControls;
+    const auto& subgroup = device.subgroup;
+    const auto ops = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ? subgroup.supportedOperations : 0u;
+    Capabilities result;
+    for (unsigned i = 0; i < 3; ++i) {
+        result.maxGroupCount[i] = limits.maxComputeWorkGroupCount[i];
+        result.maxGroupSize[i] = limits.maxComputeWorkGroupSize[i];
+        result.maxRayDimensions[i] = static_cast<uint32_t>(
+            std::min<uint64_t>(UINT32_MAX, uint64_t(result.maxGroupSize[i]) * result.maxGroupCount[i]));
+    }
+    result.maxGroupInvocations = limits.maxComputeWorkGroupInvocations;
+    result.maxPushBytes = limits.maxPushConstantsSize;
+    result.maxUniformBytes = limits.maxUniformBufferRange;
+    result.subgroupSize = subgroup.subgroupSize;
+    result.subgroupBasic = (ops & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0;
+    result.subgroupArithmetic = (ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+    result.subgroupBallot = (ops & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
+    result.bufferDeviceAddress = features.supportsBufferAddress();
+    result.scalarBlockLayout = features.vulkan12().scalarBlockLayout;
+    result.shaderInt64 = features.core().shaderInt64;
+    result.shaderFloat64 = features.core().shaderFloat64;
+    result.shaderFloat16 = features.vulkan12().shaderFloat16;
+    result.shaderInt16 = features.core().shaderInt16;
+    result.shaderInt8 = features.vulkan12().shaderInt8;
+    result.storageBuffer8BitAccess = features.vulkan12().storageBuffer8BitAccess;
+    result.storageBuffer16BitAccess = features.vulkan11().storageBuffer16BitAccess;
+    result.shaderBufferInt64Atomics = features.vulkan12().shaderBufferInt64Atomics;
+    result.shaderSharedInt64Atomics = features.vulkan12().shaderSharedInt64Atomics;
+    result.shaderFmaFloat32 = device.shaderFmaFloat32;
+    result.denormPreserveFloat32 = fp.shaderDenormPreserveFloat32;
+    result.signedZeroInfNanPreserveFloat16 = fp.shaderSignedZeroInfNanPreserveFloat16;
+    result.signedZeroInfNanPreserveFloat32 = fp.shaderSignedZeroInfNanPreserveFloat32;
+    result.signedZeroInfNanPreserveFloat64 = fp.shaderSignedZeroInfNanPreserveFloat64;
+    result.roundingModeRTEFloat16 = fp.shaderRoundingModeRTEFloat16;
+    result.roundingModeRTEFloat32 = fp.shaderRoundingModeRTEFloat32;
+    result.roundingModeRTEFloat64 = fp.shaderRoundingModeRTEFloat64;
+    result.independentFloat32Rounding =
+        fp.roundingModeIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+    result.accelerationStructure = device.accelerationStructure;
+    result.rayQuery = device.rayQuery;
+    result.rayTracingPipeline = device.rayTrace;
+    result.maxRayDispatchInvocationCount = device.rayTracingPipelineProperties.maxRayDispatchInvocationCount;
+    return result;
+}
+
+template<class CS>
+ComputePipeline<CS>::ComputePipeline(RuntimeShader shader) : impl_(std::make_unique<Impl>())
+{
+    if (shader.spirv.size() < 5 || shader.spirv.front() != 0x07230203u || shader.entryPoint.empty() ||
+        shader.entryPoint.find('\0') != std::string::npos || shader.pushBytes % 4 != 0)
+        throw std::invalid_argument("Invalid runtime compute shader or push constant alignment");
+    const auto caps = capabilities();
+    if (shader.pushBytes > caps.maxPushBytes || shader.uniformBytes > caps.maxUniformBytes)
+        throw std::length_error("Runtime compute parameters exceed device limits");
+    impl_->backend = std::make_shared<ComputePipelineVulkan>(std::move(shader));
+}
+
+template<class CS>
+HardwareExecutor::Command ComputePipeline<CS>::dispatch(
+    ktm::uvec3 groups, std::span<const std::byte> push, std::span<const Binding> bindings,
+    std::span<const std::byte> uniform, std::span<const std::byte> arguments,
+    uint32_t argumentAddressOffset, std::span<const ArgumentPointer> pointers) const
+{
+    auto& backend = Impl::checked(impl_).backend;
+    if (!backend->runtime) throw std::logic_error("Explicit parameters require a runtime compute shader");
+    const auto caps = capabilities();
+    for (unsigned i = 0; i < 3; ++i)
+        if (groups[i] > caps.maxGroupCount[i]) throw std::out_of_range("Compute group count exceeds device limit");
+    auto command = std::make_shared<HardwareExecutor::Command::Impl::Dispatch>(
+        backend, groups, push, bindings, uniform, arguments, argumentAddressOffset, pointers);
+    return HardwareExecutor::Command(std::move(command));
+}
+
+template<class CS>
 ComputePipeline<CS>::ComputePipeline(EmbeddedShader::ComputeEntry shader, ktm::uvec3 numthreads,
                                      EmbeddedShader::CompilerOption options, const std::source_location& location)
     : impl_(std::make_unique<Impl>())
@@ -52,6 +147,7 @@ template<class CS>
 HardwareExecutor::Command ComputePipeline<CS>::operator()(uint16_t x, uint16_t y, uint16_t z)
 {
     auto& impl = Impl::checked(impl_);
+    if (impl.backend->runtime) throw std::logic_error("Use dispatch() for a runtime compute shader");
     if (auto& variants = impl.variants)
     {
         auto conditions = variants->compute->getCurrentConditionInfo();
@@ -73,6 +169,14 @@ template struct EmbeddedShader::BoundField<ComputePipeline<>>;
 
 ComputePipelineVulkan::ComputePipelineVulkan(const EmbeddedShader::ComputePipelineObject& shader)
     : ComputePipelineVulkan(shader.compute->getShaderCode(EmbeddedShader::ShaderLanguage::SpirV, shader.conditions)) {}
+
+ComputePipelineVulkan::ComputePipelineVulkan(ComputePipeline<>::RuntimeShader shader)
+    : runtime(true), shaderCode(std::move(shader.spirv)), entryPoint(std::move(shader.entryPoint)),
+      uboSize(shader.uniformBytes)
+{
+    shaderCode.shaderResources.pushConstantSize = shader.pushBytes;
+    shaderCode.shaderResources.uniformBufferSize = shader.uniformBytes;
+}
 
 ComputePipelineVulkan::ComputePipelineVulkan(EmbeddedShader::ShaderCodeModule module)
     : shaderCode(std::move(module))
@@ -153,15 +257,11 @@ void ComputePipelineVulkan::createComputePipeline()
 
     const VkDevice device = mainDevice->deviceManager.getLogicalDevice();
 
-    // 创建着色器模块
-    VkShaderModule shaderModule = mainDevice->resourceManager.createShaderModule(shaderCode);
-
     // 配置计算着色器阶段
     VkPipelineShaderStageCreateInfo shaderStageInfo{};
     shaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     shaderStageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    shaderStageInfo.module = shaderModule;
-    shaderStageInfo.pName = "main";
+    shaderStageInfo.pName = entryPoint.c_str();
 
     // 配置推送常量
     VkPushConstantRange pushConstantRange{};
@@ -178,8 +278,8 @@ void ComputePipelineVulkan::createComputePipeline()
     }
 
     std::vector<VkDescriptorSetLayout> setLayouts;
-    setLayouts.reserve(4);
-    for (size_t i = 0; i < 3; ++i)
+    setLayouts.reserve(RuntimeShaderLayout::tableCount + 1);
+    for (size_t i = 0; i < RuntimeShaderLayout::tableCount; ++i)
     {
         setLayouts.push_back(mainDevice->resourceManager.bindlessDescriptors[i].descriptorSetLayout);
     }
@@ -196,7 +296,8 @@ void ComputePipelineVulkan::createComputePipeline()
     pipelineLayoutInfo.pushConstantRangeCount = pushConstantRange.size > 0 ? 1 : 0;
     pipelineLayoutInfo.pPushConstantRanges = pushConstantRange.size > 0 ? &pushConstantRange : nullptr;
 
-    coronaHardwareCheck(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout));
+    if (!pipelineLayout)
+        coronaHardwareCheck(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout));
 
     // 创建计算管线
     VkComputePipelineCreateInfo pipelineInfo{};
@@ -204,10 +305,10 @@ void ComputePipelineVulkan::createComputePipeline()
     pipelineInfo.stage = shaderStageInfo;
     pipelineInfo.layout = pipelineLayout;
 
-    coronaHardwareCheck(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline));
-
-    // 清理着色器模块
-    vkDestroyShaderModule(device, shaderModule, nullptr);
+    pipelineInfo.stage.module = mainDevice->resourceManager.createShaderModule(shaderCode);
+    const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
+    vkDestroyShaderModule(device, pipelineInfo.stage.module, nullptr);
+    coronaHardwareCheck(result);
 }
 
 HardwareExecutor::Command::Impl::Dispatch::Dispatch(std::shared_ptr<ComputePipelineVulkan> pipeline, ktm::uvec3 groups)
@@ -216,6 +317,21 @@ HardwareExecutor::Command::Impl::Dispatch::Dispatch(std::shared_ptr<ComputePipel
       uniformBytes(copyParameterBytes(backend->tempUBO.get(), backend->uboSize)),
       bindings(backend->bindings.snapshot()) {}
 
+HardwareExecutor::Command::Impl::Dispatch::Dispatch(
+    std::shared_ptr<ComputePipelineVulkan> pipeline, ktm::uvec3 groups, std::span<const std::byte> push,
+    std::span<const Compute::Binding> resources, std::span<const std::byte> uniforms,
+    std::span<const std::byte> arguments, uint32_t argumentAddressOffset,
+    std::span<const Compute::ArgumentPointer> pointers)
+    : backend(std::move(pipeline)), groupCount(groups), bindings(std::make_shared<BindingSnapshot>())
+{
+    if (push.size() != backend->shaderCode.shaderResources.pushConstantSize || uniforms.size() != backend->uboSize)
+        throw std::invalid_argument("Compute parameter size differs from the runtime shader layout");
+    pushConstant = copyParameterBytes(reinterpret_cast<const uint8_t*>(push.data()), push.size());
+    uniformBytes = copyParameterBytes(reinterpret_cast<const uint8_t*>(uniforms.data()), uniforms.size());
+    bindings->captureRuntime(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, pushConstant, uniformBytes,
+                             resources, arguments, argumentAddressOffset, pointers);
+}
+
 void HardwareExecutor::Command::Impl::Dispatch::resolveResourceUses(ResourceAccessList& result)
 {
     bindings->resolveResourceUses(result);
@@ -223,19 +339,16 @@ void HardwareExecutor::Command::Impl::Dispatch::resolveResourceUses(ResourceAcce
 
 void HardwareExecutor::Command::Impl::Dispatch::commitCommand(HardwareExecutorVulkan& executor)
 {
-    if (!backend->pipelineLayout || !backend->pipeline) backend->createComputePipeline();
+    std::call_once(backend->initialization, [this] { backend->createComputePipeline(); });
     const auto commandBuffer = executor.currentRecordQueue->commandBuffer;
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipeline);
-    bindings->prepareDescriptors();
-    bindings->writeParameters(pushConstant, uniformBytes);
+    if (!backend->runtime) {
+        bindings->prepareDescriptors();
+        bindings->writeParameters(pushConstant, uniformBytes);
+    }
     if (!uniform) uniform = backend->uniformPool.acquire(uniformBytes, backend->uboDescriptorSetLayout);
-    std::array<VkDescriptorSet, 4> sets{};
-    const auto& tables = getHardwareContext().getMainDevice()->resourceManager.bindlessDescriptors;
-    for (size_t i = 0; i < 3; ++i)
-        sets[i] = bindings->sets[i] ? bindings->sets[i] : tables[i].descriptorSet;
-    sets[3] = uniform ? uniform->set : VK_NULL_HANDLE;
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipelineLayout,
-                            0, sets[3] ? 4 : 3, sets.data(), 0, nullptr);
+    bindShaderTables(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipelineLayout, bindings.get(),
+                     uniform ? uniform->set : VK_NULL_HANDLE);
     if (!pushConstant.empty())
         vkCmdPushConstants(commandBuffer, backend->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                            0, static_cast<uint32_t>(pushConstant.size()), pushConstant.data());

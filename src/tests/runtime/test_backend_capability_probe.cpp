@@ -1,7 +1,7 @@
 #include "tests/backend_test.h"
 #include "dsl/dsl.h"
 #include "math/transform.h"
-#include "rhi/context.h"
+#include "tests/runtime/trace_fixture.h"
 
 #include <cmath>
 #include <atomic>
@@ -22,40 +22,44 @@ void require(bool condition, const char *message) {
 
 // Local mode-comparison cases pass a forced request to every trace kernel.
 ShaderCompileOptions compile_options;
-auto compile_probe(Device &device, const auto &kernel, const char *name) {
-    if (compile_options.trace_mode == TraceMode::Auto) return device.compile(kernel, name);
-    auto shader = device.compile(kernel, name, CS, compile_options);
+using test::NativeAS, test::storage;
+void check_mode(const auto &shader) {
+    if (compile_options.trace_mode == TraceMode::Auto) return;
     const auto expected = compile_options.trace_mode == TraceMode::RayQuery ?
         ShaderExecutionMode::ComputeRayQuery : ShaderExecutionMode::RayTracingPipeline;
     require(shader.requested_options().trace_mode == compile_options.trace_mode, "probe lost requested mode");
     require(shader.execution_mode() == expected, "probe used unexpected execution mode");
-    return shader;
 }
 
-void report_action(const char *phase, const Accel &accel) {
-    std::cout << "CAPABILITY_ACTION phase=" << phase
-              << " action=" << uint(accel.last_build_action())
-              << " builds=" << accel.build_count() << " updates=" << accel.update_count()
-              << " instances=" << accel.mesh_num() << " handle=" << accel.handle() << std::endl;
-}
-
-void check_ray(Device &device, Stream &stream, const Accel &accel,
+void check_ray(HardwareExecutor &gpu, const Accel &accel,
                float x, float t_max, bool expected_hit, const char *phase) {
-    auto hits = device.create_buffer<TriangleHit>(1u);
-    auto visibility = device.create_buffer<uint>(1u);
     Kernel kernel = [&accel](BufferVar<TriangleHit> hits, BufferVar<uint> visibility,
                             Float origin_x, Float maximum) {
         auto ray = make_ray(make_float3(origin_x, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), maximum);
         hits.write(0u, accel.trace_closest(ray));
         visibility.write(0u, cast<uint>(accel.trace_occlusion(ray)));
     };
-    auto shader = compile_probe(device, kernel, "backend-capability-ray");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "backend-capability-ray", compile_options);
+    check_mode(shader);
     TriangleHit hit{};
     uint visible = 0xcdcdcdcdu;
-    // Reset GPU outputs too: a miss/error must not accidentally reuse an old hit.
-    stream << hits.byte_set(0xcdu) << visibility.byte_set(0xcdu)
-           << shader(hits, visibility, x, t_max).dispatch(1u)
-           << hits.download(&hit) << visibility.download(&visible) << synchronize() << commit();
+    // Poison both outputs so that a skipped write never looks like a miss.
+    std::array<unsigned char, sizeof(TriangleHit)> sentinel;
+    sentinel.fill(0xcd);
+    HardwareBuffer hits(1u, sizeof(TriangleHit), storage, sentinel.data());
+    HardwareBuffer visibility(1u, sizeof(uint), storage, &visible);
+    auto run = [&](const auto &pipeline) {
+        const auto args = shader.encode(1u, hits, visibility, x, t_max);
+        for (const auto &part : args.parts)
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
+    };
+    const auto &variant = shader.variant();
+    if (shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline) run(RayTracePipeline<>(variant.rays));
+    else run(ComputePipeline<>(variant.compute));
+    gpu.commit().wait();
+    require(hits.copyToData(&hit, sizeof(hit)), "failed to read hits");
+    require(visibility.copyToData(&visible, sizeof(visible)), "failed to read visibility");
     std::cout << "CAPABILITY_RAY phase=" << phase << " origin_x=" << x << " tmax=" << t_max
               << " inst=" << hit.inst_id << " prim=" << hit.prim_id
               << " bary=" << hit.bary.x << ',' << hit.bary.y
@@ -75,31 +79,26 @@ array<float3, 3> triangle_at(float z) {
     return {make_float3(-1.f, -1.f, z), make_float3(1.f, -1.f, z), make_float3(0.f, 1.f, z)};
 }
 
-void probe_empty_accel(Device &device) {
-    auto stream = device.create_stream();
-    auto accel = device.create_accel(FAST_UPDATE);
-    stream << accel.build_bvh() << synchronize() << commit();
-    require(accel.mesh_num() == 0u && accel.handle() == 0u && accel.build_count() == 0u &&
-                accel.update_count() == 0u && accel.last_build_action() == Accel::BuildAction::NONE,
-            "building an empty scene did not preserve the empty acceleration state");
-    report_action("empty-build", accel);
-    stream << accel.update_bvh() << synchronize() << commit();
-    require(accel.mesh_num() == 0u && accel.handle() == 0u && accel.build_count() == 0u &&
-                accel.update_count() == 0u && accel.last_build_action() == Accel::BuildAction::NONE,
-            "updating an empty scene did not preserve the empty acceleration state");
-    report_action("empty-update", accel);
-    check_ray(device, stream, accel, 0.f, 3.f, false, "empty-trace");
+const std::array<Triangle, 1> triangle{{{0, 1, 2}}};
 
-    auto vertices = device.create_buffer<float3>(3u);
-    auto indices = device.create_buffer<Triangle>(1u);
-    auto points = triangle_at(2.f);
-    Triangle triangle(0u, 1u, 2u);
-    auto mesh = device.create_mesh(vertices.view(), indices.view());
-    auto *build_mesh = mesh.build_bvh();
-    accel.add_instance(ocarina::move(mesh), make_float4x4(1.f));
-    stream << vertices.upload(points.data()) << indices.upload(&triangle)
-           << build_mesh << accel.build_bvh() << synchronize() << commit();
-    auto output = device.create_buffer<uint4>(2u);
+void probe_empty_accel(bool software) {
+    HardwareExecutor gpu;
+    Accel accel;
+    check_ray(gpu, accel, 0.f, 3.f, false, "empty-trace");
+    NativeAS mesh, tlas;
+    const auto points = triangle_at(2.f);
+    const std::array transforms{make_float4x4(1.f)};
+    if (software) {
+        const auto geometry = build_software_mesh(points, triangle);
+        const auto layout = test::software_scene(geometry, transforms);
+        accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
+                      std::array{HardwareBuffer(geometry.bytes, storage)}};
+    } else {
+        gpu << mesh.build(HardwareBuffer(points, storage), HardwareBuffer(triangle, storage), test::triangle_range(3, 1));
+        gpu << tlas.build(test::instances(mesh, transforms));
+        accel = Accel{tlas};
+    }
+    HardwareBuffer output(vector<uint4>(2, make_uint4(0xcdcdcdcdu)), storage);
     Kernel kernel = [&accel](Var<Accel> explicit_accel, BufferVar<uint4> out) {
         Float origin_x = 0.f;
         auto ray = make_ray(make_float3(origin_x, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), 3.f);
@@ -108,85 +107,133 @@ void probe_empty_accel(Device &device) {
         out.write(0u, make_uint4(captured_hit.inst_id, cast<uint>(accel.trace_occlusion(ray)), 0u, 73u));
         out.write(1u, make_uint4(explicit_hit.inst_id, cast<uint>(explicit_accel.trace_occlusion(ray)), 0u, 79u));
     };
-    auto shader = compile_probe(device, kernel, "capability-cleared-accel-invocation");
-    auto *before_clear = shader(accel, output).dispatch(1u);
-    accel.clear();
-    array<uint4, 2> result{};
-    stream << output.byte_set(0xcdu) << before_clear << output.download(result.data()) << synchronize() << commit();
-    require(result[0].x == ~0u && result[0].y == 0u && result[0].w == 73u &&
-                result[1].x == ~0u && result[1].y == 0u && result[1].w == 79u,
-            "cleared AS invocation retained an invalid handle or failed to return miss");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-cleared-accel-invocation", compile_options);
+    check_mode(shader);
+    auto run = [&](const auto &pipeline) {
+        for (bool release : {true, false}) {
+            {
+                const auto args = shader.encode(1u, accel, output);
+                for (const auto &part : args.parts)
+                    gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                             args.arguments, args.address_offset, args.pointers);
+            }
+            if (release) {
+                accel = {};
+                tlas = {};
+                mesh = {};
+            }
+            array<uint4, 2> result{};
+            gpu.commit().wait();
+            require(output.copyToData(result), "failed to read output");
+            if (release) {
+                require(result[0].x == 0u && result[0].y == 1u && result[0].w == 73u &&
+                            result[1].x == 0u && result[1].y == 1u && result[1].w == 79u,
+                        "releasing the host scene invalidated recorded commands");
+            } else {
+                require(result[0].x == 0u && result[0].y == 1u && result[1].x == ~0u && result[1].y == 0u,
+                        "immutable capture or newly bound empty scene yielded the wrong result");
+            }
+        }
+    };
+    const auto &variant = shader.variant();
+    if (shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline) run(RayTracePipeline<>(variant.rays));
+    else run(ComputePipeline<>(variant.compute));
 }
 
-void probe_fast_build(Device &device) {
-    auto stream = device.create_stream();
-    auto vertices = device.create_buffer<float3>(3u);
-    auto indices = device.create_buffer<Triangle>(1u);
-    auto points = triangle_at(2.f);
-    Triangle triangle(0u, 1u, 2u);
-    stream << vertices.upload(points.data()) << indices.upload(&triangle) << synchronize() << commit();
-    auto mesh = device.create_mesh(vertices.view(), indices.view(), FAST_BUILD, NONE);
-    stream << mesh.build_bvh() << synchronize() << commit();
-    auto accel = device.create_accel(FAST_BUILD);
-    accel.add_instance(ocarina::move(mesh), make_float4x4(1.f));
-    stream << accel.build_bvh() << synchronize() << commit();
-    report_action("fast-build", accel);
-    require(accel.last_build_action() == Accel::BuildAction::BUILD && accel.build_count() == 1u,
-            "FAST_BUILD did not report a completed initial build");
-    check_ray(device, stream, accel, 0.f, 3.f, true, "fast-build");
-    accel.set_transform(0u, transform::translation<H>(4.f, 0.f, 0.f));
-    stream << accel.update_bvh() << synchronize() << commit();
-    report_action("fast-build-update", accel);
-    require(accel.last_build_action() == Accel::BuildAction::BUILD && accel.build_count() == 2u &&
-                accel.update_count() == 0u,
-            "FAST_BUILD update must fall back to a full build");
-    check_ray(device, stream, accel, 0.f, 3.f, false, "fast-build-old-position");
-    check_ray(device, stream, accel, 4.f, 3.f, true, "fast-build-new-position");
+void probe_fast_build(bool software) {
+    HardwareExecutor gpu;
+    const auto points = triangle_at(2.f);
+    std::array transforms{make_float4x4(1.f)};
+    NativeAS mesh, tlas;
+    Accel accel;
+    if (software) {
+        const auto geometry = build_software_mesh(points, triangle);
+        const auto layout = test::software_scene(geometry, transforms);
+        accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
+                      std::array{HardwareBuffer(geometry.bytes, storage)}};
+    } else {
+        auto range = test::triangle_range(3, 1);
+        range.preferFastBuild = true;
+        range.opaque = false;
+        gpu << mesh.build(HardwareBuffer(points, storage), HardwareBuffer(triangle, storage), range);
+        gpu << tlas.build(test::instances(mesh, transforms), false, true);
+        accel = Accel{tlas};
+    }
+    check_ray(gpu, accel, 0.f, 3.f, true, "fast-build");
+    transforms[0] = transform::translation<H>(4.f, 0.f, 0.f);
+    if (software) {
+        const auto geometry = build_software_mesh(points, triangle);
+        const auto layout = test::software_scene(geometry, transforms);
+        accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
+                      std::array{HardwareBuffer(geometry.bytes, storage)}};
+    } else {
+        gpu << tlas.build(test::instances(mesh, transforms), false, true);
+        accel = Accel{tlas};
+    }
+    check_ray(gpu, accel, 0.f, 3.f, false, "fast-build-old-position");
+    check_ray(gpu, accel, 4.f, 3.f, true, "fast-build-new-position");
 }
 
-void probe_mesh_rebuild(Device &device) {
-    auto stream = device.create_stream();
-    auto vertices = device.create_buffer<float3>(3u);
-    auto indices = device.create_buffer<Triangle>(1u);
-    auto points = triangle_at(2.f);
-    Triangle triangle(0u, 1u, 2u);
-    stream << vertices.upload(points.data()) << indices.upload(&triangle) << synchronize() << commit();
-    auto mesh = device.create_mesh(vertices.view(), indices.view(), FAST_UPDATE,
-                                  AccelGeomTag(SINGLE_ANYHIT_CALL | DISABLE_FACE_CULLING));
-    stream << mesh.build_bvh() << synchronize() << commit();
-    auto *mesh_impl = mesh.impl();
-    auto previous_blas = mesh_impl->blas_handle();
-    // Prepare the command while this public mesh owns the handle. The Accel
-    // then retains ownership throughout its later execution and readback.
-    auto *rebuild = mesh.build_bvh();
-    auto accel = device.create_accel(FAST_UPDATE);
-    accel.add_instance(ocarina::move(mesh), make_float4x4(1.f));
-    stream << accel.build_bvh() << synchronize() << commit();
-    check_ray(device, stream, accel, 0.f, 3.f, true, "before-mesh-rebuild");
-    points = triangle_at(4.f);
-    stream << vertices.upload(points.data()) << rebuild << synchronize() << commit();
-    auto next_blas = mesh_impl->blas_handle();
-    std::cout << "CAPABILITY_BLAS previous=" << previous_blas << " next=" << next_blas
-              << " handle_changed=" << uint(previous_blas != next_blas) << std::endl;
-    stream << accel.update_bvh() << synchronize() << commit();
-    report_action("after-mesh-rebuild-update", accel);
-    // BuildAction is recorded, not prescribed: a backend may rebuild rather
-    // than refit when a referenced BLAS address changes. Visibility must agree.
-    check_ray(device, stream, accel, 0.f, 3.f, false, "mesh-rebuild-near");
-    check_ray(device, stream, accel, 0.f, 5.f, true, "mesh-rebuild-far");
+void probe_mesh_rebuild(bool software) {
+    HardwareExecutor gpu;
+    auto vertices = HardwareBuffer::deviceLocal(3u, sizeof(float3), storage);
+    const HardwareBuffer indices(triangle, storage);
+    NativeAS mesh, tlas;
+    Accel accel;
+    const std::array transforms{make_float4x4(1.f)};
+    for (float z : {2.f, 4.f}) {
+        auto points = triangle_at(z);
+        gpu << HardwareBuffer(points, storage).copyTo(vertices);
+        if (software) {
+            // Use the actual device contents, including the previous upload.
+            points = {};
+            HardwareBuffer downloaded(sizeof(points), storage);
+            gpu << vertices.copyTo(downloaded);
+            gpu.commit().wait();
+            require(downloaded.copyToData(points), "failed to read downloaded");
+            const auto geometry = build_software_mesh(points, triangle);
+            const auto layout = test::software_scene(geometry, transforms);
+            accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
+                          std::array{HardwareBuffer(geometry.bytes, storage)}};
+        } else {
+            auto range = test::triangle_range(3, 1);
+            range.opaque = false;
+            range.noDuplicateAnyHit = true;
+            gpu << mesh.build(vertices, indices, range);
+            auto items = test::instances(mesh, transforms);
+            items.front().disableFaceCulling = true;
+            gpu << tlas.build(items, true);
+            accel = Accel{tlas};
+        }
+        check_ray(gpu, accel, 0.f, 3.f, z < 3.f, z < 3.f ? "before-mesh-rebuild" : "mesh-rebuild-near");
+    }
+    check_ray(gpu, accel, 0.f, 5.f, true, "mesh-rebuild-far");
 }
 
-void probe_same_batch_accel(Device &device) {
-    auto stream = device.create_stream();
-    auto vertices = device.create_buffer<float3>(3u);
-    auto indices = device.create_buffer<Triangle>(1u);
-    auto output = device.create_buffer<uint4>(4u);
-    auto points = triangle_at(2.f);
-    Triangle triangle(0u, 1u, 2u);
-    auto mesh = device.create_mesh(vertices.view(), indices.view(), FAST_TRACE, DISABLE_ANYHIT);
-    auto *build_mesh = mesh.build_bvh();
-    auto accel = device.create_accel(FAST_TRACE);
-    accel.add_instance(ocarina::move(mesh), make_float4x4(1.f));
+void probe_same_batch_accel(bool software) {
+    HardwareExecutor gpu;
+    HardwareBuffer output(vector<uint4>(4, make_uint4(0xcdcdcdcdu)), storage);
+    const auto points = triangle_at(2.f);
+    std::array transforms{make_float4x4(1.f)};
+    Accel accel;
+    NativeAS mesh, tlas;
+    if (software) {
+        const std::array meshes{build_software_mesh(points, triangle)};
+        const std::array instances{SoftwareInstance{0, transforms[0]}};
+        const auto scene = build_software_scene(meshes, instances);
+        std::array<HardwareBuffer, 1> buffers;
+        HardwareBuffer scene_buffer;
+        gpu << buffers[0].createDeviceLocal(storage, meshes[0].bytes.data(), meshes[0].bytes.size(), 1);
+        gpu << scene_buffer.createDeviceLocal(storage, scene.bytes.data(), scene.bytes.size(), 1);
+        accel = Accel{scene, scene_buffer, buffers};
+    } else {
+        HardwareBuffer vertices, indices;
+        gpu << vertices.createDeviceLocal(storage, points.data(), points.size(), sizeof(float3))
+            << indices.createDeviceLocal(storage, triangle.data(), triangle.size(), sizeof(Triangle));
+        gpu << mesh.build(vertices, indices, test::triangle_range(3, 1));
+        gpu << tlas.build(test::instances(mesh, transforms), true);
+        accel = Accel{tlas};
+    }
     Kernel captured = [&accel](BufferVar<uint4> out, Uint slot, Uint token, Float x) {
         auto ray = make_ray(make_float3(x, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), 3.f);
         auto hit = accel.trace_closest(ray);
@@ -197,60 +244,78 @@ void probe_same_batch_accel(Device &device) {
         auto hit = scene.trace_closest(ray);
         out.write(slot, make_uint4(token, cast<uint>(scene.trace_occlusion(ray)), hit.inst_id, hit.prim_id));
     };
-    auto captured_shader = compile_probe(device, captured, "capability-late-captured-accel");
-    auto explicit_shader = compile_probe(device, explicit_arg, "capability-late-explicit-accel");
-    uint token = 17u;
-    float x = 0.f;
-    // Construct both invocations before the first BLAS/TLAS exists. POD values
-    // must still be frozen here even though the AS handle resolves at dispatch.
-    auto *first = captured_shader(output, 0u, token, x).dispatch(1u);
-    auto *second = explicit_shader(accel, output, 1u, token, x).dispatch(1u);
-    token = 999u;
-    x = 100.f;
+    auto captured_shader = compile_kernel(captured, ComputePipeline<>::capabilities(), "capability-late-captured-accel", compile_options);
+    check_mode(captured_shader);
+    auto explicit_shader = compile_kernel(explicit_arg, ComputePipeline<>::capabilities(), "capability-late-explicit-accel", compile_options);
+    check_mode(explicit_shader);
+    require(captured_shader.execution_mode() == explicit_shader.execution_mode(), "inconsistent trace modes");
+    auto run = [&](const auto &captured_pipeline, const auto &explicit_pipeline) {
+        uint token = 17u;
+        float x = 0.f;
+        for (uint slot : {0u, 2u}) {
+            if (slot == 2u) {
+                // The old captured scene misses x=4, the updated explicit scene hits.
+                token = 37u;
+                x = 4.f;
+                transforms[0] = transform::translation<H>(x, 0.f, 0.f);
+                if (software) {
+                    const auto geometry = build_software_mesh(points, triangle);
+                    const auto layout = test::software_scene(geometry, transforms);
+                    accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
+                                  std::array{HardwareBuffer(geometry.bytes, storage)}};
+                } else {
+                    gpu << tlas.update(test::instances(mesh, transforms), tlas);
+                    accel = Accel{tlas};
+                }
+            }
+            const auto captured_args = captured_shader.encode(1u, output, slot, token, x);
+            for (const auto &part : captured_args.parts)
+                gpu << captured_pipeline.dispatch(part.groups, part.push, captured_args.bindings, captured_args.uniform,
+                                                  captured_args.arguments, captured_args.address_offset, captured_args.pointers);
+            const auto explicit_args = explicit_shader.encode(1u, accel, output, slot + 1u, token, x);
+            for (const auto &part : explicit_args.parts)
+                gpu << explicit_pipeline.dispatch(part.groups, part.push, explicit_args.bindings, explicit_args.uniform,
+                                                  explicit_args.arguments, explicit_args.address_offset, explicit_args.pointers);
+        }
+    };
+    const auto &captured_variant = captured_shader.variant();
+    const auto &explicit_variant = explicit_shader.variant();
+    if (captured_shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline)
+        run(RayTracePipeline<>(captured_variant.rays), RayTracePipeline<>(explicit_variant.rays));
+    else
+        run(ComputePipeline<>(captured_variant.compute), ComputePipeline<>(explicit_variant.compute));
     array<uint4, 4> result{};
-    stream << output.byte_set(0xcdu) << vertices.upload(points.data()) << indices.upload(&triangle)
-           << build_mesh << accel.build_bvh() << first << second
-           << output.download(result.data()) << synchronize() << commit();
-    for (uint i = 0; i < 2u; ++i) {
-        require(result[i].x == 17u && result[i].y == 1u && result[i].z == 0u && result[i].w == 0u,
-                "same-batch upload/build/trace lost an AS handle or ordinary argument snapshot");
-    }
-
-    auto *old_captured = captured_shader(output, 0u, 23u, 0.f).dispatch(1u);
-    auto *old_explicit = explicit_shader(accel, output, 1u, 29u, 0.f).dispatch(1u);
-    auto *new_captured = captured_shader(output, 2u, 31u, 4.f).dispatch(1u);
-    auto *new_explicit = explicit_shader(accel, output, 3u, 37u, 4.f).dispatch(1u);
-    // FAST_TRACE update rebuilds and may compact to a different native handle.
-    // All four commands above must use the result of this preceding update.
-    accel.set_transform(0u, transform::translation<H>(4.f, 0.f, 0.f));
-    stream << output.byte_set(0xcdu) << accel.update_bvh()
-           << old_captured << old_explicit << new_captured << new_explicit
-           << output.download(result.data()) << synchronize() << commit();
-    constexpr uint tokens[]{23u, 29u, 31u, 37u};
-    for (uint i = 0; i < 4u; ++i) {
-        require(result[i].x == tokens[i] && result[i].y == uint(i >= 2u) &&
-                    result[i].z == (i >= 2u ? 0u : ~0u),
-                "prebuilt invocation used stale AS after a same-batch rebuild");
-        if (i >= 2u) require(result[i].w == 0u, "rebuilt AS returned an incorrect primitive");
+    gpu.commit().wait();
+    require(output.copyToData(result), "failed to read output");
+    for (uint i = 0; i < result.size(); ++i) {
+        const bool hit = i != 2;
+        require(result[i].x == (i < 2 ? 17u : 37u) && result[i].y == uint(hit) &&
+                    result[i].z == (hit ? 0u : ~0u) && result[i].w == (hit ? 0u : ~0u),
+                "same-batch upload/build/trace/refit lost a scene or ordinary argument snapshot");
     }
 }
 
-void probe_multistream_ray_params(Device &device) {
+void probe_multistream_ray_params(bool software) {
     constexpr uint count = 16384u, rounds = 8u, queries = 32u;
-    auto first_stream = device.create_stream();
-    auto second_stream = device.create_stream();
-    auto vertices = device.create_buffer<float3>(3u);
-    auto indices = device.create_buffer<Triangle>(1u);
-    auto points = triangle_at(2.f);
-    Triangle triangle(0u, 1u, 2u);
-    auto mesh = device.create_mesh(vertices.view(), indices.view());
-    auto *build_mesh = mesh.build_bvh();
-    auto accel = device.create_accel(FAST_TRACE);
-    accel.add_instance(ocarina::move(mesh), make_float4x4(1.f));
-    first_stream << vertices.upload(points.data()) << indices.upload(&triangle)
-                 << build_mesh << accel.build_bvh() << synchronize() << commit();
-    auto first_output = device.create_buffer<uint4>(count * rounds);
-    auto second_output = device.create_buffer<uint4>(count * rounds);
+    HardwareExecutor first_stream, second_stream;
+    const auto points = triangle_at(2.f);
+    const std::array transforms{make_float4x4(1.f)};
+    Accel accel;
+    if (software) {
+        const auto geometry = build_software_mesh(points, triangle);
+        const auto layout = test::software_scene(geometry, transforms);
+        accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
+                      std::array{HardwareBuffer(geometry.bytes, storage)}};
+    } else {
+        NativeAS mesh, tlas;
+        first_stream << mesh.build(HardwareBuffer(points, storage), HardwareBuffer(triangle, storage), test::triangle_range(3, 1));
+        first_stream << tlas.build(test::instances(mesh, transforms));
+        first_stream.commit();
+        second_stream.wait(&first_stream);
+        accel = Accel{tlas};
+    }
+    const vector<uint4> initial(count * rounds, make_uint4(0xcdcdcdcdu));
+    HardwareBuffer first_output(initial, storage), second_output(initial, storage);
     Kernel kernel = [&accel, queries](BufferVar<uint4> out, Uint token) {
         Uint i = dispatch_id();
         Uint hit_count = 0u;
@@ -262,22 +327,31 @@ void probe_multistream_ray_params(Device &device) {
         }
         out.write(i, make_uint4(token, i, hit_count, token ^ i));
     };
-    auto shader = compile_probe(device, kernel, "capability-multistream-ray-params");
-    // Warm both per-stream parameter allocations before interleaved work.
-    first_stream << shader(first_output.view(0u, count), 1u).dispatch(count) << synchronize() << commit();
-    second_stream << shader(second_output.view(0u, count), 2u).dispatch(count) << synchronize() << commit();
-    first_stream << first_output.byte_set(0xcdu) << commit();
-    second_stream << second_output.byte_set(0xcdu) << commit();
-    for (uint round = 0; round < rounds; ++round) {
-        first_stream << shader(first_output.view(round * count, count), 101u + round).dispatch(count) << commit();
-        second_stream << shader(second_output.view(round * count, count), 1001u + round).dispatch(count) << commit();
-    }
-    // Destruction must retain every stream's pipeline/parameters until their
-    // queued launches finish, even before either explicit synchronization.
-    shader.destroy();
+    {
+        auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-multistream-ray-params", compile_options);
+        check_mode(shader);
+        auto run = [&](const auto &pipeline) {
+            for (uint round = 0; round < rounds; ++round) {
+                const auto first_args = shader.encode(count, Buffer<uint4>{first_output, round * count, count}, 101u + round);
+                for (const auto &part : first_args.parts)
+                    first_stream << pipeline.dispatch(part.groups, part.push, first_args.bindings, first_args.uniform,
+                                                      first_args.arguments, first_args.address_offset, first_args.pointers);
+                const auto second_args = shader.encode(count, Buffer<uint4>{second_output, round * count, count}, 1001u + round);
+                for (const auto &part : second_args.parts)
+                    second_stream << pipeline.dispatch(part.groups, part.push, second_args.bindings, second_args.uniform,
+                                                       second_args.arguments, second_args.address_offset, second_args.pointers);
+                first_stream.commit();
+                second_stream.commit();
+            }
+        };
+        const auto &variant = shader.variant();
+        if (shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline) run(RayTracePipeline<>(variant.rays));
+        else run(ComputePipeline<>(variant.compute));
+    } // Submitted work retains its pipeline even after the program is gone.
     vector<uint4> first(count * rounds), second(count * rounds);
-    first_stream << first_output.download(first.data()) << synchronize() << commit();
-    second_stream << second_output.download(second.data()) << synchronize() << commit();
+    first_stream.wait();
+    second_stream.wait();
+    require(first_output.copyToData(first) && second_output.copyToData(second), "failed to read multistream results");
     for (uint round = 0; round < rounds; ++round) {
         for (uint i = 0; i < count; ++i) {
             const auto a = first[round * count + i], b = second[round * count + i];
@@ -288,12 +362,12 @@ void probe_multistream_ray_params(Device &device) {
         }
     }
 
-    // Reusing a single invocation across two submitting host threads must not
+    // Sharing one pipeline across two submitting host threads must not
     // patch shared AS-argument bytes. The scene and all public resources remain
     // alive until both threads join and both streams finish. Only atomic writes
     // overlap between streams, so this test introduces no GPU data race.
     constexpr uint shared_count = 257u, shared_rounds = 16u, frozen_stamp = 3u;
-    auto counts = device.create_buffer<uint>(shared_count);
+    HardwareBuffer counts;
     Kernel shared_kernel = [&accel](Var<Accel> explicit_accel, BufferVar<uint> counts, Uint stamp) {
         Uint i = dispatch_id();
         Float x = cast<float>(i & 1u) * 4.f;
@@ -303,35 +377,43 @@ void probe_multistream_ray_params(Device &device) {
         Uint increment = stamp + cast<uint>(!explicit_hit->is_miss()) + cast<uint>(!captured_hit->is_miss());
         counts.atomic(i).fetch_add(increment);
     };
-    auto shared_shader = compile_probe(device, shared_kernel, "capability-shared-ray-invocation");
-    // Warm the backend's stream-local pipeline/parameter caches independently
-    // of the concurrent phase, then reset every counter before the oracle run.
-    first_stream << counts.byte_set(0u) << shared_shader(accel, counts, frozen_stamp).dispatch(shared_count)
-                 << synchronize() << commit();
-    second_stream << shared_shader(accel, counts, frozen_stamp).dispatch(shared_count)
-                  << synchronize() << commit();
-    first_stream << counts.byte_set(0u) << synchronize() << commit();
+    auto code = compile_kernel(shared_kernel, ::ComputePipeline<>::capabilities(), "capability-shared-ray-invocation", compile_options);
+    const vector<uint> zeros(shared_count);
+    first_stream << counts.createDeviceLocal(storage, zeros.data(), shared_count, sizeof(uint));
+    first_stream.commit().wait();
     uint stamp = frozen_stamp;
-    const auto invocation = shared_shader(accel, counts, stamp);
+    const auto a = code.encode(shared_count, accel, counts, stamp);
+    const auto b = code.encode(shared_count - 16u, accel, counts, stamp);
     stamp = 99u;
-    std::atomic<uint> ready{0u};
-    std::atomic<bool> start{false};
-    auto submit = [&](Stream &stream, uint count) {
-        ready.fetch_add(1u, std::memory_order_release);
-        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
-        for (uint round = 0; round < shared_rounds; ++round)
-            stream << invocation.dispatch(count) << commit();
+    auto run = [&](const auto &pipeline) {
+        std::atomic<uint> ready{0u};
+        std::atomic<bool> start{false};
+        auto submit = [&](HardwareExecutor &gpu, const DispatchArguments &args) {
+            ready.fetch_add(1u, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (uint round = 0; round < shared_rounds; ++round) {
+                for (const auto &part : args.parts)
+                    gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                             args.arguments, args.address_offset, args.pointers);
+                gpu.commit();
+            }
+        };
+        std::thread first_submit([&] { submit(first_stream, a); });
+        std::thread second_submit([&] { submit(second_stream, b); });
+        while (ready.load(std::memory_order_acquire) != 2u) std::this_thread::yield();
+        start.store(true, std::memory_order_release);
+        first_submit.join();
+        second_submit.join();
     };
-    std::thread first_submit([&] { submit(first_stream, shared_count); });
-    std::thread second_submit([&] { submit(second_stream, shared_count - 16u); });
-    while (ready.load(std::memory_order_acquire) != 2u) std::this_thread::yield();
-    start.store(true, std::memory_order_release);
-    first_submit.join();
-    second_submit.join();
-    first_stream << synchronize() << commit();
-    second_stream << synchronize() << commit();
+    const auto &variant = code.variant();
+    if (code.execution_mode() == ShaderExecutionMode::RayTracingPipeline) run(::RayTracePipeline<>(variant.rays));
+    else run(::ComputePipeline<>(variant.compute));
+    second_stream.wait();
     vector<uint> observed(shared_count, 0xcdcdcdcdu);
-    first_stream << counts.download(observed.data()) << synchronize() << commit();
+    HardwareBuffer readback(shared_count, sizeof(uint), storage);
+    first_stream << counts.copyTo(readback);
+    first_stream.commit().wait();
+    require(readback.copyToData(observed), "failed to read readback");
     for (uint i = 0u; i < shared_count; ++i) {
         const uint visits = shared_rounds * (i < shared_count - 16u ? 2u : 1u);
         const uint increment = frozen_stamp + (i % 2u == 0u ? 2u : 0u);
@@ -354,17 +436,15 @@ int main(int argc, char **argv) {
     }
     const char *backend = test_backend_name();
     std::cout << "CAPABILITY_PROBE backend=" << backend << " case=" << name << " phase=attempt" << std::endl;
-    auto device = RHIContext::instance().create_device();
-    const auto caps = device.trace_capabilities();
+    const auto caps = trace_capabilities(::ComputePipeline<>::capabilities());
     if ((compile_options.trace_mode == TraceMode::RayQuery && !caps.ray_query) ||
         (compile_options.trace_mode == TraceMode::RayTracingPipeline && !caps.ray_tracing_pipeline)) return 77;
-    if (skip_without_feature(device.supports_raytracing(), "ray tracing")) return 77;
-    device.init_rtx();
-    if (name == "empty-accel") probe_empty_accel(device);
-    else if (name == "fast-build") probe_fast_build(device);
-    else if (name == "mesh-rebuild") probe_mesh_rebuild(device);
-    else if (name == "same-batch-accel") probe_same_batch_accel(device);
-    else probe_multistream_ray_params(device);
+    if (skip_without_feature(test::has_tracing(caps), "ray tracing")) return 77;
+    if (name == "empty-accel") probe_empty_accel(caps.software);
+    else if (name == "fast-build") probe_fast_build(caps.software);
+    else if (name == "mesh-rebuild") probe_mesh_rebuild(caps.software);
+    else if (name == "same-batch-accel") probe_same_batch_accel(caps.software);
+    else probe_multistream_ray_params(caps.software);
     std::cout << "CAPABILITY_PROBE backend=" << backend << " case=" << name << " result=PASS" << std::endl;
     return EXIT_SUCCESS;
 }

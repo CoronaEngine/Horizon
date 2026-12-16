@@ -1,6 +1,4 @@
 #include "tests/backend_test.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
 #include <cmath>
 #include <iostream>
 
@@ -21,7 +19,7 @@ void check_rows(const vector<float4> &actual, const vector<float4> &expected, co
         for (uint j = 0; j < 4u; ++j) require_close(actual[i][j], expected[i][j], test, i, j);
 }
 
-void test_sampling_frames(Device &device) {
+void test_sampling_frames() {
     // Axis poles, equal-magnitude branches and both hemispheres catch a rotated
     // but otherwise valid basis, which changes a renderer's fixed-seed samples.
     vector<float3> normals{
@@ -30,8 +28,8 @@ void test_sampling_frames(Device &device) {
         normalize(make_float3(1.f, 1.f, 1.f)), normalize(make_float3(-2.f, 1.f, -3.f)),
         normalize(make_float3(0.01f, -0.75f, 0.66f)), make_float3(0.f, 0.f, 2.f)};
     static constexpr uint rows = 6u;
-    auto input = device.create_buffer<float3>(normals.size());
-    auto output = device.create_buffer<float4>(normals.size() * rows);
+    HardwareBuffer input(normals, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(static_cast<uint32_t>(normals.size() * rows), sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float3> in, BufferVar<float4> out) {
         Uint i = dispatch_id();
         Float3 n = in.read(i);
@@ -48,7 +46,8 @@ void test_sampling_frames(Device &device) {
         out.write(i * rows + 4u, make_float4(tangent_b, 0.f));
         out.write(i * rows + 5u, make_float4(tangent_sample, 0.f));
     };
-    auto shader = device.compile(kernel, "extended-parity-sampling-frames");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "extended-parity-sampling-frames");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<float4> actual(normals.size() * rows), expected(actual.size());
     for (uint i = 0; i < normals.size(); ++i) {
         float3 n = normals[i], a, b, tangent_a, tangent_b;
@@ -61,15 +60,19 @@ void test_sampling_frames(Device &device) {
         expected[i * rows + 4u] = make_float4(tangent_b, 0.f);
         expected[i * rows + 5u] = make_float4(tangent_a * -0.3f + tangent_b * 0.15f + n * 0.9f, 0.f);
     }
-    auto stream = device.create_stream();
-    stream << input.upload(normals.data()) << shader(input, output).dispatch(uint(normals.size()))
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(normals.size()), input, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     check_rows(actual, expected, "sampling frame / world-space direction");
 }
 
-void test_matrix_construction(Device &device) {
+void test_matrix_construction() {
     constexpr uint count = 33u;
-    auto output = device.create_buffer<float4>(count);
+    HardwareBuffer output(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> out, Float scale) {
         uint row = 0u;
         auto emit3 = [&](const auto &matrix) {
@@ -101,7 +104,8 @@ void test_matrix_construction(Device &device) {
         out.write(row++, homogeneous * make_float4(1.f, -2.f, 0.5f, 1.f));
         out.write(row++, make_float4(inverse(enlarged) * (enlarged * make_float3(1.f, -2.f, 0.5f)), 0.f));
     };
-    auto shader = device.compile(kernel, "extended-parity-matrix-construction");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "extended-parity-matrix-construction");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     constexpr float scale = 2.5f;
     vector<float4> expected;
     auto emit3 = [&](const auto &matrix) {
@@ -134,16 +138,21 @@ void test_matrix_construction(Device &device) {
     expected.push_back(make_float4(1.f, -2.f, 0.5f, 0.f));
     if (expected.size() != count) std::exit(EXIT_FAILURE);
     vector<float4> actual(count);
-    auto stream = device.create_stream();
-    stream << shader(output, scale).dispatch(1u) << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, output, scale); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     check_rows(actual, expected, "matrix default / diagonal / resize / rectangular");
 }
 
-void test_dynamic_array_math(Device &device) {
+void test_dynamic_array_math() {
     // Five spectral-style samples exercise fixed arrays outside Slang's native
     // vector widths, including singleton broadcasts on either side of an op.
     static constexpr uint samples = 5u, rows = 4u;
-    auto output = device.create_buffer<float4>(samples * rows);
+    HardwareBuffer output(samples * rows, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> out, Float scale) {
         DynamicArray<float> values(samples), other(samples);
         for (uint i = 0; i < samples; ++i) {
@@ -173,7 +182,8 @@ void test_dynamic_array_math(Device &device) {
             out.write(i * rows + 3u, make_float4(minima[i], maxima[i], signs[i], cast<float>(mask[i])));
         }
     };
-    auto shader = device.compile(kernel, "extended-parity-dynamic-array-math");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "extended-parity-dynamic-array-math");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     constexpr float scale = 0.5f;
     vector<float4> actual(samples * rows), expected(actual.size());
     for (uint i = 0; i < samples; ++i) {
@@ -186,17 +196,21 @@ void test_dynamic_array_math(Device &device) {
         expected[i * rows + 3u] = make_float4(std::min(value, other), std::max(value, other), value >= 0.f ? 1.f : -1.f,
                                             value < 0.f ? 1.f : 0.f);
     }
-    auto stream = device.create_stream();
-    stream << shader(output, scale).dispatch(1u) << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, output, scale); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     check_rows(actual, expected, "dynamic array math / operators / broadcast / select");
 }
 
 }// namespace
 
 int main() {
-    auto device = create_test_device();
-    test_sampling_frames(device);
-    test_matrix_construction(device);
-    test_dynamic_array_math(device);
+    test_sampling_frames();
+    test_matrix_construction();
+    test_dynamic_array_math();
     std::cout << "extended codegen parity checks passed" << std::endl;
 }

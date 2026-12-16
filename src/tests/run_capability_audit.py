@@ -1,4 +1,4 @@
-"""Run isolated Vulkan EDSL capability regressions and capture observations.
+"""Run isolated Horizon EDSL capability regressions and capture observations.
 
 Build the compute capability and float32 policy probes first.
 Example: python run_capability_audit.py --runtime <bin/Release> --output <logs>
@@ -35,7 +35,7 @@ CASES = {
     "test-runtime-float32-policy-probe": (
         "float32-subnormal", "hyperbolic-stability", "half-intermediate", "half-inverse"),
 }
-VALIDATION = re.compile(r"Validation Error|Validation Warning|VUID-|SYNC-HAZARD")
+VALIDATION = re.compile(r"Validation Error|Validation Warning|Vulkan Validation Layer|VUID-|SYNC-HAZARD")
 OBSERVATIONS = {"NARROW": ("direct", "bindless"), "FILTER": ("direct", "bindless"),
                 "FLOAT_BITS": ("actual",), "FLOAT_MATH": ("actual",), "HALF_MATH": ("actual", "actual_bits"),
                 "HALF_INVERSE": ("actual", "actual_bits"), "REINTERPRET": ("tested_words", "oracle_failures")}
@@ -93,7 +93,7 @@ def main():
         "started_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "runtime": str(runtime),
         "notes": [
-            "All selected cases must pass using the Vulkan EDSL path.",
+            "All selected cases must pass using the Horizon EDSL path.",
             "float32-subnormal records GPU policy; other cases also use CPU oracles.",
             "empty-accel traces zero and cleared acceleration structures.",
             "Observation rows must be parseable and complete.",
@@ -109,7 +109,7 @@ def main():
             executable = runtime / (target + (".exe" if os.name == "nt" else ""))
             if not executable.is_file():
                 parser.error(f"missing executable: {executable}")
-            log = output / f"{case}-vulkan-compute.log"
+            log = output / f"{case}-horizon.log"
             start = time.monotonic()
             command = [str(executable), "--case", case]
             with log.open("wb") as stream:
@@ -123,7 +123,7 @@ def main():
                     returncode = "timeout"
             contents = log.read_text(encoding="utf-8", errors="replace")
             validation_lines = [line for line in contents.splitlines() if VALIDATION.search(line)]
-            result = dict(case=case, backend="vulkan-compute",
+            result = dict(case=case, backend="horizon",
                           returncode=returncode, seconds=round(time.monotonic() - start, 3),
                           validation_messages=len(validation_lines), log=str(log))
             report["results"].append(result)

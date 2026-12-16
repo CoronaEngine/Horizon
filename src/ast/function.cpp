@@ -495,8 +495,8 @@ void Function::require_ray_query_compute_workgroups() noexcept {
 }
 
 const RefExpr *Function::shared(const Type *type, std::source_location location) noexcept {
-    OC_ERROR_IF_NOT(is_general_kernel() || (is_kernel() && requires_ray_query_compute_workgroups()),
-                    "Shared arrays require compute or explicit ray-query compute workgroups");
+    // Shared memory constrains stage selection when the completed AST is analyzed.
+    OC_ERROR_IF_NOT(is_kernel(), "Shared arrays require a kernel");
     auto ret = create_expression<RefExpr>(create_variable(type, Variable::Tag::SHARED));
     ret->variable().set_src_location(location);
     shared_vars_.push_back(ret->variable());
@@ -572,10 +572,6 @@ const CallExpr *Function::call(const ocarina::Type *type, string_view func_name,
 const CallExpr *Function::call_builtin(const Type *type, CallOp op,
                                        ocarina::list<const Expression *> args,
                                        ocarina::list<CallExpr::Template> t_args) noexcept {
-    if (op == CallOp::TRACE_CLOSEST || op == CallOp::TRACE_OCCLUSION ||
-        op == CallOp::TRACE_CLOSEST_WITH_DISTANCE) {
-        set_raytracing(true);
-    }
     return create_expression<CallExpr>(resolve_ast_type(type), op, std::move(args), resolve_ast_templates(std::move(t_args)));
 }
 
@@ -812,15 +808,8 @@ vector<Variable> Function::input_vars() const noexcept {
 
 ocarina::string Function::func_name(uint64_t ext_hash, string ext_name) const noexcept {
     uint64_t final_hash = ext_hash == 0 ? hash() : hash64(hash(), ext_hash);
-    if (is_kernel()) {
-        if (is_raytracing()) {
-            return detail::raygen_name(final_hash, ocarina::move(ext_name));
-        } else {
-            return detail::kernel_name(final_hash, ocarina::move(ext_name));
-        }
-    } else {
-        return detail::func_name(final_hash);
-    }
+    if (is_kernel()) return detail::kernel_name(final_hash, ocarina::move(ext_name));
+    return detail::func_name(final_hash);
 }
 
 namespace detail {

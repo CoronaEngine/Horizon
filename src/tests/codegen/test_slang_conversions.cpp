@@ -1,7 +1,5 @@
 #include "tests/backend_test.h"
 #include "tests/codegen/slang_diagnostic_source.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
 #include <slang.h>
 #include <slang-com-ptr.h>
 #include <iostream>
@@ -12,7 +10,7 @@ using namespace ocarina;
 namespace {
 
 bool compile_without_implicit_conversions(const string &source) {
-    auto &context = RHIContext::instance();
+    auto &context = ShaderFiles::instance();
     if (source.empty()) {
         std::cerr << "generated Slang source is missing" << std::endl;
         return false;
@@ -52,13 +50,12 @@ bool compile_without_implicit_conversions(const string &source) {
 
 int main() {
     test::SlangDiagnosticSource diagnostic{"slang-conversions"};
-    auto device = create_test_device();
     const vector<float> inputs{0.f, -0.f, -2.75f, 5.75f, std::numeric_limits<float>::quiet_NaN()};
-    auto input = device.create_buffer<float>(inputs.size());
-    auto output = device.create_buffer<uint4>(inputs.size() * 3u);
-    auto loop_output = device.create_buffer<uint>(inputs.size());
-    auto mask_output = device.create_buffer<float4>(inputs.size());
-    auto bytes = device.create_byte_buffer(13u);
+    HardwareBuffer input(static_cast<uint32_t>(inputs.size()), sizeof(float), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(static_cast<uint32_t>(inputs.size() * 3u), sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer loop_output(static_cast<uint32_t>(inputs.size()), sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer mask_output(static_cast<uint32_t>(inputs.size()), sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer bytes(13u, sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float> in, BufferVar<uint4> out, ByteBufferVar raw,
                        BufferVar<uint> loops, BufferVar<float4> masks) {
         Uint i = dispatch_id();
@@ -97,15 +94,24 @@ int main() {
         };
         loops.write(i, iterations);
     };
-    auto shader = device.compile(kernel, "slang-explicit-conversions");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "slang-explicit-conversions");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     if (!compile_without_implicit_conversions(diagnostic.compute_main())) return EXIT_FAILURE;
     vector<uint4> actual(inputs.size() * 3u);
     vector<uint> actual_loops(inputs.size());
     vector<float4> actual_masks(inputs.size());
-    auto stream = device.create_stream();
-    stream << input.upload(inputs.data()) << shader(input, output, bytes, loop_output, mask_output).dispatch(uint(inputs.size()))
-           << output.download(actual.data()) << loop_output.download(actual_loops.data())
-           << mask_output.download(actual_masks.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    if (!input.copyFromData(inputs.data(), std::span{inputs}.size_bytes()))
+        throw std::runtime_error("Failed to initialize input");
+    for (const auto args = shader.encode(
+             uint(inputs.size()), input, output, bytes, loop_output, mask_output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
+    if (!loop_output.copyToData(actual_loops)) throw std::runtime_error("Failed to read loop_output");
+    if (!mask_output.copyToData(actual_masks)) throw std::runtime_error("Failed to read mask_output");
     for (uint i = 0u; i < inputs.size(); ++i) {
         if (actual_loops[i] != i + 1u) {
             std::cerr << "loop iterations=" << actual_loops[i] << " expected=" << i + 1u << std::endl;

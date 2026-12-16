@@ -11,12 +11,6 @@ namespace ocarina {
 template<typename T>
 class Buffer;
 
-template<typename T>
-class BufferDesc;
-
-template<typename T>
-class BufferView;
-
 class Texture3D;
 class Texture2D;
 class ByteBuffer;

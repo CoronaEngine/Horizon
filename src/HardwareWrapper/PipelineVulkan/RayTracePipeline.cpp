@@ -13,11 +13,25 @@ constexpr auto asRead = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 constexpr auto asWrite = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 constexpr auto buildInput = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
 
-const DeviceManager::FeaturesUtils& rayDevice()
+const DeviceManager::FeaturesUtils& accelerationDevice()
 {
     const auto& caps = getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils();
+    if (!caps.accelerationStructure) throw std::runtime_error("Device does not support acceleration structures");
+    return caps;
+}
+
+const DeviceManager::FeaturesUtils& rayDevice()
+{
+    const auto& caps = accelerationDevice();
     if (!caps.rayTrace) throw std::runtime_error("Device does not support ray tracing pipelines");
     return caps;
+}
+
+void validateDimensions(ktm::uvec3 dims)
+{
+    if (!dims.x || !dims.y || !dims.z) return;
+    rayDevice();
+    ComputePipeline<>::capabilities().validateRayDispatch(dims);
 }
 
 VkDeviceAddress address(const Buffer& buffer)
@@ -54,6 +68,9 @@ struct RayTracePipeline<Stages...>::AccelerationStructure::Impl {
     VkAccelerationStructureKHR handle{};
     VkDeviceAddress address{};
     VkAccelerationStructureTypeKHR type{};
+    bool updateAllowed{};
+    bool preferFastBuild{};
+    uint32_t instanceCount{};
     RayBuffer storage;
     std::vector<AccelerationStructure> geometries;
 
@@ -65,9 +82,35 @@ struct RayTracePipeline<Stages...>::AccelerationStructure::Impl {
     }
 };
 
+template<class... Stages>
+HardwareExecutor::Descriptor RayTracePipeline<Stages...>::AccelerationStructure::storeReadDescriptor() const
+{
+    if (impl_ && impl_->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+        throw std::invalid_argument("A trace binding requires a TLAS");
+    return PipelineBinding::sceneDescriptor(*this);
+}
+
+VkDeviceAddress BindingSnapshot::captureScene(const Scene& scene, VkPipelineStageFlags2 stages)
+{
+    if (!scene.impl_) return {};
+    if (stages != traceStage && !accelerationDevice().rayQuery)
+        throw std::runtime_error("Device does not support ray queries");
+    scenes.emplace_back(scene, stages);
+    return scene.impl_->address;
+}
+
+void BindingSnapshot::resolveScenes(ResourceAccessList& result) const
+{
+    for (const auto& [scene, stages] : scenes) {
+        result.buffer(scene.impl_->storage.value, stages, asRead);
+        for (const auto& child : scene.impl_->geometries) result.buffer(child.impl_->storage.value, stages, asRead);
+    }
+}
+
 struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Impl, CommandRecordVulkan {
     std::shared_ptr<Ray::AccelerationStructure::Impl> target = std::make_shared<Ray::AccelerationStructure::Impl>();
     HardwareBuffer vertices, indices;
+    Ray::AccelerationStructure source;
     RayBuffer instances, scratch;
     VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
     VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
@@ -78,13 +121,17 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
 
     void allocate(VkAccelerationStructureTypeKHR type, uint32_t count)
     {
-        const auto& caps = rayDevice();
+        const auto& caps = accelerationDevice();
         const auto device = getHardwareContext().getMainDevice()->deviceManager.getLogicalDevice();
         target->type = type;
         range.primitiveCount = count;
         info.type = type;
-        info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-        info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        info.flags = target->preferFastBuild
+            ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        if (target->updateAllowed) info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+        info.mode = source.impl_ ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        if (source.impl_) info.srcAccelerationStructure = source.impl_->handle;
         info.geometryCount = 1;
         info.pGeometries = &geometry;
         VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
@@ -99,9 +146,10 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
         VkAccelerationStructureDeviceAddressInfoKHR location{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
         location.accelerationStructure = target->handle;
         target->address = caps.addressAS(device, &location);
-        if (sizes.buildScratchSize) {
+        const auto scratchBytes = source.impl_ ? sizes.updateScratchSize : sizes.buildScratchSize;
+        if (scratchBytes) {
             const auto alignment = caps.accelerationStructureProperties.minAccelerationStructureScratchOffsetAlignment;
-            scratch.allocate(sizes.buildScratchSize + alignment - 1, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            scratch.allocate(scratchBytes + alignment - 1, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
             info.scratchData.deviceAddress = alignUp(address(scratch.value), alignment);
         }
     }
@@ -109,6 +157,7 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
     void resolveResourceUses(ResourceAccessList& uses) override
     {
         uses.buffer(target->storage.value, buildStage, asWrite);
+        if (source.impl_) uses.buffer(source.impl_->storage.value, buildStage, asRead);
         if (scratch.value.bufferHandle) uses.buffer(scratch.value, buildStage, asRead | asWrite);
         if (vertices) {
             uses.buffer(*ResourceManager::get(vertices), buildStage, VK_ACCESS_2_SHADER_READ_BIT);
@@ -122,7 +171,7 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
     void commitCommand(HardwareExecutorVulkan& executor) override
     {
         const auto* ranges = &range;
-        rayDevice().buildAS(executor.currentRecordQueue->commandBuffer, 1, &info, &ranges);
+        accelerationDevice().buildAS(executor.currentRecordQueue->commandBuffer, 1, &info, &ranges);
     }
 };
 
@@ -130,28 +179,47 @@ template<class... Stages>
 HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::build(
     const HardwareBuffer& vertices, const HardwareBuffer& indices, uint32_t positionOffset)
 {
-    const auto& caps = rayDevice();
+    if (!vertices || !indices || uint64_t(positionOffset) + 12 > vertices.getElementSize())
+        throw std::invalid_argument("Invalid triangle streams or position offset");
+    return build(vertices, indices, TriangleRange{
+        positionOffset, 0, uint32_t(vertices.getElementSize()), uint32_t(vertices.getElementCount()),
+        uint32_t(indices.getElementCount()), uint32_t(indices.getElementSize())});
+}
+
+template<class... Stages>
+HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::build(
+    const HardwareBuffer& vertices, const HardwareBuffer& indices, TriangleRange range)
+{
+    const auto& caps = accelerationDevice();
     const auto* v = ResourceManager::get(vertices);
     const auto* i = ResourceManager::get(indices);
-    if (!v || !i || !v->elementCount || !i->elementCount || i->elementCount % 3 ||
-        (i->elementSize != 2 && i->elementSize != 4) || v->elementSize % 4 || positionOffset % 4 ||
-        uint64_t(positionOffset) + 12 > v->elementSize || !(v->bufferUsage & buildInput) || !(i->bufferUsage & buildInput))
+    if (!vertices || !indices || !range.vertexCount || !range.indexCount || range.indexCount % 3 ||
+        (range.indexBytes != 2 && range.indexBytes != 4) || range.indexOffset % range.indexBytes ||
+        range.vertexStride < 12 || range.vertexStride % 4 || range.vertexOffset % 4 ||
+        !(v->bufferUsage & buildInput) || !(i->bufferUsage & buildInput))
         throw std::invalid_argument("Triangle builds require float3 positions and triangle-list uint16 or uint32 indices");
-    const auto count = i->elementCount / 3;
+    const auto vbSize = uint64_t(v->elementCount) * v->elementSize;
+    const auto ibSize = uint64_t(i->elementCount) * i->elementSize;
+    if (range.vertexOffset > vbSize || uint64_t(range.vertexCount - 1) * range.vertexStride + 12 > vbSize - range.vertexOffset ||
+        range.indexOffset > ibSize || uint64_t(range.indexCount) * range.indexBytes > ibSize - range.indexOffset)
+        throw std::out_of_range("Triangle build range exceeds its buffer");
+    const auto count = range.indexCount / 3;
     if (count > caps.accelerationStructureProperties.maxPrimitiveCount) throw std::length_error("Too many ray tracing triangles");
     auto build = std::make_shared<HardwareExecutor::Command::Impl::BuildAS>();
     build->vertices = vertices;
     build->indices = indices;
     build->geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-    build->geometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    build->target->preferFastBuild = range.preferFastBuild;
+    build->geometry.flags = range.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+    if (range.noDuplicateAnyHit) build->geometry.flags |= VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
     auto& triangles = build->geometry.geometry.triangles;
     triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
     triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-    triangles.vertexData.deviceAddress = address(*v) + positionOffset;
-    triangles.vertexStride = v->elementSize;
-    triangles.maxVertex = v->elementCount - 1;
-    triangles.indexType = i->elementSize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-    triangles.indexData.deviceAddress = address(*i);
+    triangles.vertexData.deviceAddress = ResourceManager::addressOf(vertices) + range.vertexOffset;
+    triangles.vertexStride = range.vertexStride;
+    triangles.maxVertex = range.vertexCount - 1;
+    triangles.indexType = range.indexBytes == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    triangles.indexData.deviceAddress = ResourceManager::addressOf(indices) + range.indexOffset;
     build->allocate(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, count);
     impl_ = build->target;
     return HardwareExecutor::Command(std::move(build));
@@ -160,12 +228,39 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::bu
 template<class... Stages>
 HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::build(std::span<const Instance> instances)
 {
-    const auto& caps = rayDevice();
+    return buildInstances(instances, false, false, nullptr);
+}
+
+template<class... Stages>
+HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::build(
+    std::span<const Instance> instances, bool allowUpdate, bool preferFastBuild)
+{
+    return buildInstances(instances, allowUpdate, preferFastBuild, nullptr);
+}
+
+template<class... Stages>
+HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::update(
+    std::span<const Instance> instances, const AccelerationStructure& source)
+{
+    if (!source.impl_ || !source.impl_->updateAllowed || source.impl_->instanceCount != instances.size())
+        throw std::invalid_argument("Refitting requires an update-enabled TLAS with the same instance count");
+    return buildInstances(instances, true, source.impl_->preferFastBuild, &source);
+}
+
+template<class... Stages>
+HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::buildInstances(
+    std::span<const Instance> instances, bool allowUpdate, bool preferFastBuild, const AccelerationStructure* source)
+{
+    const auto& caps = accelerationDevice();
     if (instances.size() > caps.accelerationStructureProperties.maxInstanceCount ||
         instances.size() > UINT32_MAX / sizeof(VkAccelerationStructureInstanceKHR))
         throw std::length_error("Too many ray tracing instances");
 
     auto build = std::make_shared<HardwareExecutor::Command::Impl::BuildAS>();
+    if (source) build->source = *source;
+    build->target->updateAllowed = allowUpdate;
+    build->target->preferFastBuild = preferFastBuild;
+    build->target->instanceCount = static_cast<uint32_t>(instances.size());
     std::vector<VkAccelerationStructureInstanceKHR> native;
     native.reserve(instances.size());
     std::unordered_set<const Impl*> referenced;
@@ -178,6 +273,7 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::bu
             for (int col = 0; col < 4; ++col) item.transform.matrix[row][col] = instance.transform[col][row];
         item.instanceCustomIndex = instance.id;
         item.mask = instance.mask;
+        if (instance.disableFaceCulling) item.flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         item.accelerationStructureReference = instance.geometry.impl_->address;
         if (referenced.insert(instance.geometry.impl_.get()).second)
             build->target->geometries.push_back(instance.geometry);
@@ -206,6 +302,7 @@ struct RayTracePipelineVulkan {
     RayBuffer sbt;
     std::array<VkStridedDeviceAddressRegionKHR, 4> regions{};
     bool usesScene{};
+    bool runtime{};
     std::vector<uint8_t> push, uniform;
     PipelineBindings bindings;
 
@@ -215,7 +312,8 @@ struct RayTracePipelineVulkan {
         if (sceneLayout) vkDestroyDescriptorSetLayout(device, sceneLayout, nullptr);
     }
 
-    void create(const std::array<const Module*, 3>& modules)
+    void create(const std::array<const Module*, 3>& modules,
+                const std::array<const char*, 3>& names = {"main", "main", "main"})
     {
         const auto& caps = rayDevice();
         auto& context = *getHardwareContext().getMainDevice();
@@ -230,12 +328,13 @@ struct RayTracePipelineVulkan {
         }
         if (push.size() > caps.supportedProperties.properties.limits.maxPushConstantsSize)
             throw std::length_error("Ray tracing push constants exceed device limits");
-        std::array<VkDescriptorSetLayout, 4> sets{};
-        for (size_t i = 0; i < 3; ++i) sets[i] = context.resourceManager.bindlessDescriptors[i].descriptorSetLayout;
-        if (usesScene || !uniform.empty()) sets[3] = sceneLayout = createUniformSnapshotLayout(device, !uniform.empty(), usesScene);
+        std::array<VkDescriptorSetLayout, RuntimeShaderLayout::tableCount + 1> sets{};
+        for (size_t i = 0; i < RuntimeShaderLayout::tableCount; ++i) sets[i] = context.resourceManager.bindlessDescriptors[i].descriptorSetLayout;
+        if (usesScene || !uniform.empty())
+            sets[RuntimeShaderLayout::parameterSet] = sceneLayout = createUniformSnapshotLayout(device, !uniform.empty(), usesScene);
         VkPushConstantRange range{rayStages, 0, static_cast<uint32_t>(push.size())};
         VkPipelineLayoutCreateInfo pipelineLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pipelineLayout.setLayoutCount = sceneLayout ? 4 : 3;
+        pipelineLayout.setLayoutCount = RuntimeShaderLayout::tableCount + uint32_t(sceneLayout != VK_NULL_HANDLE);
         pipelineLayout.pSetLayouts = sets.data();
         pipelineLayout.pushConstantRangeCount = !push.empty();
         pipelineLayout.pPushConstantRanges = &range;
@@ -251,7 +350,7 @@ struct RayTracePipelineVulkan {
                 stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
                 stage.stage = flags[i];
                 stage.module = context.resourceManager.createShaderModule(std::get<std::vector<uint32_t>>(modules[i]->shaderCode));
-                stage.pName = "main";
+                stage.pName = names[i];
                 auto& group = groups[i];
                 group.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
                 group.type = i == 2 ? VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR : VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
@@ -318,7 +417,8 @@ struct RayTracePipeline<Stages...>::Impl {
 
 struct HardwareExecutor::Command::Impl::Trace : HardwareExecutor::Command::Impl, CommandRecordVulkan {
     explicit Trace(Ray::Impl& state, ktm::uvec3 size)
-        : backend(state.backend), scene(state.scene), dimensions(size), bindings(backend->bindings.snapshot()),
+        : backend(state.backend), scene(state.scene), dimensions(size),
+          bindings(backend->runtime ? std::make_shared<BindingSnapshot>() : backend->bindings.snapshot()),
           push(backend->push), uniform(backend->uniform), pool(state.parameters) {}
 
     std::shared_ptr<RayTracePipelineVulkan> backend;
@@ -342,22 +442,60 @@ struct HardwareExecutor::Command::Impl::Trace : HardwareExecutor::Command::Impl,
     void commitCommand(HardwareExecutorVulkan& executor) override
     {
         const auto cb = executor.currentRecordQueue->commandBuffer;
-        bindings->prepareDescriptors();
-        bindings->writeParameters(push, uniform);
+        if (!backend->runtime) {
+            bindings->prepareDescriptors();
+            bindings->writeParameters(push, uniform);
+        }
         if (!parameters)
             parameters = pool->acquire(uniform, backend->sceneLayout, scene.impl_ ? scene.impl_->handle : VK_NULL_HANDLE);
-        const auto& tables = getHardwareContext().getMainDevice()->resourceManager.bindlessDescriptors;
-        std::array<VkDescriptorSet, 4> sets{};
-        for (size_t i = 0; i < 3; ++i) sets[i] = bindings->sets[i] ? bindings->sets[i] : tables[i].descriptorSet;
-        sets[3] = parameters ? parameters->set : VK_NULL_HANDLE;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, backend->pipeline);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, backend->layout, 0,
-                                sets[3] ? 4 : 3, sets.data(), 0, nullptr);
+        bindShaderTables(cb, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, backend->layout, bindings.get(),
+                         parameters ? parameters->set : VK_NULL_HANDLE);
         if (!push.empty()) vkCmdPushConstants(cb, backend->layout, rayStages, 0, static_cast<uint32_t>(push.size()), push.data());
         const auto& regions = backend->regions;
         rayDevice().traceRays(cb, &regions[0], &regions[1], &regions[2], &regions[3], dimensions.x, dimensions.y, dimensions.z);
     }
 };
+
+template<class... Stages>
+RayTracePipeline<Stages...>::RayTracePipeline(RuntimeShader shader) : impl_(std::make_unique<Impl>())
+{
+    const auto checkStage = [](const std::vector<uint32_t>& words, const std::string& entry) {
+        if (words.size() < 5 || words.front() != 0x07230203u || entry.empty() || entry.find('\0') != std::string::npos)
+            throw std::invalid_argument("Invalid ray tracing shader or entry point");
+    };
+    checkStage(shader.raygen, shader.raygenEntry);
+    checkStage(shader.miss, shader.missEntry);
+    checkStage(shader.closestHit, shader.closestHitEntry);
+    const auto& limits = rayDevice().supportedProperties.properties.limits;
+    if (shader.pushBytes % 4 || shader.pushBytes > limits.maxPushConstantsSize || shader.uniformBytes > limits.maxUniformBufferRange)
+        throw std::invalid_argument("Invalid ray tracing parameter sizes");
+    Module raygen(std::move(shader.raygen)), miss(std::move(shader.miss)), hit(std::move(shader.closestHit));
+    raygen.shaderResources.pushConstantSize = shader.pushBytes;
+    raygen.shaderResources.uniformBufferSize = shader.uniformBytes;
+    impl_->backend->runtime = true;
+    impl_->backend->create({&raygen, &miss, &hit},
+                           {shader.raygenEntry.c_str(), shader.missEntry.c_str(), shader.closestHitEntry.c_str()});
+}
+
+template<class... Stages>
+HardwareExecutor::Command RayTracePipeline<Stages...>::dispatch(
+    ktm::uvec3 dimensions, std::span<const std::byte> push, std::span<const ComputePipeline<>::Binding> resources,
+    std::span<const std::byte> uniform, std::span<const std::byte> arguments,
+    uint32_t argumentAddressOffset, std::span<const ComputePipeline<>::ArgumentPointer> pointers) const
+{
+    auto& state = Impl::checked(impl_);
+    if (!state.backend->runtime) throw std::logic_error("Explicit parameters require runtime ray tracing shaders");
+    if (push.size() != state.backend->push.size() || uniform.size() != state.backend->uniform.size())
+        throw std::invalid_argument("Ray tracing parameter size differs from the runtime shader layout");
+    if (!dimensions.x || !dimensions.y || !dimensions.z) return HardwareExecutor::Command(nullptr);
+    validateDimensions(dimensions);
+    auto trace = std::make_shared<HardwareExecutor::Command::Impl::Trace>(state, dimensions);
+    if (!push.empty()) std::memcpy(trace->push.data(), push.data(), push.size());
+    if (!uniform.empty()) std::memcpy(trace->uniform.data(), uniform.data(), uniform.size());
+    trace->bindings->captureRuntime(traceStage, trace->push, trace->uniform, resources, arguments, argumentAddressOffset, pointers);
+    return HardwareExecutor::Command(std::move(trace));
+}
 
 template<class... Stages>
 RayTracePipeline<Stages...>::RayTracePipeline(const Module& raygen, const Module& miss, const Module& hit)
@@ -390,15 +528,9 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::operator()(uint32_t width
 {
     if (!width || !height || !depth) return HardwareExecutor::Command(nullptr);
     auto& state = Impl::checked(impl_);
+    if (state.backend->runtime) throw std::logic_error("Use dispatch() for runtime ray tracing shaders");
     if (state.backend->usesScene && !state.scene.impl_) throw std::logic_error("Ray tracing scene is unbound");
-    const auto& caps = rayDevice();
-    const auto& limits = caps.supportedProperties.properties.limits;
-    const std::array dims{width, height, depth};
-    for (unsigned i = 0; i < dims.size(); ++i)
-        if (dims[i] > uint64_t(limits.maxComputeWorkGroupCount[i]) * limits.maxComputeWorkGroupSize[i])
-            throw std::out_of_range("Ray tracing dimension exceeds device limit");
-    if (uint64_t(width) * height > caps.rayTracingPipelineProperties.maxRayDispatchInvocationCount / depth)
-        throw std::out_of_range("Ray tracing invocation count exceeds device limit");
+    validateDimensions(ktm::uvec3(width, height, depth));
     return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::Trace>(state, ktm::uvec3(width, height, depth)));
 }
 

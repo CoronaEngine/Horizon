@@ -54,7 +54,7 @@ int32_t descriptorIndex(const PipelineBinding& binding)
             return ResourceManager::get(value)->bindlessIndex;
         else {
             const auto* image = ResourceManager::get(value);
-            return binding.table == 0 && (image->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)
+            return binding.table == RuntimeShaderLayout::sampledImageSet && (image->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)
                        ? image->sampledIndex : image->bindlessIndex;
         }
     }, binding.resource);
@@ -65,6 +65,9 @@ struct HardwareExecutor::Descriptor::Impl
 {
     PipelineResource resource;
     Use use;
+    std::optional<BindingSnapshot::Scene> scene;
+
+    explicit Impl(const BindingSnapshot::Scene& value) : use(Use::Read), scene(value) {}
 
     Impl(PipelineResource value, Use role) : resource(std::move(value)), use(role)
     {
@@ -85,6 +88,11 @@ struct HardwareExecutor::Descriptor::Impl
     }
 };
 
+Descriptor PipelineBinding::sceneDescriptor(const BindingSnapshot::Scene& scene)
+{
+    return Descriptor(std::make_shared<const Descriptor::Impl>(scene));
+}
+
 Descriptor HardwareBuffer::storeReadDescriptor() const { return Descriptor::Impl::create(*this, Descriptor::Use::Read); }
 Descriptor HardwareBuffer::storeWriteDescriptor() const { return Descriptor::Impl::create(*this, Descriptor::Use::Write); }
 Descriptor HardwareBuffer::storeReadWriteDescriptor() const { return Descriptor::Impl::create(*this, Descriptor::Use::ReadWrite); }
@@ -103,8 +111,10 @@ PipelineBinding::PipelineBinding(PipelineResource resource, EmbeddedShader::Ast:
 PipelineBinding::PipelineBinding(Descriptor::Impl descriptor)
     : resource(std::move(descriptor.resource))
 {
+    if (descriptor.scene) throw std::invalid_argument("Scene descriptors require a runtime shader binding");
     using Use = Descriptor::Use;
-    table = std::holds_alternative<HardwareBuffer>(resource) ? 1u : descriptor.use == Use::Sampled ? 0u : 2u;
+    table = std::holds_alternative<HardwareBuffer>(resource) ? RuntimeShaderLayout::storageBufferSet
+          : descriptor.use == Use::Sampled ? RuntimeShaderLayout::sampledImageSet : RuntimeShaderLayout::storageImageSet;
     switch (descriptor.use) {
     case Use::Read: case Use::Sampled: access = VK_ACCESS_2_SHADER_READ_BIT; break;
     case Use::Write: access = VK_ACCESS_2_SHADER_WRITE_BIT; break;
@@ -115,7 +125,7 @@ PipelineBinding::PipelineBinding(Descriptor::Impl descriptor)
 void PipelineBinding::applyFieldAccess(uint32_t set, uint32_t binding, EmbeddedShader::Ast::AccessPermissions declared, bool aliased)
 {
     using Access = EmbeddedShader::Ast::AccessPermissions;
-    if (binding != 0 || set != table)
+    if (binding != RuntimeShaderLayout::tableBinding || set != table)
         throw std::invalid_argument("Descriptor does not match the shader field's table");
     if (declared == Access::None && !aliased) return;
     VkAccessFlags2 allowed{};
@@ -214,7 +224,7 @@ void PipelineBindings::addLayout(const EmbeddedShader::ShaderCodeModule::ShaderR
         case BindType::storageBuffer: case BindType::rawBuffer: case BindType::storageTexture: break;
         default: continue;
         }
-        if (!info.binding && info.set < tableLimits.size() && info.elementCount &&
+        if (info.binding == RuntimeShaderLayout::tableBinding && info.set < tableLimits.size() && info.elementCount &&
             info.elementCount < tableLimits[info.set])
             tableLimits[info.set] = static_cast<uint32_t>(info.elementCount);
     }
@@ -238,24 +248,24 @@ BindingSnapshot::~BindingSnapshot()
 
 void BindingSnapshot::prepareDescriptors()
 {
+    std::lock_guard lock(prepareMutex);
     if (prepared) return;
     // An automatic slot belongs to its resource wrapper until retirement;
     // fixed bindings cannot overwrite it. Reuse it across binding snapshots.
     auto& manager = getHardwareContext().getMainDevice()->resourceManager;
     for (auto& binding : values) {
-        if (descriptorIndex(binding) >= 0) continue;
         if (auto buffer = std::get_if<HardwareBuffer>(&binding.resource))
             (void)manager.storeDescriptor(*ResourceManager::get(*buffer));
         else {
             auto& image = *ResourceManager::get(std::get<HardwareImage>(binding.resource));
-            if (binding.table == 0) manager.storeSampledDescriptor(image);
+            if (binding.table == RuntimeShaderLayout::sampledImageSet) manager.storeSampledDescriptor(image);
             else (void)manager.storeDescriptor(image);
         }
     }
     device = getHardwareContext().getMainDevice()->deviceManager.getLogicalDevice();
     constexpr VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                           VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
-    for (uint32_t tableIndex = 0; tableIndex < 3; ++tableIndex)
+    for (uint32_t tableIndex = 0; tableIndex < RuntimeShaderLayout::tableCount; ++tableIndex)
     {
         if (sets[tableIndex]) continue;
         const bool used = std::any_of(values.begin(), values.end(), [&](const auto& binding) {
@@ -284,8 +294,9 @@ void BindingSnapshot::prepareDescriptors()
             *position = index;
             binding.privateSlot = static_cast<uint32_t>(position - managed.begin());
         }
-        const auto capacity = static_cast<uint32_t>(slots.size());
-        VkDescriptorPoolSize size{types[tableIndex], capacity};
+        // PARTIALLY_BOUND lets us populate only the used slots. The shared
+        // layout still has a fixed count, which the pool must accommodate.
+        VkDescriptorPoolSize size{types[tableIndex], table.capacity};
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
         poolInfo.maxSets = 1;
@@ -293,11 +304,7 @@ void BindingSnapshot::prepareDescriptors()
         poolInfo.pPoolSizes = &size;
         VkDescriptorPool pool{};
         coronaHardwareCheck(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool));
-        VkDescriptorSetVariableDescriptorCountAllocateInfo count{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO};
-        count.descriptorSetCount = 1;
-        count.pDescriptorCounts = &capacity;
         VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        allocate.pNext = &count;
         allocate.descriptorPool = pool;
         allocate.descriptorSetCount = 1;
         allocate.pSetLayouts = &table.descriptorSetLayout;
@@ -314,6 +321,7 @@ void BindingSnapshot::prepareDescriptors()
             if (slots[destination] < 0) continue;
             VkCopyDescriptorSet slot{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
             slot.srcSet = table.descriptorSet;
+            slot.srcBinding = slot.dstBinding = RuntimeShaderLayout::tableBinding;
             slot.srcArrayElement = static_cast<uint32_t>(slots[destination]);
             slot.dstSet = sets[tableIndex];
             slot.dstArrayElement = destination;
@@ -322,6 +330,19 @@ void BindingSnapshot::prepareDescriptors()
         }
     }
     prepared = true;
+}
+
+void bindShaderTables(VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout layout,
+                      const BindingSnapshot* snapshot, VkDescriptorSet parameters)
+{
+    using Layout = RuntimeShaderLayout;
+    std::array<VkDescriptorSet, Layout::tableCount + 1> sets{};
+    const auto& tables = getHardwareContext().getMainDevice()->resourceManager.bindlessDescriptors;
+    for (size_t i = 0; i < Layout::tableCount; ++i)
+        sets[i] = snapshot && snapshot->sets[i] ? snapshot->sets[i] : tables[i].descriptorSet;
+    sets[Layout::parameterSet] = parameters;
+    vkCmdBindDescriptorSets(command, point, layout, 0, Layout::tableCount + uint32_t(parameters != VK_NULL_HANDLE),
+                            sets.data(), 0, nullptr);
 }
 
 void BindingSnapshot::writeParameters(std::span<uint8_t> pushConstants, std::span<uint8_t> uniformBytes) const
@@ -348,8 +369,8 @@ std::vector<uint8_t> copyParameterBytes(const uint8_t* data, size_t size)
 VkDescriptorSetLayout createUniformSnapshotLayout(VkDevice device, bool uniform, bool scene)
 {
     const VkDescriptorSetLayoutBinding bindings[]{
-        {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_ALL, nullptr},
+        {RuntimeShaderLayout::uniformBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr},
+        {RuntimeShaderLayout::sceneBinding, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_ALL, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     info.bindingCount = uint32_t(uniform) + uint32_t(scene);
@@ -399,6 +420,7 @@ void UniformSnapshot::prepare(std::span<const uint8_t> bytes, VkDescriptorSetLay
         write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet = set;
         write.descriptorCount = 1;
+        write.dstBinding = RuntimeShaderLayout::uniformBinding;
         write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         write.pBufferInfo = &info;
     }
@@ -406,7 +428,7 @@ void UniformSnapshot::prepare(std::span<const uint8_t> bytes, VkDescriptorSetLay
         auto& write = writes[count++];
         write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &as};
         write.dstSet = set;
-        write.dstBinding = 1;
+        write.dstBinding = RuntimeShaderLayout::sceneBinding;
         write.descriptorCount = 1;
         write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     }
@@ -417,6 +439,7 @@ std::shared_ptr<UniformSnapshot> UniformSnapshotPool::acquire(std::span<const ui
                                                               VkAccelerationStructureKHR scene)
 {
     if (bytes.empty() && !scene) return {};
+    std::lock_guard lock(mutex);
     if (!slots.empty()) {
         // Immutable bytes and descriptor sets can serve multiple in-flight invocations.
         const auto& latest = slots[next ? next - 1 : slots.size() - 1];
@@ -439,8 +462,81 @@ std::shared_ptr<UniformSnapshot> UniformSnapshotPool::acquire(std::span<const ui
     return slot;
 }
 
+void BindingSnapshot::captureRuntime(VkPipelineStageFlags2 stages, std::vector<uint8_t>& pushConstant,
+                                     std::vector<uint8_t>& uniformBytes, std::span<const Compute::Binding> resources,
+                                     std::span<const std::byte> arguments, uint32_t argumentAddressOffset,
+                                     std::span<const Compute::ArgumentPointer> pointers)
+{
+    using Target = Compute::Target;
+    if (arguments.size() > UINT32_MAX) throw std::length_error("Runtime arguments exceed the buffer size limit");
+    auto bytes = copyParameterBytes(reinterpret_cast<const uint8_t*>(arguments.data()), arguments.size());
+    const auto patch = [&](Target target, uint32_t offset, auto value) {
+        auto* block = target == Target::Push ? &pushConstant : target == Target::Uniform ? &uniformBytes :
+                      target == Target::Arguments ? &bytes : nullptr;
+        if (!block || offset > block->size() || sizeof(value) > block->size() - offset)
+            throw std::out_of_range("Runtime resource patch exceeds its parameter block");
+        std::memcpy(block->data() + offset, &value, sizeof(value));
+    };
+
+    // Resolve each patch once. The same snapshot owns the handles and declares
+    // their access to the barrier planner, including indirect/bindless resources.
+    values.reserve(resources.size() + 1);
+    const auto retain = [&](const HardwareExecutor::Descriptor& descriptor) -> PipelineBinding& {
+        auto& binding = values.emplace_back(descriptor);
+        binding.stages = stages;
+        return binding;
+    };
+    for (const auto& resource : resources) {
+        if (resource.indexMask && (!resource.narrowIndex || (resource.indexMask & RuntimeShaderLayout::indexMask)))
+            throw std::invalid_argument("Descriptor tag overlaps the index or is not narrow");
+        const auto& native = resource.descriptor.impl_;
+        if (native && native->scene) {
+            if (resource.narrowIndex || resource.bufferOffset)
+                throw std::invalid_argument("Scene bindings require a full address without offsets");
+            const auto address = captureScene(*native->scene, stages);
+            if (resource.target != Target::KeepAlive) patch(resource.target, resource.offset, address);
+            continue;
+        }
+        auto& binding = retain(resource.descriptor);
+        if (resource.target == Target::KeepAlive) continue;
+        if (auto* buffer = std::get_if<HardwareBuffer>(&binding.resource); buffer && !resource.narrowIndex) {
+            if (resource.bufferOffset >= buffer->getElementCount() * buffer->getElementSize())
+                throw std::out_of_range("Runtime binding starts outside the buffer");
+            patch(resource.target, resource.offset, ResourceManager::addressOf(*buffer) + resource.bufferOffset);
+            continue;
+        }
+        if (resource.bufferOffset) throw std::invalid_argument("Descriptor indices do not take a buffer offset");
+        int32_t index;
+        if (auto* buffer = std::get_if<HardwareBuffer>(&binding.resource)) {
+            auto* value = ResourceManager::get(*buffer);
+            index = value->resourceManager->storeDescriptor(*value);
+        } else {
+            auto* image = ResourceManager::get(std::get<HardwareImage>(binding.resource));
+            index = binding.table == RuntimeShaderLayout::sampledImageSet ? image->resourceManager->storeSampledDescriptor(*image)
+                                       : image->resourceManager->storeDescriptor(*image);
+        }
+        if (static_cast<uint32_t>(index) >= RuntimeShaderLayout::indexMask)
+            throw std::out_of_range("Descriptor index exceeds the runtime shader layout");
+        if (resource.narrowIndex) patch(resource.target, resource.offset, static_cast<uint32_t>(index) | resource.indexMask);
+        else patch(resource.target, resource.offset, static_cast<uint64_t>(index));
+    }
+    if (!bytes.empty()) {
+        auto upload = HardwareBuffer::parameterUpload(static_cast<uint32_t>(bytes.size()));
+        const auto address = ResourceManager::addressOf(upload);
+        if (argumentAddressOffset != UINT32_MAX) patch(Target::Push, argumentAddressOffset, address);
+        for (const auto& pointer : pointers) {
+            if (pointer.argumentOffset >= bytes.size()) throw std::out_of_range("Invalid runtime argument pointer");
+            patch(pointer.target, pointer.offset, address + pointer.argumentOffset);
+        }
+        if (!upload.copyFromData(bytes.data(), bytes.size()))
+            throw std::runtime_error("Runtime arguments require a mapped upload buffer");
+        retain(upload.storeReadDescriptor());
+    } else if (!pointers.empty()) throw std::invalid_argument("Argument pointers require argument storage");
+}
+
 void BindingSnapshot::resolveResourceUses(ResourceAccessList& result) const
 {
+    if (!scenes.empty()) resolveScenes(result);
     for (const auto& binding : values) {
         if (!binding.access) continue;
         if (const auto* buffer = std::get_if<HardwareBuffer>(&binding.resource))

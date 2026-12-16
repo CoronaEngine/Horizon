@@ -197,11 +197,8 @@ template<typename T>
                                                                                                         \
         OC_MAKE_MEMBER_GETTER(offset, )                                                                 \
                                                                                                         \
-        [[nodiscard]] TBuffer view() const noexcept {                                                   \
-            return TBuffer{buffer_view_.handle(),                                                       \
-                           offset_,                                                                     \
-                           view_size_,                                                                  \
-                           buffer_view_.total_size()};                                                  \
+        [[nodiscard]] TBuffer view() const {                                                            \
+            return buffer_view_.view(offset_, size_in_byte());                                          \
         }                                                                                               \
                                                                                                         \
         [[nodiscard]] ocarina::uint size_in_byte() const noexcept {                                     \
@@ -311,19 +308,22 @@ OC_MAKE_ATOMIC_SOA_VIEW(template<typename T OC_COMMA std::size_t N OC_COMMA type
                                                                                        \
     public:                                                                            \
         MAP(OC_MAKE_STRUCT_SOA_VIEW_MEMBER, first_member, ##__VA_ARGS__)               \
-                                                                                       \
+    private:                                                                           \
+        TBuffer source_{};                                                             \
+        ocarina::uint start_{};                                                        \
     public:                                                                            \
         SOAView() = default;                                                           \
         explicit SOAView(TBuffer bv, ocarina::uint view_size = ocarina::InvalidUI32,   \
                          ocarina::uint ofs = 0u, ocarina::uint stride = 0u) {          \
+            source_ = bv;                                                              \
+            start_ = ofs;                                                              \
             view_size = ocarina::min(uint(bv.size_in_byte()), view_size);              \
             stride = ocarina::resolved_soa_stride<struct_type>(stride);                \
             MAP(OC_MAKE_STRUCT_SOA_VIEW_CONSTRUCT, first_member, ##__VA_ARGS__)        \
         }                                                                              \
                                                                                        \
-        [[nodiscard]] TBuffer view() const noexcept {                                  \
-            return TBuffer{first_member.view().handle(), first_member.view().offset(), \
-                           size_in_byte(), first_member.view().total_size()};          \
+        [[nodiscard]] TBuffer view() const {                                           \
+            return source_.view(start_, size_in_byte());                               \
         }                                                                              \
                                                                                        \
         [[nodiscard]] ocarina::uint size_in_byte() const noexcept {                    \
@@ -344,15 +344,18 @@ OC_MAKE_ATOMIC_SOA_VIEW(template<typename T OC_COMMA std::size_t N OC_COMMA type
                                                                              \
     private:                                                                 \
         ocarina::array<ocarina::SOAView<element_type, TBuffer>, N> array_{}; \
-                                                                             \
+        TBuffer source_{};                                                   \
+        uint start_{};                                                       \
     public:                                                                  \
         SOAView() = default;                                                 \
         explicit SOAView(TBuffer bv, uint view_size = ocarina::InvalidUI32,  \
                          uint offset = 0u, uint stride = 0u) {               \
-            view_size = ocarina::min(bv.size_in_byte(), view_size);          \
+            source_ = bv;                                                    \
+            start_ = offset;                                                 \
+            view_size = ocarina::min(uint(bv.size_in_byte()), view_size);    \
             stride = ocarina::resolved_soa_stride<struct_type>(stride);      \
             for (uint i = 0; i < N; ++i) {                                   \
-                array_[i] = ocarina::SOAView{bv, view_size, offset, stride}; \
+                array_[i] = ocarina::SOAView<element_type, TBuffer>{bv, view_size, offset, stride};\
                 offset += array_[i].size_in_byte();                          \
             }                                                                \
         }                                                                    \
@@ -363,10 +366,8 @@ OC_MAKE_ATOMIC_SOA_VIEW(template<typename T OC_COMMA std::size_t N OC_COMMA type
             }                                                                \
             return ret;                                                      \
         }                                                                    \
-        [[nodiscard]] TBuffer view() const noexcept {                        \
-            auto first_view = array_[0].view();                              \
-            return TBuffer{first_view.handle(), first_view.offset(),         \
-                           size_in_byte(), first_view.total_size()};         \
+        [[nodiscard]] TBuffer view() const {                                 \
+            return source_.view(start_, size_in_byte());                     \
         }                                                                    \
         [[nodiscard]] auto operator[](size_t index) const noexcept {         \
             return array_[index];                                            \
@@ -461,11 +462,15 @@ public:
 
 private:
     array<SOAView<column_type, TBuffer>, M> array_{};
+    TBuffer source_{};
+    uint start_{};
 
 public:
     SOAView() = default;
     explicit SOAView(TBuffer buffer, uint view_size = InvalidUI32,
                      uint offset = 0u, uint stride = 0u) {
+        source_ = buffer;
+        start_ = offset;
         view_size = min(uint(buffer.size_in_byte()), view_size);
         stride = resolved_soa_stride<struct_type>(stride);
         for (uint i = 0; i < M; ++i) {
@@ -474,9 +479,8 @@ public:
         }
     }
 
-    [[nodiscard]] TBuffer view() const noexcept {
-        auto first_view = array_[0].view();
-        return TBuffer{first_view.handle(), first_view.offset(), size_in_byte(), first_view.total_size()};
+    [[nodiscard]] TBuffer view() const {
+        return source_.view(start_, size_in_byte());
     }
 
     [[nodiscard]] uint size_in_byte() const noexcept {

@@ -1,5 +1,5 @@
 #include "ast/function.h"
-#include "backends/vulkan_compute/ast_to_slang_source.h"
+#include "generator/slang/ast_to_slang_source.h"
 #include "dsl/dsl.h"
 
 #include <cstdlib>

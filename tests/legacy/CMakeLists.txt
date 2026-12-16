@@ -1,5 +1,6 @@
 add_executable(horizon-test-legacy test_legacy.cpp test_public_headers.cpp)
-target_link_libraries(horizon-test-legacy PRIVATE Horizon)
+# The white-box checks inspect native queue and barrier state.
+target_link_libraries(horizon-test-legacy PRIVATE Horizon horizon::volk horizon::vma)
 target_include_directories(horizon-test-legacy PRIVATE
     "${PROJECT_SOURCE_DIR}/tests"
     "${PROJECT_SOURCE_DIR}/src"

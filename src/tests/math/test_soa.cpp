@@ -1,4 +1,3 @@
-#include "tests/backend_test.h"
 //
 // Created by Zero on 2025/03/25.
 //
@@ -11,11 +10,9 @@
 #include "core/type_system/precision_policy.h"
 #include "core/type_system/type_desc.h"
 #include "dsl/dsl.h"
-#include "rhi/common.h"
-#include "rhi/resources/dynamic_buffer.h"
 #include "math/base.h"
 #include "core/runtime/platform.h"
-#include "rhi/context.h"
+#include "dsl/compiler/compute.h"
 
 using namespace ocarina;
 
@@ -322,7 +319,7 @@ static int test_policy_aware_soa_layout() {
     return failures;
 }
 
-static int test_dynamic_buffer_real_layout(Device &device) {
+static int test_dynamic_buffer_real_layout(HardwareExecutor &gpu) {
     std::cout << "=== test_dynamic_buffer_real_layout ===" << std::endl;
     int failures = 0;
 
@@ -344,15 +341,10 @@ static int test_dynamic_buffer_real_layout(Device &device) {
             }
         }
 
-        auto buffer = device.create_dynamic_buffer<DynamicRealRecord>(storage_policy,
-                                                                      records.size(),
-                                                                      std::string{"test_soa_dynamic_buffer_"} +
-                                                                          policy_suffix(policy));
-        auto stats = buffer.sync_immediately(host);
-        if (!host.bytes().empty() && stats.uploaded_bytes == 0u) {
-            std::cerr << "  FAIL: expected sync upload activity for policy " << policy_suffix(policy) << std::endl;
-            ++failures;
-        }
+        HardwareBuffer storage;
+        gpu << storage.createDeviceLocal(HardwareBuffer::Usage::StorageBuffer, host.bytes().data(),
+                                         host.storage_size_bytes(), sizeof(std::byte));
+        DynamicBuffer<DynamicRealRecord> buffer{storage, host.upload_view()};
 
         if (buffer.logical_type() != Type::of<DynamicRealRecord>()) {
             std::cerr << "  FAIL: logical type mismatch for policy " << policy_suffix(policy) << std::endl;
@@ -372,7 +364,10 @@ static int test_dynamic_buffer_real_layout(Device &device) {
         }
 
         vector<std::byte> downloaded(host.bytes().size());
-        buffer.byte_view().download(downloaded.data(), 0u, false)->accept(*buffer.device()->command_visitor());
+        HardwareBuffer readback(host.storage_size_bytes(), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+        gpu << storage.copyTo(readback);
+        gpu.commit().wait();
+        if (!readback.copyToData(downloaded)) throw std::runtime_error("Dynamic buffer readback failed");
         if (!equal_bytes(host.bytes(), downloaded)) {
             std::cerr << "  FAIL: raw dynamic buffer byte roundtrip mismatch for policy "
                       << policy_suffix(policy) << std::endl;
@@ -386,13 +381,12 @@ static int test_dynamic_buffer_real_layout(Device &device) {
     return failures;
 }
 
-static int test_buffer_read_write(Device &device, Stream &stream) {
+static int test_buffer_read_write(HardwareExecutor &gpu) {
     std::cout << "=== test_buffer_read_write ===" << std::endl;
     int failures = 0;
 
     constexpr uint count = 64u;
-    auto src = device.create_buffer<float4>(count, "test_soa_buffer_src");
-    auto dst = device.create_buffer<float4>(count, "test_soa_buffer_dst");
+    HardwareBuffer dst(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
 
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
@@ -400,7 +394,7 @@ static int test_buffer_read_write(Device &device, Stream &stream) {
         float value = static_cast<float>(index);
         host_src[index] = make_float4(value, value + 1.f, value + 2.f, value + 3.f);
     }
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, HardwareBuffer::Usage::StorageBuffer);
 
     Kernel kernel = [&](BufferVar<float4> input, BufferVar<float4> output, Uint n) {
         Uint index = dispatch_id();
@@ -410,11 +404,14 @@ static int test_buffer_read_write(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_buffer_read_write");
-    stream << shader(src, dst, count).dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_buffer_read_write");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, src, dst, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst)) throw std::runtime_error("Failed to read dst");
 
     for (uint index = 0; index < count; ++index) {
         float value = static_cast<float>(index);
@@ -431,13 +428,12 @@ static int test_buffer_read_write(Device &device, Stream &stream) {
     return failures;
 }
 
-static int test_byte_buffer_read_write(Device &device, Stream &stream) {
+static int test_byte_buffer_read_write(HardwareExecutor &gpu) {
     std::cout << "=== test_byte_buffer_read_write ===" << std::endl;
     int failures = 0;
 
     constexpr uint count = 32u;
-    auto src = device.create_byte_buffer(count * sizeof(float4), "test_soa_byte_buffer_src");
-    auto dst = device.create_byte_buffer(count * sizeof(float4), "test_soa_byte_buffer_dst");
+    HardwareBuffer dst(count * sizeof(float4), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
 
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
@@ -445,7 +441,7 @@ static int test_byte_buffer_read_write(Device &device, Stream &stream) {
         float value = static_cast<float>(index * 2u);
         host_src[index] = make_float4(value + 0.5f, value + 1.5f, value + 2.5f, value + 3.5f);
     }
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, HardwareBuffer::Usage::StorageBuffer);
 
     Kernel kernel = [&](ByteBufferVar input, ByteBufferVar output, Uint n) {
         Uint index = dispatch_id();
@@ -456,11 +452,14 @@ static int test_byte_buffer_read_write(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_byte_buffer_read_write");
-    stream << shader(src, dst, count).dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_byte_buffer_read_write");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, src, dst, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst)) throw std::runtime_error("Failed to read dst");
 
     for (uint index = 0; index < count; ++index) {
         float4 expected = host_src[index] * 2.f;
@@ -476,20 +475,19 @@ static int test_byte_buffer_read_write(Device &device, Stream &stream) {
     return failures;
 }
 
-static int test_aos_view_var_read_write(Device &device, Stream &stream) {
+static int test_aos_view_var_read_write(HardwareExecutor &gpu) {
     std::cout << "=== test_aos_view_var_read_write ===" << std::endl;
     int failures = 0;
 
     constexpr uint count = 24u;
-    auto src = device.create_byte_buffer(count * sizeof(TestRecord), "test_soa_aos_src");
-    auto dst = device.create_byte_buffer(count * sizeof(TestRecord), "test_soa_aos_dst");
+    HardwareBuffer dst(count * sizeof(TestRecord), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
 
     vector<TestRecord> host_src(count);
     vector<TestRecord> host_dst(count);
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_test_record(index);
     }
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, HardwareBuffer::Usage::StorageBuffer);
 
     Kernel kernel = [&](ByteBufferVar input, ByteBufferVar output, Uint n) {
         Uint index = dispatch_id();
@@ -501,11 +499,14 @@ static int test_aos_view_var_read_write(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_aos_view_var_read_write");
-    stream << shader(src, dst, count).dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_aos_view_var_read_write");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, src, dst, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst)) throw std::runtime_error("Failed to read dst");
 
     for (uint index = 0; index < count; ++index) {
         if (!equal_record(host_dst[index], host_src[index])) {
@@ -520,13 +521,12 @@ static int test_aos_view_var_read_write(Device &device, Stream &stream) {
     return failures;
 }
 
-static int test_soa_view_var_read_write(Device &device, Stream &stream) {
+static int test_soa_view_var_read_write(HardwareExecutor &gpu) {
     std::cout << "=== test_soa_view_var_read_write ===" << std::endl;
     int failures = 0;
 
     constexpr uint count = 24u;
-    auto src = device.create_byte_buffer(count * sizeof(TestRecord), "test_soa_soa_src");
-    auto dst = device.create_byte_buffer(count * sizeof(TestRecord), "test_soa_soa_dst");
+    HardwareBuffer dst(count * sizeof(TestRecord), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
 
     vector<TestRecord> host_records(count);
     for (uint index = 0; index < count; ++index) {
@@ -534,7 +534,7 @@ static int test_soa_view_var_read_write(Device &device, Stream &stream) {
     }
     vector<std::byte> host_src = pack_records_soa(host_records);
     vector<std::byte> host_dst(count * sizeof(TestRecord));
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, HardwareBuffer::Usage::StorageBuffer);
 
     Kernel kernel = [&](ByteBufferVar input, ByteBufferVar output, Uint n) {
         Uint index = dispatch_id();
@@ -546,11 +546,14 @@ static int test_soa_view_var_read_write(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_soa_view_var_read_write");
-    stream << shader(src, dst, count).dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_soa_view_var_read_write");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, src, dst, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst)) throw std::runtime_error("Failed to read dst");
 
     vector<TestRecord> unpacked = unpack_records_soa(host_dst, count);
     for (uint index = 0; index < count; ++index) {
@@ -566,7 +569,7 @@ static int test_soa_view_var_read_write(Device &device, Stream &stream) {
     return failures;
 }
 
-static int test_soa_view_var_compact_padded_struct(Device &device, Stream &stream) {
+static int test_soa_view_var_compact_padded_struct(HardwareExecutor &gpu) {
     std::cout << "=== test_soa_view_var_compact_padded_struct ===" << std::endl;
     int failures = 0;
 
@@ -585,8 +588,7 @@ static int test_soa_view_var_compact_padded_struct(Device &device, Stream &strea
         ++failures;
     }
 
-    auto src = device.create_byte_buffer(count * compact_stride, "test_soa_compact_padded_src");
-    auto dst = device.create_byte_buffer(count * compact_stride, "test_soa_compact_padded_dst");
+    HardwareBuffer dst(count * compact_stride, sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
 
     vector<PaddedAtomicRecord> host_records(count);
     for (uint index = 0; index < count; ++index) {
@@ -594,7 +596,7 @@ static int test_soa_view_var_compact_padded_struct(Device &device, Stream &strea
     }
     vector<std::byte> host_src = pack_padded_atomic_records_soa(host_records);
     vector<std::byte> host_dst(count * compact_stride);
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, HardwareBuffer::Usage::StorageBuffer);
 
     Kernel kernel = [&](ByteBufferVar input, ByteBufferVar output, Uint n) {
         Uint index = dispatch_id();
@@ -606,11 +608,15 @@ static int test_soa_view_var_compact_padded_struct(Device &device, Stream &strea
         };
     };
 
-    auto shader = device.compile(kernel, "test_soa_view_var_compact_padded_struct");
-    stream << shader(src, dst, count).dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(),
+                                 "test_soa_view_var_compact_padded_struct");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, src, dst, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst)) throw std::runtime_error("Failed to read dst");
 
     if (!equal_bytes(host_src, host_dst)) {
         std::cerr << "  FAIL: SOA byte layout is not compact for padded struct" << std::endl;
@@ -631,24 +637,34 @@ static int test_soa_view_var_compact_padded_struct(Device &device, Stream &strea
     return failures;
 }
 
-int main(int argc, char *argv[]) {
+static int test_soa_subview() {
+    constexpr size_t prefix = 16u;
+    constexpr size_t bytes = 3u * sizeof(TestRecord);
+    HardwareBuffer source(prefix + bytes, sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    ByteBuffer region{source, prefix, bytes};
+    auto fields = make_soa_view<TestRecord>(region);
+    const auto lhs = fields.lhs.view();
+    const auto rhs = fields.rhs.view();
+    return lhs.offset() != prefix || lhs.size() != bytes / 2u ||
+           rhs.offset() != prefix + bytes / 2u || rhs.size() != bytes / 2u ||
+           fields.view().offset() != prefix || fields.view().size() != bytes;
+}
+
+int main() {
     int total_failures = 0;
 
     total_failures += test_buffer_storage_basic();
     total_failures += test_policy_aware_soa_layout();
 
-    RHIContext &context = RHIContext::instance();
-    Device device = create_test_device();
-    Stream stream = device.create_stream();
-    Env::printer().init(device);
-    Env::debugger().init(device);
+    HardwareExecutor gpu;
 
-    total_failures += test_dynamic_buffer_real_layout(device);
-    total_failures += test_buffer_read_write(device, stream);
-    total_failures += test_byte_buffer_read_write(device, stream);
-    total_failures += test_aos_view_var_read_write(device, stream);
-    total_failures += test_soa_view_var_read_write(device, stream);
-    total_failures += test_soa_view_var_compact_padded_struct(device, stream);
+    total_failures += test_soa_subview();
+    total_failures += test_dynamic_buffer_real_layout(gpu);
+    total_failures += test_buffer_read_write(gpu);
+    total_failures += test_byte_buffer_read_write(gpu);
+    total_failures += test_aos_view_var_read_write(gpu);
+    total_failures += test_soa_view_var_read_write(gpu);
+    total_failures += test_soa_view_var_compact_padded_struct(gpu);
 
     std::cout << "\n==================" << std::endl;
     if (total_failures == 0) {

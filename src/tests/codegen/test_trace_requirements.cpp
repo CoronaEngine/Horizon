@@ -1,9 +1,9 @@
 #include "ast/function.h"
 #include "ast/function_requirements.h"
-#include "backends/vulkan_compute/ast_to_slang_source.h"
-#include "backends/vulkan_compute/slang_compiler.h"
-#include "backends/vulkan_compute/trace_requirements.h"
-#include "backends/vulkan_compute/vk_shader_parameters.h"
+#include "generator/slang/ast_to_slang_source.h"
+#include "generator/slang/slang_compiler.h"
+#include "generator/slang/trace_requirements.h"
+#include "generator/slang/shader_parameters.h"
 #include "dsl/dsl.h"
 #include <future>
 #include <iostream>
@@ -25,12 +25,10 @@ void invoke(const shared_ptr<Function> &callee) {
 }
 
 void requirements() {
-    // A discarded trace expression sets the legacy marker but emits no trace.
-    const auto marked = Function::define_kernel([] {
-        Function::current()->call_builtin(Type::of<bool>(), CallOp::TRACE_OCCLUSION, {});
+    const auto discarded = Function::define_kernel([] {
+        (void)Function::current()->call_builtin(Type::of<bool>(), CallOp::TRACE_OCCLUSION, {});
     });
-    check(marked->is_raytracing(), "fixture must have the legacy trace marker");
-    check(!analyze_function_requirements(*marked).uses_trace, "discarded trace selected a tracing mode");
+    check(!analyze_function_requirements(*discarded).uses_trace, "discarded trace selected a tracing mode");
 
     // Both public trace APIs can be reached through two layers of callables.
     auto check_trace = [](auto trace) {
@@ -85,12 +83,25 @@ void requirements() {
         }
     }
 
+    const auto header_count = std::count_if(r.diagnostic_sources.begin(), r.diagnostic_sources.end(),
+        [](const string &message) { return message.find("custom header 'opaque.slang'") != string::npos; });
+    check(header_count == 1, "a propagated header was reported again on a caller");
+
     const auto shared = Function::define_kernel([] {
         auto *f = Function::current();
         auto *loop = f->loop();
         f->with(loop->body(), [&] { (void)f->shared(Type::of<uint>()); });
     });
     check(analyze_function_requirements(*shared).requires_compute_workgroups, "nested shared declaration missed");
+    const auto trace_then_shared = Function::define_kernel([] {
+        Var<Accel> scene{detail::ArgumentCreation{}};
+        Var<Ray> ray{detail::ArgumentCreation{}};
+        (void)scene.trace_occlusion(ray);
+        (void)Function::current()->shared(Type::of<uint>());
+    });
+    const auto mixed = analyze_function_requirements(*trace_then_shared);
+    check(mixed.uses_trace && mixed.requires_compute_workgroups && !native_trace_compatible(mixed),
+          "shared memory declared after a trace must require compute workgroups");
     const auto explicit_groups = Function::define_kernel([] { Function::current()->require_ray_query_compute_workgroups(); });
     check(!native_trace_compatible(analyze_function_requirements(*explicit_groups)), "explicit workgroup requirement missed");
     const auto dispatch = Function::define_kernel([] {
@@ -143,6 +154,26 @@ void subgroup_requirements() {
     check(source.find("WaveActiveSum(") != string::npos, "hardware subgroup sum could not emit without warp32");
 }
 
+void argument_layout_boundary() {
+    for (uint count : {24u, 25u}) {
+        const auto kernel = Function::define_kernel([&] {
+            for (uint i = 0; i < count; ++i) {
+                auto *f = Function::current();
+                auto *arg = f->argument(Type::of<uint>());
+                f->expr_statement(arg);
+            }
+        });
+        const ShaderParameterLayout layout{*kernel};
+        check(layout.extent == count * sizeof(uint), "argument extent includes dispatch metadata");
+        const bool fits = count == 24u;
+        check(layout.is_inline() == fits, "inline parameter boundary must be 96 bytes");
+        check(layout.push_bytes() == (fits ? 128u : 32u), "unexpected push constant range");
+        auto source = AstToSlangSource::generate(*kernel, {}, false, true).source;
+        check((source.find("uint words[24u]") != string::npos) == fits, "inline parameter block size mismatch");
+        check((source.find("oc_push.params + offset") != string::npos) == !fits, "indirect parameter load mismatch");
+    }
+}
+
 void per_compile_uniform_layout() {
     // Match the existing NRD type policy without depending on the external NRD project.
     string record = "struct<vision::reblur::edsl::SharedConstants,16,false,false";
@@ -155,17 +186,15 @@ void per_compile_uniform_layout() {
         f->expr_statement(f->member(Type::of<uint>(), constants, 71));
     });
     kernel->set_description("ordinary-ast-description");
-    const string qualified = "NRD-EDSL-REBLUR-PerCompile";
-    const string ordinary = "ordinary-compile";
-    for (const auto &name : {qualified, ordinary}) {
-        const bool uniform = name == qualified;
-        const VkShaderParameterLayout layout{*kernel, name};
-        check(!layout.is_inline() && layout.uniform_bytes == (uniform ? 832u : 0u),
-              "per-call name did not select the expected parameter transport");
+    const ShaderParameterLayout layout{*kernel};
+    check(!layout.is_inline() && layout.extent == 832u && layout.push_bytes() == 32u,
+          "large records must use the indirect argument layout");
+    for (const auto *name : {"NRD-EDSL-REBLUR-PerCompile", "ordinary-compile"}) {
         for (auto mode : {ShaderExecutionMode::Compute, ShaderExecutionMode::RayTracingPipeline}) {
             const auto source = AstToSlangSource::generate(*kernel, {{}, mode, name}, false, true).source;
-            check((source.find("[[vk::binding(0, 1)]] cbuffer OCReadonlyParameters") != string::npos) == uniform,
-                  "Slang source disagrees with the per-call parameter transport");
+            check(source.find("oc_push.params + offset") != string::npos &&
+                  source.find("vk::binding(0, 1)") == string::npos,
+                  "large parameters must leave Horizon's buffer descriptor table available");
         }
     }
     check(kernel->description() == "ordinary-ast-description", "parameter policy changed the AST description");
@@ -205,6 +234,7 @@ int main() {
     requirements();
     typed_texture_requirements();
     subgroup_requirements();
+    argument_layout_boundary();
     per_compile_uniform_layout();
     concurrent_emission();
     const auto discarded = Function::define_callable([] {

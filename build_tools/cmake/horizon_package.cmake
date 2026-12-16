@@ -47,13 +47,13 @@ install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/"
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/Helicon/"
     DESTINATION "${HORIZON_PACKAGE_INCLUDE_DIR}/horizon"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
-install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/"
-    DESTINATION "${HORIZON_PACKAGE_INCLUDE_DIR}/horizon/src"
-    FILES_MATCHING
-        PATTERN "*.h"
-        PATTERN "*.hpp"
-        PATTERN "*.inl"
-    PATTERN "tests" EXCLUDE)
+# Keep the installed source-style include paths limited to public modules.
+# In particular, hardware implementation headers must never enter this tree.
+foreach(_module IN ITEMS ast core dsl generator hotfix math)
+    install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/${_module}"
+        DESTINATION "${HORIZON_PACKAGE_INCLUDE_DIR}/horizon/src"
+        FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" PATTERN "*.inl")
+endforeach()
 
 # ------------------------------------------------------------------------------
 # Third-party headers required by Horizon / Ocarina public headers. They live
@@ -65,9 +65,7 @@ foreach(_relative IN ITEMS
         pfr/include/boost
         quill/include/quill
         spirv-tools/include/spirv-tools
-        spirv-headers/include/spirv
-        vulkan-headers/include/vulkan
-        vulkan-headers/include/vk_video)
+        spirv-headers/include/spirv)
     if(NOT EXISTS "${HORIZON_THIRD_PARTY_DIR}/${_relative}")
         message(FATAL_ERROR
             "[Horizon] Missing package header directory: ${HORIZON_THIRD_PARTY_DIR}/${_relative}")
@@ -83,14 +81,6 @@ install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/quill/include/quill"
 install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/spirv-tools/include/spirv-tools"
     DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
 install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/spirv-headers/include/spirv"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/vulkan-headers/include/vulkan"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/vulkan-headers/include/vk_video"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-install(FILES "${HORIZON_THIRD_PARTY_DIR}/volk/volk.h"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-install(FILES "${HORIZON_THIRD_PARTY_DIR}/vulkan-memory-allocator/include/vk_mem_alloc.h"
     DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
 if(NOT EXISTS "${HORIZON_SLANG_ROOT}/include/slang.h")
     message(FATAL_ERROR "[Horizon] Slang SDK headers not found at ${HORIZON_SLANG_ROOT}/include")
@@ -146,11 +136,11 @@ else()
 endif()
 
 # ------------------------------------------------------------------------------
-# Ocarina shared libraries and Vulkan backend module
+# Ocarina libraries and shader assets
 # ------------------------------------------------------------------------------
 if(HORIZON_BUILD_OCARINA)
     foreach(_target IN ITEMS ocarina ocarina-core ocarina-math ocarina-ast
-            ocarina-dsl ocarina-generator ocarina-rhi ocarina-backend-vulkan-compute)
+            ocarina-dsl ocarina-generator)
         if(NOT TARGET ${_target})
             message(FATAL_ERROR "[Horizon] Required Ocarina target is missing: ${_target}")
         endif()
@@ -162,16 +152,13 @@ if(HORIZON_BUILD_OCARINA)
         ocarina-ast
         ocarina-dsl
         ocarina-generator
-        ocarina-rhi
-        ocarina-backend-vulkan-compute
         ARCHIVE DESTINATION "${HORIZON_PACKAGE_LIB_DIR}"
         LIBRARY DESTINATION "${HORIZON_PACKAGE_LIB_DIR}"
         RUNTIME DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
-    # The Ocarina Vulkan backend loads these device-side Slang modules next to
-    # its module; runtime helpers also deploy them beside an executable.
-    install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/backends/vulkan_compute/builtin/slang"
+    # Ship builtins in both runtime locations for installed consumers.
+    install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/generator/slang/builtin/slang"
         DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
-    install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/backends/vulkan_compute/builtin/slang"
+    install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/generator/slang/builtin/slang"
         DESTINATION "${HORIZON_PACKAGE_LIB_DIR}")
     if(WIN32 AND TARGET Vulkan::Loader)
         install(FILES "$<TARGET_FILE:Vulkan::Loader>"
@@ -222,11 +209,7 @@ install(TARGETS Horizon Helicon horizon-logging
     EXPORT HorizonTargets
     ARCHIVE DESTINATION "${HORIZON_PACKAGE_LIB_DIR}"
     LIBRARY DESTINATION "${HORIZON_PACKAGE_LIB_DIR}"
-    RUNTIME DESTINATION "${HORIZON_PACKAGE_BIN_DIR}"
-    INCLUDES DESTINATION "${HORIZON_PACKAGE_INCLUDE_DIR}"
-        "${HORIZON_PACKAGE_INCLUDE_DIR}/horizon"
-        "${HORIZON_PACKAGE_INCLUDE_DIR}/horizon/src"
-        "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
+    RUNTIME DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
 
 install(EXPORT HorizonTargets
     FILE HorizonTargets.cmake
@@ -242,9 +225,7 @@ if(HORIZON_BUILD_OCARINA)
         ocarina-math
         ocarina-ast
         ocarina-dsl
-        ocarina-generator
-        ocarina-rhi
-        ocarina-backend-vulkan-compute)
+        ocarina-generator)
     if(WIN32 AND TARGET Vulkan::Loader)
         list(APPEND _horizon_package_artifacts Vulkan::Loader)
     endif()

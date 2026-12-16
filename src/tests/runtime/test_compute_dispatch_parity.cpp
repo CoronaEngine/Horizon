@@ -1,7 +1,6 @@
 #include "tests/backend_test.h"
-#include "tests/warp32_test.h"
 #include "dsl/dsl.h"
-#include "rhi/context.h"
+#include "dsl/compiler/compute.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -33,8 +32,23 @@ void expect_sentinel(uint4 value) {
         require(value[channel] == sentinel, "unlaunched coordinate or buffer guard was overwritten");
 }
 
-void test_layout_cases(Device &device, const char *backend, const char *name,
-                       uint3 grid, uint3 block, const vector<uint3> &dimensions, bool fit = false) {
+void test_reconfigured_kernel() {
+    Kernel kernel = [](BufferVar<uint> out) { out.write(dispatch_id(), dispatch_id()); };
+    const auto caps = ComputePipeline<>::capabilities();
+    kernel.function()->configure(make_uint3(2u, 1u, 1u), make_uint3(64u, 1u, 1u));
+    const auto first = compile_kernel(kernel, caps, "two-groups");
+    kernel.function()->configure(make_uint3(1u), make_uint3(128u, 1u, 1u));
+    const auto second = compile_kernel(kernel, caps, "one-group");
+    const HardwareBuffer output(128u, sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
+    const auto a = first.encode(128u, output);
+    const auto b = second.encode(128u, output);
+    require(a.parts.size() == 1u && a.parts[0].groups[0] == 2u &&
+            b.parts.size() == 1u && b.parts[0].groups[0] == 1u,
+            "a compiled program lost its original grid after reconfiguring the kernel");
+}
+
+void test_layout_cases(const char *backend, const char *name,
+                       uint3 grid, uint3 block, const vector<uint3> &dimensions) {
     // Callables must see the caller's dispatch/group coordinates too.
     Callable coordinates = [] {
         return make_uint4(block_idx().x, thread_idx().y, thread_id(), dispatch_id());
@@ -48,24 +62,27 @@ void test_layout_cases(Device &device, const char *backend, const char *name,
         out.write(i * record_count + 4u, coordinates());
     };
     kernel.function()->configure(grid, block);
-    auto shader = device.compile(kernel, string("compute-dispatch-") + name);
-    if (fit) shader.compute_fit_size();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), string("compute-dispatch-") + name);
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     const auto actual_configured_block = kernel.function()->block_dim();
     const auto actual_configured_grid = kernel.function()->grid_dim();
     // Auto choices are observable backend policy, not a shared block-shape
     // contract. Validate exact block/thread IDs only for an explicit block.
-    const bool exact_topology = valid_dim(block) && !fit;
-    auto stream = device.create_stream();
+    const bool exact_topology = valid_dim(block);
+    HardwareExecutor gpu;
     uint stamp = 101u;
     for (uint3 dim : dimensions) {
         ++stamp;
         const uint count = volume(dim);
         const uint payload = std::max(1u, count * record_count);
-        auto output = device.create_buffer<uint4>(payload + 2u);
         vector<uint4> host(payload + 2u, make_uint4(sentinel));
-        stream << output.byte_set(0xcdu)
-               << shader(output.view(1u, payload), stamp).dispatch(dim)
-               << output.download(host.data()) << synchronize() << commit();
+        HardwareBuffer output(host, HardwareBuffer::Usage::StorageBuffer);
+        for (const auto args = shader.encode(dim, Buffer<uint4>{output, 1u, payload}, stamp); const auto &part : args.parts) {
+            gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                            args.arguments, args.address_offset, args.pointers);
+        }
+        gpu.commit().wait();
+        if (!output.copyToData(host)) throw std::runtime_error("Failed to read output");
         expect_sentinel(host.front());
         expect_sentinel(host.back());
         uint3 expected_grid{};
@@ -124,14 +141,14 @@ void test_layout_cases(Device &device, const char *backend, const char *name,
     }
 }
 
-void test_full_group_barriers(Device &device) {
+void test_full_group_barriers() {
     static constexpr uint bx = 4u, by = 3u, bz = 2u, group_size = bx * by * bz;
     const auto block = make_uint3(bx, by, bz);
     const auto grid = make_uint3(3u, 2u, 2u);
     const auto dim = make_uint3(12u, 6u, 4u);
     const uint count = volume(dim);
-    auto scratch = device.create_buffer<uint>(count);
-    auto output = device.create_buffer<uint4>(count);
+    HardwareBuffer scratch(count, sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(count, sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<uint> scratch, BufferVar<uint4> out) {
         Uint3 group = block_idx();
         Uint3 local = thread_idx();
@@ -148,14 +165,20 @@ void test_full_group_barriers(Device &device) {
         out.write(dispatch_id(), make_uint4(next, scratch.read(base + (lane + 1u) % group_size), group_id, lane));
     };
     kernel.function()->configure(grid, block);
-    auto shader = device.compile(kernel, "compute-dispatch-full-3d-group-barriers");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(),
+                                 "compute-dispatch-full-3d-group-barriers");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<uint4> host(count);
-    auto stream = device.create_stream();
+    HardwareExecutor gpu;
     // Every launched lane is inside dispatch_dim and reaches all three
     // barriers. Partial workgroups and divergent barrier control flow are
-    // deliberately excluded. Scratch is a global buffer: no public shared
-    // variable allocation API currently exists in this DSL.
-    stream << shader(scratch, output).dispatch(dim) << output.download(host.data()) << synchronize() << commit();
+    // deliberately excluded to isolate global-memory visibility.
+    for (const auto args = shader.encode(dim, scratch, output); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!output.copyToData(host)) throw std::runtime_error("Failed to read output");
     for (uint z = 0u; z < dim.z; ++z)
         for (uint y = 0u; y < dim.y; ++y)
             for (uint x = 0u; x < dim.x; ++x) {
@@ -169,9 +192,8 @@ void test_full_group_barriers(Device &device) {
             }
 }
 
-void test_warp_active_count(Device &device, const char *backend, uint block_size) {
+void test_warp_active_count(const char *backend, uint block_size) {
     const uint count = block_size * 2u + 13u;
-    auto output = device.create_buffer<uint4>(count + 2u);
     Kernel kernel = [](BufferVar<uint4> out) {
         Uint i = dispatch_id();
         Uint active = warp_active_count_bits(Bool(true));
@@ -180,11 +202,18 @@ void test_warp_active_count(Device &device, const char *backend, uint block_size
         out.write(i, make_uint4(active, empty, selected, thread_idx().x));
     };
     kernel.function()->set_block_dim(block_size);
-    auto shader = device.compile(kernel, string("compute-dispatch-warp-count-") + std::to_string(block_size));
-    vector<uint4> host(count + 2u);
-    auto stream = device.create_stream();
-    stream << output.byte_set(0xcdu) << shader(output.view(1u, count)).dispatch(count)
-           << output.download(host.data()) << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(),
+                                 string("compute-dispatch-warp-count-") + std::to_string(block_size));
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    vector<uint4> host(count + 2u, make_uint4(sentinel));
+    HardwareExecutor gpu;
+    HardwareBuffer output(host, HardwareBuffer::Usage::StorageBuffer);
+    for (const auto args = shader.encode(count, Buffer<uint4>{output, 1u, count}); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!output.copyToData(host)) throw std::runtime_error("Failed to read output");
     expect_sentinel(host.front());
     expect_sentinel(host.back());
     // For this 1D launch, verify contiguous subgroup partitions using the
@@ -207,56 +236,83 @@ void test_warp_active_count(Device &device, const char *backend, uint block_size
               << " observed_full_subgroup_active_lanes=" << observed_width << " tail=13\n";
 }
 
-void probe_zero_dispatch(Device &device, const char *backend) {
-    auto output = device.create_buffer<uint>(1u);
+void probe_zero_dispatch(const char *backend) {
     Kernel kernel = [](BufferVar<uint> out) { out.write(0u, 123u); };
-    auto shader = device.compile(kernel, "compute-dispatch-automatic-zero-probe");
-    auto stream = device.create_stream();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-dispatch-automatic-zero-probe");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    HardwareExecutor gpu;
     uint result = sentinel;
-    stream << output.byte_set(0xcdu) << synchronize() << commit();
+    HardwareBuffer output(1u, sizeof(uint), HardwareBuffer::Usage::StorageBuffer, &result);
     // Empty automatic dispatches must be harmless, including on DSL.
     std::cout << "COMPUTE_ZERO_DISPATCH backend=" << backend << " phase=attempt" << std::endl;
-    stream << shader(output).dispatch(0u) << output.download(&result) << synchronize() << commit();
+    for (const auto args = shader.encode(0u, output); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!output.copyToData(&result, sizeof(result))) throw std::runtime_error("Failed to read output");
     require(result == sentinel, "automatic zero dispatch wrote outside its empty domain");
     // An empty dispatch must not poison the pipeline-binding cache used by
     // the next nonempty invocation in the same command buffer.
-    stream << shader(output).dispatch(make_uint3(1u, 0u, 1u))
-           << shader(output).dispatch(1u) << output.download(&result) << synchronize() << commit();
+    for (const auto args = shader.encode(make_uint3(1u, 0u, 1u), output); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    for (const auto args = shader.encode(1u, output); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!output.copyToData(&result, sizeof(result))) throw std::runtime_error("Failed to read output");
     require(result == 123u, "zero dispatch broke the following pipeline binding");
     std::cout << "COMPUTE_ZERO_DISPATCH backend=" << backend
               << " result=no-op sentinel_unchanged=1" << std::endl;
 }
 
-void test_invoke_reuse(Device &device) {
+void test_invoke_reuse() {
     constexpr uint capacity = 16u;
     constexpr uint saved_stamp = 7123u;
-    auto output = device.create_buffer<uint4>(capacity + 2u);
+    HardwareBuffer output(capacity + 2u, sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<uint4> out, Uint stamp) {
         Uint i = dispatch_id();
         out.write(i, make_uint4(dispatch_dim().x, dispatch_dim().y, i, stamp));
     };
     kernel.function()->set_block_dim(8u);
-    auto shader = device.compile(kernel, "compute-reused-invocation");
+    auto code = compile_kernel(kernel, ::ComputePipeline<>::capabilities(), "compute-reused-invocation");
+    ::ComputePipeline<> pipeline(code.variant().compute);
     uint stamp = saved_stamp;
-    auto invoke = shader(output.view(1u, capacity), stamp);
-    stamp = 999u;
     const uint sizes[]{8u, 16u, 3u};
-    ShaderDispatchCommand *commands[]{invoke.dispatch(sizes[0]), invoke.dispatch(sizes[1]), invoke.dispatch(sizes[2])};
-    vector<uint4> actual[3];
-    auto stream = device.create_stream();
-    for (uint pass = 0u; pass < 3u; ++pass) {
-        actual[pass].resize(capacity + 2u, make_uint4(sentinel));
-        // Preserve a separate result for every launch so a later write cannot
-        // conceal the wrong domain or stamp from an earlier command.
-        stream << output.byte_set(0xcdu) << commands[pass] << output.download(actual[pass].data());
+    constexpr std::array<uint, 4> order{0u, 1u, 2u, 0u};
+    const Buffer<uint4> view{output, 1u, capacity};
+    std::vector<HardwareExecutor::Command> commands;
+    for (uint size : sizes) {
+        const auto args = code.encode(size, view, stamp);
+        require(args.parts.size() == 1u, "a short invocation should use one dispatch");
+        const auto &part = args.parts.front();
+        commands.push_back(pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                             args.arguments, args.address_offset, args.pointers));
     }
-    stream << synchronize() << commit();
-    for (uint pass = 0u; pass < 3u; ++pass) {
+    stamp = 999u;
+    std::array<vector<uint4>, order.size()> actual;
+    std::array<HardwareBuffer, order.size()> staging;
+    HardwareExecutor gpu;
+    for (uint pass = 0u; pass < order.size(); ++pass) {
+        actual[pass].resize(capacity + 2u, make_uint4(sentinel));
+        staging[pass] = HardwareBuffer(actual[pass], HardwareBuffer::Usage::StorageBuffer);
+        // Replay the saved commands after each temporary argument block has
+        // expired. An intervening copy freezes each dispatch's guarded output.
+        gpu << staging[pass].copyTo(output);
+        gpu << commands[order[pass]] << output.copyTo(staging[pass]);
+    }
+    gpu.commit().wait();
+    for (uint pass = 0; pass < order.size(); ++pass)
+        require(staging[pass].copyToData(actual[pass]), "missing dispatch snapshot");
+    for (uint pass = 0u; pass < order.size(); ++pass) {
         expect_sentinel(actual[pass].front());
         expect_sentinel(actual[pass].back());
         for (uint i = 0u; i < capacity; ++i) {
-            if (i < sizes[pass])
-                require(all(actual[pass][i + 1u] == make_uint4(sizes[pass], 1u, i, saved_stamp)),
+            if (i < sizes[order[pass]])
+                require(all(actual[pass][i + 1u] == make_uint4(sizes[order[pass]], 1u, i, saved_stamp)),
                         "reused invocation lost command dimensions or its parameter snapshot");
             else
                 expect_sentinel(actual[pass][i + 1u]);
@@ -264,9 +320,8 @@ void test_invoke_reuse(Device &device) {
     }
 }
 
-void test_warp_queries(Device &device) {
+void test_warp_queries() {
     static constexpr uint block = 64u, count = 141u, records = 4u;
-    auto output = device.create_buffer<uint4>(count * records);
     Kernel kernel = [](BufferVar<uint4> out) {
         Uint i = dispatch_id();
         Bool selected = i % 3u == 1u;
@@ -281,11 +336,17 @@ void test_warp_queries(Device &device) {
         };
     };
     kernel.function()->set_block_dim(block);
-    auto shader = device.compile(kernel, "compute-warp-queries-divergence");
-    vector<uint4> actual(count * records);
-    auto stream = device.create_stream();
-    stream << output.byte_set(0xcdu) << shader(output).dispatch(count)
-           << output.download(actual.data()) << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-warp-queries-divergence");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    vector<uint4> actual(count * records, make_uint4(sentinel));
+    HardwareExecutor gpu;
+    HardwareBuffer output(actual, HardwareBuffer::Usage::StorageBuffer);
+    for (const auto args = shader.encode(count, output); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     for (uint i = 0; i < count; ++i) {
         const uint width = actual[i * records].y;
         require(width == 32u, "public warp width must match DSL's 32 lanes");
@@ -316,10 +377,10 @@ void test_warp_queries(Device &device) {
     }
 }
 
-void test_warp32(Device &device, const char *backend) {
-    test_warp_active_count(device, backend, 32u);
-    test_warp_active_count(device, backend, 64u);
-    test_warp_queries(device);
+void test_warp32(const char *backend) {
+    test_warp_active_count(backend, 32u);
+    test_warp_active_count(backend, 64u);
+    test_warp_queries();
 }
 }
 
@@ -330,42 +391,41 @@ int main(int argc, char **argv) {
     require(argc == 1 || zero_probe || test_case == "compute" || test_case == "warp32",
             "usage: test-compute-dispatch-parity [--zero-dispatch | --case compute|warp32]");
     const char *backend = test_backend_name();
-    auto device = RHIContext::instance().create_device();
     if (zero_probe) {
-        probe_zero_dispatch(device, backend);
+        probe_zero_dispatch(backend);
         return EXIT_SUCCESS;
     }
     if (test_case == "warp32") {
-        if (skip_without_feature(test_device_supports_warp32(device), "warp32 compute ballot")) return 77;
-        test_warp32(device, backend);
+        const auto caps = ComputePipeline<>::capabilities();
+        if (skip_without_feature(supports_warp32(caps), "warp32 compute ballot")) return 77;
+        test_warp32(backend);
         std::cout << "compute dispatch warp32 checks passed" << std::endl;
         return EXIT_SUCCESS;
     }
-    test_layout_cases(device, backend, "automatic", make_uint3(0u), make_uint3(0u),
+    test_layout_cases(backend, "automatic", make_uint3(0u), make_uint3(0u),
                       {make_uint3(1u, 1u, 1u), make_uint3(63u, 1u, 1u), make_uint3(65u, 1u, 1u),
                        make_uint3(13u, 7u, 1u), make_uint3(9u, 5u, 3u)});
-    test_layout_cases(device, backend, "automatic-fit", make_uint3(0u), make_uint3(0u),
-                      {make_uint3(65u, 1u, 1u), make_uint3(13u, 7u, 1u), make_uint3(9u, 5u, 3u)}, true);
-    test_layout_cases(device, backend, "large-yz-domain", make_uint3(0u), make_uint3(0u),
+    test_layout_cases(backend, "large-yz-domain", make_uint3(0u), make_uint3(0u),
                       {make_uint3(2u, 65537u, 1u), make_uint3(1u, 1u, 65537u)});
-    test_layout_cases(device, backend, "explicit-1d-tail", make_uint3(0u), make_uint3(8u, 1u, 1u),
+    test_layout_cases(backend, "explicit-1d-tail", make_uint3(0u), make_uint3(8u, 1u, 1u),
                       {make_uint3(7u, 1u, 1u), make_uint3(8u, 1u, 1u), make_uint3(9u, 1u, 1u),
                        make_uint3(64u, 1u, 1u), make_uint3(65u, 1u, 1u)});
-    test_layout_cases(device, backend, "explicit-3d-tail", make_uint3(0u), make_uint3(4u, 3u, 2u),
+    test_layout_cases(backend, "explicit-3d-tail", make_uint3(0u), make_uint3(4u, 3u, 2u),
                       {make_uint3(9u, 7u, 5u)});
-    test_layout_cases(device, backend, "explicit-grid-insufficient", make_uint3(1u), make_uint3(4u, 3u, 2u),
+    test_layout_cases(backend, "explicit-grid-insufficient", make_uint3(1u), make_uint3(4u, 3u, 2u),
                       {make_uint3(9u, 7u, 5u)});
-    test_layout_cases(device, backend, "explicit-grid-excess", make_uint3(4u), make_uint3(4u, 3u, 2u),
+    test_layout_cases(backend, "explicit-grid-excess", make_uint3(4u), make_uint3(4u, 3u, 2u),
                       {make_uint3(9u, 7u, 5u)});
-    test_layout_cases(device, backend, "partial-zero-grid-fallback", make_uint3(3u, 0u, 2u), make_uint3(4u, 3u, 2u),
+    test_layout_cases(backend, "partial-zero-grid-fallback", make_uint3(3u, 0u, 2u), make_uint3(4u, 3u, 2u),
                       {make_uint3(9u, 7u, 5u)});
-    // A nonzero native launch with an empty logical domain is defined on both
-    // backends: the generated bounds guard returns before every user write.
-    test_layout_cases(device, backend, "zero-domain-explicit-grid", make_uint3(1u), make_uint3(4u, 3u, 2u),
+    // An explicit grid may launch groups with an empty logical domain.
+    // The generated bounds guard must return before every user write.
+    test_layout_cases(backend, "zero-domain-explicit-grid", make_uint3(1u), make_uint3(4u, 3u, 2u),
                       {make_uint3(0u, 7u, 5u), make_uint3(5u, 0u, 3u), make_uint3(5u, 3u, 0u), make_uint3(0u)});
-    test_full_group_barriers(device);
-    if (!named_case) test_warp32(device, backend);
-    test_invoke_reuse(device);
-    probe_zero_dispatch(device, backend);
+    test_reconfigured_kernel();
+    test_full_group_barriers();
+    if (!named_case) test_warp32(backend);
+    test_invoke_reuse();
+    probe_zero_dispatch(backend);
     std::cout << "compute dispatch parity checks passed" << std::endl;
 }

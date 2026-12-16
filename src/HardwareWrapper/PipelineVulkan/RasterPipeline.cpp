@@ -1,7 +1,6 @@
 #include "RasterPipeline.h"
 
 #include <algorithm>
-#include <atomic>
 #include <span>
 #include <stdexcept>
 
@@ -28,7 +27,7 @@ VkImageLayout colorAttachmentLayout(const ResourceManager::ImageHardwareWrap& im
 
 bool coversRenderArea(const ResourceManager::ImageHardwareWrap& image, ktm::uvec2 extent, uint32_t views)
 {
-    return image.imageSize.x >= extent.x && image.imageSize.y >= extent.y && image.arrayLayers >= views;
+    return !image.depth && image.imageSize.x >= extent.x && image.imageSize.y >= extent.y && image.arrayLayers >= views;
 }
 
 uint32_t maxDrawIndirectCount()
@@ -49,6 +48,50 @@ bool sameAttachment(const HardwareImage& a, const HardwareImage& b)
            left->aspectMask == right->aspectMask && left->baseMipLevel == right->baseMipLevel &&
            left->baseArrayLayer == right->baseArrayLayer && left->arrayLayers == right->arrayLayers;
 }
+
+struct VertexType { VkFormat format; uint32_t bytes; };
+VertexType vertexType(Raster::VertexFormat format)
+{
+    using enum Raster::VertexFormat;
+    switch (format) {
+    case Float: return {VK_FORMAT_R32_SFLOAT, 4};
+    case Float2: return {VK_FORMAT_R32G32_SFLOAT, 8};
+    case Float3: return {VK_FORMAT_R32G32B32_SFLOAT, 12};
+    case Float4: return {VK_FORMAT_R32G32B32A32_SFLOAT, 16};
+    case UInt: return {VK_FORMAT_R32_UINT, 4};
+    case UInt2: return {VK_FORMAT_R32G32_UINT, 8};
+    case UInt3: return {VK_FORMAT_R32G32B32_UINT, 12};
+    case UInt4: return {VK_FORMAT_R32G32B32A32_UINT, 16};
+    }
+    throw std::invalid_argument("Unknown vertex format");
+}
+}
+
+RasterPipelineVulkan::RasterPipelineVulkan(Raster::RuntimeShader shader, Raster::State state)
+    : rasterState(state), runtime(std::move(shader))
+{
+    const auto checkStage = [](const std::vector<uint32_t>& words, const std::string& entry) {
+        if (words.size() < 5 || words.front() != 0x07230203u || entry.empty() || entry.find('\0') != std::string::npos)
+            throw std::invalid_argument("Invalid runtime raster shader or entry point");
+    };
+    checkStage(runtime->vertex, runtime->vertexEntry);
+    checkStage(runtime->fragment, runtime->fragmentEntry);
+    const auto& limits = getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils().supportedProperties.properties.limits;
+    if (runtime->pushBytes % 4 || runtime->pushBytes > limits.maxPushConstantsSize ||
+        runtime->uniformBytes > limits.maxUniformBufferRange)
+        throw std::invalid_argument("Invalid runtime raster parameter sizes");
+    if (runtime->vertexStride > limits.maxVertexInputBindingStride || runtime->vertexStride % 4)
+        throw std::invalid_argument("Invalid runtime vertex stride");
+    std::vector<bool> used(limits.maxVertexInputAttributes);
+    for (const auto& attr : runtime->vertexAttributes) {
+        if (attr.location >= used.size() || used[attr.location] || attr.offset > limits.maxVertexInputAttributeOffset ||
+            attr.offset % 4 || attr.offset > runtime->vertexStride || vertexType(attr.format).bytes > runtime->vertexStride - attr.offset)
+            throw std::invalid_argument("Invalid or duplicate runtime vertex attribute");
+        used[attr.location] = true;
+    }
+    vertexOrMeshCode.shaderCode = std::move(runtime->vertex);
+    fragShaderCode.shaderCode = std::move(runtime->fragment);
+    uboSize = runtime->uniformBytes;
 }
 
 RasterPipelineVulkan::RasterPipelineVulkan(EmbeddedShader::ShaderCodeModule vertexSpirV,
@@ -256,7 +299,7 @@ void RasterPipelineVulkan::createGraphicsPipeline(GraphicsState& state)
 
     const VkDevice device = mainDevice->deviceManager.getLogicalDevice();
 
-    if (!drawMeshTasksIndirect) {
+    if (!drawMeshTasksIndirect && !runtime) {
         if (!mainDevice->deviceManager.getFeaturesUtils().featuresChain.supportsPulledRaster())
             throw std::runtime_error("Legacy raster requires bufferDeviceAddress and shaderDrawParameters");
         if (std::ranges::find(vertexOrMeshCode.shaderResources.bindInfoPool, Module::ShaderResources::stageInputs,
@@ -269,12 +312,28 @@ void RasterPipelineVulkan::createGraphicsPipeline(GraphicsState& state)
     }
 
     VkPipelineVertexInputStateCreateInfo vertexInputInfo{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkVertexInputBindingDescription vertexBinding{};
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    if (runtime && !runtime->vertexAttributes.empty()) {
+        vertexBinding = {0, runtime->vertexStride, VK_VERTEX_INPUT_RATE_VERTEX};
+        for (const auto& attr : runtime->vertexAttributes)
+            attributes.push_back({attr.location, 0, vertexType(attr.format).format, attr.offset});
+        vertexInputInfo.vertexBindingDescriptionCount = 1;
+        vertexInputInfo.pVertexBindingDescriptions = &vertexBinding;
+        vertexInputInfo.vertexAttributeDescriptionCount = static_cast<uint32_t>(attributes.size());
+        vertexInputInfo.pVertexAttributeDescriptions = attributes.data();
+    }
 
     // 配置输入装配
     VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
     inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    inputAssembly.topology = rasterState.topology == Raster::Topology::TriangleStrip
-        ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    switch (rasterState.topology) {
+    case Raster::Topology::TriangleList: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
+    case Raster::Topology::TriangleStrip: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
+    case Raster::Topology::LineList: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
+    case Raster::Topology::LineStrip: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
+    case Raster::Topology::PointList: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
+    }
     inputAssembly.primitiveRestartEnable = VK_FALSE;
 
     // 配置视口状态
@@ -303,13 +362,17 @@ void RasterPipelineVulkan::createGraphicsPipeline(GraphicsState& state)
     // 配置深度模板
     VkPipelineDepthStencilStateCreateInfo depthStencil{};
     depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    depthStencil.depthTestEnable = VK_TRUE;
+    depthStencil.depthTestEnable = rasterState.depthTest;
     depthStencil.depthWriteEnable = rasterState.depthWrite ? VK_TRUE : VK_FALSE;
     switch (rasterState.compare) {
     case Raster::Compare::Less: depthStencil.depthCompareOp = VK_COMPARE_OP_LESS; break;
     case Raster::Compare::LessEqual: depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL; break;
     case Raster::Compare::Equal: depthStencil.depthCompareOp = VK_COMPARE_OP_EQUAL; break;
     case Raster::Compare::Always: depthStencil.depthCompareOp = VK_COMPARE_OP_ALWAYS; break;
+    case Raster::Compare::Greater: depthStencil.depthCompareOp = VK_COMPARE_OP_GREATER; break;
+    case Raster::Compare::GreaterEqual: depthStencil.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL; break;
+    case Raster::Compare::NotEqual: depthStencil.depthCompareOp = VK_COMPARE_OP_NOT_EQUAL; break;
+    case Raster::Compare::Never: depthStencil.depthCompareOp = VK_COMPARE_OP_NEVER; break;
     }
     depthStencil.depthBoundsTestEnable = VK_FALSE;
     depthStencil.stencilTestEnable = VK_FALSE;
@@ -355,7 +418,8 @@ void RasterPipelineVulkan::createGraphicsPipeline(GraphicsState& state)
     VkPushConstantRange pushConstantRange{};
     pushConstantRange.stageFlags = drawMeshTasksIndirect ? meshPushStages : VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pushConstantRange.offset = 0;
-    pushConstantRange.size = drawMeshTasksIndirect ? static_cast<uint32_t>(meshPushConstants.size()) : sizeof(Root);
+    pushConstantRange.size = runtime ? runtime->pushBytes :
+                             drawMeshTasksIndirect ? static_cast<uint32_t>(meshPushConstants.size()) : sizeof(Root);
 
     // 获取描述符集布局
     // 创建 per-pipeline UBO 描述符（如果有 UBO）
@@ -366,8 +430,8 @@ void RasterPipelineVulkan::createGraphicsPipeline(GraphicsState& state)
     }
 
     std::vector<VkDescriptorSetLayout> setLayouts;
-    setLayouts.reserve(4);
-    for (size_t i = 0; i < 3; ++i)
+    setLayouts.reserve(RuntimeShaderLayout::tableCount + 1);
+    for (size_t i = 0; i < RuntimeShaderLayout::tableCount; ++i)
     {
         setLayouts.push_back(mainDevice->resourceManager.bindlessDescriptors[i].descriptorSetLayout);
     }
@@ -414,7 +478,8 @@ void RasterPipelineVulkan::createGraphicsPipeline(GraphicsState& state)
     const auto addStage = [&](const Module& module, VkShaderStageFlagBits stage) {
         VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         info.stage = stage;
-        info.pName = "main";
+        info.pName = runtime ? (stage == VK_SHADER_STAGE_VERTEX_BIT ? runtime->vertexEntry.c_str() :
+                                runtime->fragmentEntry.c_str()) : "main";
         info.module = mainDevice->resourceManager.createShaderModule(std::get<std::vector<uint32_t>>(module.shaderCode));
         stages.infos[stages.count++] = info;
     };
@@ -427,14 +492,15 @@ void RasterPipelineVulkan::createGraphicsPipeline(GraphicsState& state)
 }
 
 HardwareExecutor::Command::Impl::Draw::Draw(std::shared_ptr<RasterPipelineVulkan> backend, const HardwareImage& depth,
-                                            std::optional<ktm::uvec2> extent, std::optional<Raster::Pass> requestedPass)
+                                            std::optional<ktm::uvec2> extent, std::optional<Raster::Pass> requestedPass,
+                                            const HardwareImage* color)
     : pipeline(std::move(backend)), pass(requestedPass.value_or(Raster::Pass{})),
       startsPass(requestedPass.has_value()), depthImage(depth),
-      renderTargets(pipeline->renderTargets)
+      renderTargets(color ? std::vector<HardwareImage>{*color} : pipeline->renderTargets)
 {
     if (!extent) {
-        const auto color = std::find_if(renderTargets.begin(), renderTargets.end(), [](const HardwareImage& image) { return bool(image); });
-        const HardwareImage& target = color != renderTargets.end() ? *color : depthImage;
+        const auto first = std::find_if(renderTargets.begin(), renderTargets.end(), [](const HardwareImage& image) { return bool(image); });
+        const HardwareImage& target = first != renderTargets.end() ? *first : depthImage;
         if (!target)
             throw std::invalid_argument("An inferred raster extent requires a bound color or depth image");
         extent = ResourceManager::get(target)->imageSize;
@@ -457,9 +523,45 @@ HardwareExecutor::Command::Impl::Draw::Draw(std::shared_ptr<RasterPipelineVulkan
     }
 }
 
+HardwareExecutor::Command::Impl::Draw::Draw(
+    std::shared_ptr<RasterPipelineVulkan> backend, const Raster::DrawInfo& info,
+    std::span<const std::byte> push, std::span<const ComputePipeline<>::Binding> resources,
+    std::span<const std::byte> uniforms, std::span<const std::byte> arguments, uint32_t argumentAddressOffset,
+    std::span<const ComputePipeline<>::ArgumentPointer> pointers)
+    : Draw(std::move(backend), info.depth, std::nullopt, Raster::Pass{!info.clear, !info.clear}, &info.color)
+{
+    const auto& shader = *pipeline->runtime;
+    if (!info.color || !(ResourceManager::get(info.color)->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        throw std::invalid_argument("Indexed draw requires a color attachment");
+    if (info.depth && (ResourceManager::get(info.depth)->imageSize != imageSize ||
+                       !(info.clearDepth >= 0.f && info.clearDepth <= 1.f)))
+        throw std::invalid_argument("Invalid depth extent or clear depth");
+    if (push.size() != shader.pushBytes || uniforms.size() != shader.uniformBytes)
+        throw std::invalid_argument("Raster parameter size differs from the runtime shader layout");
+    if (info.indexCount) {
+        const auto indexBytes = (uint64_t(info.firstIndex) + info.indexCount) * (info.index32 ? 4u : 2u);
+        if (!info.indices || !(ResourceManager::get(info.indices)->bufferUsage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) ||
+            indexBytes > info.indices.getElementSize() * info.indices.getElementCount())
+            throw std::invalid_argument("Invalid indexed draw range or index buffer usage");
+        if (!shader.vertexAttributes.empty() && (!info.vertices ||
+            !(ResourceManager::get(info.vertices)->bufferUsage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
+            info.vertices.getElementCount() * info.vertices.getElementSize() < shader.vertexStride))
+            throw std::invalid_argument("Indexed draw requires a valid vertex stream");
+    }
+    indexed = info;
+    drawCount = info.indexCount ? 1u : 0u;
+    std::ranges::copy(info.clearColor, clearValues.front().color.float32);
+    if (info.depth) clearValues.back().depthStencil.depth = info.clearDepth;
+    meshPushConstants = copyParameterBytes(reinterpret_cast<const uint8_t*>(push.data()), push.size());
+    uniformBytes = copyParameterBytes(reinterpret_cast<const uint8_t*>(uniforms.data()), uniforms.size());
+    bindings = std::make_shared<BindingSnapshot>();
+    bindings->captureRuntime(pipeline->shaderStages, meshPushConstants, uniformBytes, resources, arguments,
+                             argumentAddressOffset, pointers);
+}
+
 bool HardwareExecutor::Command::Impl::Draw::canMerge(const Draw& next) const
 {
-    if (!bindings || !next.bindings || pipeline != next.pipeline ||
+    if (indexed || next.indexed || !bindings || !next.bindings || pipeline != next.pipeline ||
         uniformBytes != next.uniformBytes || meshPushConstants != next.meshPushConstants)
         return false;
     if (bindings != next.bindings && !std::ranges::equal(bindings->values, next.bindings->values,
@@ -566,22 +668,6 @@ void RasterPipelineVulkan::setRenderTarget(uint32_t location, const HardwareImag
     renderTargets.at(location) = image;
 }
 
-namespace {
-VkDeviceAddress addressOf(const HardwareBuffer& handle)
-{
-    auto* buffer = ResourceManager::get(handle);
-    std::atomic_ref cached(buffer->deviceAddress);
-    if (auto address = cached.load(std::memory_order_relaxed)) return address;
-    if (!(buffer->bufferUsage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT))
-        throw std::invalid_argument("Raster buffer requires device-address usage");
-    VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-    info.buffer = buffer->bufferHandle;
-    const auto address = vkGetBufferDeviceAddress(buffer->device->getLogicalDevice(), &info);
-    cached.store(address, std::memory_order_relaxed);
-    return address;
-}
-}
-
 auto HardwareExecutor::Command::Impl::Draw::captureGroup(const HardwareBuffer& packets, uint32_t count,
     std::optional<Raster::ScissorRect> scissor, std::span<const EmbeddedShader::AutoBindEntry> entries) -> IndirectGroup*
 {
@@ -635,26 +721,32 @@ void HardwareExecutor::Command::Impl::Draw::appendIndirect(const HardwareBuffer&
         std::lock_guard lock(pipeline->uploadMutex);
         auto free = std::find_if(pool.begin(), pool.end(), [](const auto& buffer) { return buffer.use_count() == 1; });
         if (free == pool.end()) {
-            group->geometryUpload = pool.emplace_back(std::make_shared<HardwareBuffer>(HardwareBuffer::rasterUpload(sizeof(GeometryEntry))));
+            group->geometryUpload = pool.emplace_back(std::make_shared<HardwareBuffer>(HardwareBuffer::parameterUpload(sizeof(GeometryEntry))));
         } else {
             group->geometryUpload = *free;
         }
     }
 
-    const GeometryEntry geometry{addressOf(vertices), addressOf(indices), uint32_t(vertices.getElementSize() / 4),
+    const GeometryEntry geometry{ResourceManager::addressOf(vertices), ResourceManager::addressOf(indices), uint32_t(vertices.getElementSize() / 4),
                                  uint32_t(indices.getElementSize()), uint32_t(vertices.getElementCount())};
     if (!group->geometryUpload->copyFromData(&geometry, sizeof(geometry)))
         throw std::runtime_error("Raster geometry upload requires host-visible memory");
-    const auto geometryAddress = addressOf(*group->geometryUpload);
+    const auto geometryAddress = ResourceManager::addressOf(*group->geometryUpload);
     // Use the reserved zero word as a valid base for shaders with no per-draw parameters.
-    const auto parameterAddress = parameters ? addressOf(parameters) : geometryAddress + offsetof(GeometryEntry, reserved);
-    group->root = {addressOf(packets), geometryAddress, parameterAddress, 0, 0};
+    const auto parameterAddress = parameters ? ResourceManager::addressOf(parameters) : geometryAddress + offsetof(GeometryEntry, reserved);
+    group->root = {ResourceManager::addressOf(packets), geometryAddress, parameterAddress, 0, 0};
 }
 
 void HardwareExecutor::Command::Impl::Draw::resolveResourceUses(ResourceAccessList& result)
 {
     constexpr auto shaderStages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     if (bindings) bindings->resolveResourceUses(result);
+    if (indexed && indexed->indexCount) {
+        if (!pipeline->runtime->vertexAttributes.empty())
+            result.buffer(*ResourceManager::get(indexed->vertices), VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT,
+                          VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
+        result.buffer(*ResourceManager::get(indexed->indices), VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT, VK_ACCESS_2_INDEX_READ_BIT);
+    }
     for (const auto& group : groups) {
         if (pipeline->drawMeshTasksIndirect) {
             result.buffer(*ResourceManager::get(group.packets), VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
@@ -699,8 +791,10 @@ void HardwareExecutor::Command::Impl::Draw::commitCommand(HardwareExecutorVulkan
     const auto pipelineLayout = graphics.layout;
     const auto commandBuffer = hardwareExecutor.currentRecordQueue->commandBuffer;
     if (bindings) {
-        bindings->prepareDescriptors();
-        bindings->writeParameters(meshPushConstants, uniformBytes);
+        if (!indexed) {
+            bindings->prepareDescriptors();
+            bindings->writeParameters(meshPushConstants, uniformBytes);
+        }
         if (!uniform) uniform = pipeline->uniformPool.acquire(uniformBytes, pipeline->uboDescriptorSetLayout);
     }
     VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -714,17 +808,27 @@ void HardwareExecutor::Command::Impl::Draw::commitCommand(HardwareExecutorVulkan
     VkViewport viewport{0, 0, static_cast<float>(imageSize.x), static_cast<float>(imageSize.y), 0, 1};
     vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.pipeline);
-    std::array<VkDescriptorSet, 4> sets{};
-    const auto& tables = getHardwareContext().getMainDevice()->resourceManager.bindlessDescriptors;
-    for (size_t i = 0; i < 3; ++i)
-        sets[i] = bindings && bindings->sets[i] ? bindings->sets[i] : tables[i].descriptorSet;
-    sets[3] = uniform ? uniform->set : VK_NULL_HANDLE;
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
-                            0, sets[3] ? 4 : 3, sets.data(), 0, nullptr);
+    bindShaderTables(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, bindings.get(),
+                     uniform ? uniform->set : VK_NULL_HANDLE);
     const uint32_t limit = maxDrawIndirectCount();
-    if (!meshPushConstants.empty())
-        vkCmdPushConstants(commandBuffer, pipelineLayout, pipeline->meshPushStages, 0,
+    if (!meshPushConstants.empty()) {
+        const VkShaderStageFlags stages = indexed ? VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT :
+                                                   pipeline->meshPushStages;
+        vkCmdPushConstants(commandBuffer, pipelineLayout, stages, 0,
                            static_cast<uint32_t>(meshPushConstants.size()), meshPushConstants.data());
+    }
+    if (indexed && indexed->indexCount) {
+        VkRect2D clip{{0, 0}, info.renderArea.extent};
+        vkCmdSetScissor(commandBuffer, 0, 1, &clip);
+        if (!pipeline->runtime->vertexAttributes.empty()) {
+            constexpr VkDeviceSize offset = 0;
+            const auto vertices = ResourceManager::get(indexed->vertices)->bufferHandle;
+            vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertices, &offset);
+        }
+        vkCmdBindIndexBuffer(commandBuffer, ResourceManager::get(indexed->indices)->bufferHandle, 0,
+                             indexed->index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+        vkCmdDrawIndexed(commandBuffer, indexed->indexCount, 1, indexed->firstIndex, indexed->vertexOffset, 0);
+    }
     for (const auto& group : groups) {
         vkCmdSetScissor(commandBuffer, 0, 1, &group.scissor);
         const VkBuffer commands = ResourceManager::get(group.packets)->bufferHandle;
@@ -785,6 +889,24 @@ template<class VS, class FS>
 RasterPipeline<VS, FS>::RasterPipeline() = default;
 
 template<class VS, class FS>
+RasterPipeline<VS, FS>::RasterPipeline(RuntimeShader shader, State state) : impl_(std::make_unique<Impl>())
+{
+    impl_->backend = std::make_shared<RasterPipelineVulkan>(std::move(shader), state);
+}
+
+template<class VS, class FS>
+HardwareExecutor::Command RasterPipeline<VS, FS>::drawIndexed(
+    const DrawInfo& info, std::span<const std::byte> push, std::span<const ComputePipeline<>::Binding> bindings,
+    std::span<const std::byte> uniform, std::span<const std::byte> arguments, uint32_t argumentAddressOffset,
+    std::span<const ComputePipeline<>::ArgumentPointer> pointers) const
+{
+    const auto& backend = Impl::checked(impl_).backend;
+    if (!backend->usesVertexInputs()) throw std::logic_error("drawIndexed() requires runtime raster shaders");
+    return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::Draw>(
+        backend, info, push, bindings, uniform, arguments, argumentAddressOffset, pointers));
+}
+
+template<class VS, class FS>
 RasterPipeline<VS, FS>::RasterPipeline(EmbeddedShader::VertexEntry vertex, EmbeddedShader::FragmentEntry fragment,
                                        State state, EmbeddedShader::CompilerOption options, uint32_t views,
                                        std::source_location location)
@@ -824,6 +946,7 @@ HardwareExecutor::Command RasterPipeline<VS, FS>::operator()(
 {
     if (!count && !pass) return HardwareExecutor::Command(nullptr);
     auto& pipeline = Impl::checked(impl_);
+    if (pipeline.backend->usesVertexInputs()) throw std::logic_error("Use drawIndexed() for runtime raster shaders");
     if (pipeline.variants) pipeline.refreshShaderVariant();
     auto& backend = *pipeline.backend;
     for (const auto& entry : pipeline.autoBindEntries) {

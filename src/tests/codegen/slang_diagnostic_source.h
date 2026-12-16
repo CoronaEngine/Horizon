@@ -1,6 +1,8 @@
 #pragma once
 
-#include "tests/backend_test.h"
+#include "dsl/compiler/shader_files.h"
+#include "core/util/util.h"
+#include <fstream>
 #include <chrono>
 
 namespace ocarina::test {
@@ -12,7 +14,7 @@ class SlangDiagnosticSource {
 public:
     explicit SlangDiagnosticSource(string_view test_name) {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        directory_ = RHIContextTestAccess::set_cache_directory(ocarina::format(".cache-{}-{}", test_name, stamp));
+        directory_ = ShaderFiles::instance().set_cache_directory(ocarina::format(".cache-{}-{}", test_name, stamp));
     }
     ~SlangDiagnosticSource() { fs::remove_all(directory_); }
 
@@ -22,7 +24,9 @@ public:
             const auto name = file.path().filename().string();
             if (name.find("_compute_") != string::npos && name.ends_with("_compute_main.slang")) {
                 if (!result.empty()) return {};
-                result = RHIContext::read_file(file.path());
+                std::ifstream input(file.path(), std::ios::binary);
+                if (!input) throw std::runtime_error("Cannot read shader " + file.path().string());
+                result.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
             }
         }
         return result;

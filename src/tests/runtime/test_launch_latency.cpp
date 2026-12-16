@@ -1,11 +1,8 @@
-#include "tests/backend_test.h"
-#include "core/stl.h"
-#include "dsl/dsl.h"
-#include "math/base.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
+#include "dsl/compiler/compute.h"
+#include <Horizon.h>
 
-#include <algorithm>
+#include <chrono>
+#include <iostream>
 #include <cstdlib>
 #include <string_view>
 
@@ -13,7 +10,7 @@ using namespace ocarina;
 
 namespace {
 
-using clock_type = std::chrono::high_resolution_clock;
+using clock_type = std::chrono::steady_clock;
 
 constexpr uint3 tiled_block = make_uint3(8u, 8u, 1u);
 
@@ -25,42 +22,6 @@ struct Options {
     uint2 large_dim() const { return ci ? make_uint2(64u, 32u) : make_uint2(1024u, 1024u); }
 };
 
-template<typename Enqueue>
-double measure_submit_us(Stream &stream, const Options &options, uint iterations, Enqueue &&enqueue) {
-    for (uint i = 0; i < options.warmups(); ++i) {
-        enqueue();
-        stream << synchronize() << commit();
-    }
-
-    double total_us = 0.0;
-    for (uint i = 0; i < iterations; ++i) {
-        const auto begin = clock_type::now();
-        enqueue();
-        const auto end = clock_type::now();
-        total_us += std::chrono::duration<double, std::micro>(end - begin).count();
-        stream << synchronize() << commit();
-    }
-    return total_us / static_cast<double>(iterations);
-}
-
-template<typename Enqueue>
-double measure_total_us(Stream &stream, const Options &options, uint iterations, Enqueue &&enqueue) {
-    for (uint i = 0; i < options.warmups(); ++i) {
-        enqueue();
-        stream << synchronize() << commit();
-    }
-
-    double total_us = 0.0;
-    for (uint i = 0; i < iterations; ++i) {
-        const auto begin = clock_type::now();
-        enqueue();
-        stream << synchronize() << commit();
-        const auto end = clock_type::now();
-        total_us += std::chrono::duration<double, std::micro>(end - begin).count();
-    }
-    return total_us / static_cast<double>(iterations);
-}
-
 auto make_linear_write_kernel(uint width) {
     Kernel kernel = [width](BufferVar<uint> output) {
         const Uint linear_index = dispatch_idx().x + dispatch_idx().y * width;
@@ -69,14 +30,7 @@ auto make_linear_write_kernel(uint width) {
     return kernel;
 }
 
-void reset_output(Stream &stream, Buffer<uint> &output, vector<uint> &host) {
-    std::fill(host.begin(), host.end(), 0xffffffffu);
-    stream << output.upload(host.data()) << synchronize() << commit();
-}
-
-void verify_output(Stream &stream, Buffer<uint> &output, vector<uint> &host,
-                   uint written, const char *variant) {
-    stream << output.download(host.data()) << synchronize() << commit();
+void verify_output(const vector<uint> &host, uint written, const char *variant) {
     for (size_t i = 0; i < host.size(); ++i) {
         const uint expected = i < written ? uint(i) : 0xffffffffu;
         if (host[i] != expected) {
@@ -101,75 +55,80 @@ int main(int argc, char *argv[]) {
         }
     }
     const uint2 large_dim = options.large_dim();
-    Device device = create_test_device();
-    device.init_rtx();
-    Stream stream = device.create_stream();
+    HardwareExecutor gpu;
+    const auto caps = ComputePipeline<>::capabilities();
+    constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
+    const uint count = large_dim.x * large_dim.y;
+    vector<uint> host(count, 0xffffffffu);
+    const HardwareBuffer initial(host, storage);
+    const HardwareBuffer readback(count, sizeof(uint), storage);
+    const auto output = HardwareBuffer::deviceLocal(count, sizeof(uint), storage);
+    const Buffer<uint> destination{output};
 
-    Buffer<uint> output = device.create_buffer<uint>(large_dim.x * large_dim.y, "test_launch_latency_output");
-    vector<uint> host(large_dim.x * large_dim.y);
-
-    auto raygen_small_kernel = make_linear_write_kernel(1u);
-    raygen_small_kernel.function()->set_raytracing(true);
-    auto raygen_small = device.compile(raygen_small_kernel, "launch-latency-raygen-small");
-
-    auto compute_small_kernel = make_linear_write_kernel(1u);
-    compute_small_kernel.function()->set_raytracing(false);
-    auto compute_small = device.compile(compute_small_kernel, "launch-latency-compute-small");
-
-    auto raygen_large_kernel = make_linear_write_kernel(large_dim.x);
-    raygen_large_kernel.function()->set_raytracing(true);
-    auto raygen_large = device.compile(raygen_large_kernel, "launch-latency-raygen-large");
-
-    auto compute_default_large_kernel = make_linear_write_kernel(large_dim.x);
-    compute_default_large_kernel.function()->set_raytracing(false);
-    auto compute_default_large = device.compile(compute_default_large_kernel, "launch-latency-compute-default-large");
+    const auto compute_small = compile_kernel(make_linear_write_kernel(1u), caps, "launch-latency-compute-small");
+    const ComputePipeline<> small_pipeline(compute_small.variant().compute);
+    const auto compute_default_large = compile_kernel(make_linear_write_kernel(large_dim.x), caps,
+                                                       "launch-latency-compute-default-large");
+    const ComputePipeline<> large_pipeline(compute_default_large.variant().compute);
 
     auto compute_tiled_large_kernel = make_linear_write_kernel(large_dim.x);
-    compute_tiled_large_kernel.function()->set_raytracing(false);
     compute_tiled_large_kernel.function()->configure(
         make_uint3((large_dim.x + tiled_block.x - 1u) / tiled_block.x,
                    (large_dim.y + tiled_block.y - 1u) / tiled_block.y,
                    1u),
         tiled_block);
-    auto compute_tiled_large = device.compile(compute_tiled_large_kernel, "launch-latency-compute-tiled-large");
+    const auto compute_tiled_large = compile_kernel(compute_tiled_large_kernel, caps, "launch-latency-compute-tiled-large");
+    const ComputePipeline<> tiled(compute_tiled_large.variant().compute);
 
-    reset_output(stream, output, host);
-    const auto raygen_submit_us = measure_submit_us(stream, options, options.launches(), [&] {
-        stream << raygen_small(output).dispatch(1u) << commit();
-    });
-    verify_output(stream, output, host, 1u, "raygen-small");
-    reset_output(stream, output, host);
-    const auto compute_submit_us = measure_submit_us(stream, options, options.launches(), [&] {
-        stream << compute_small(output).dispatch(1u) << commit();
-    });
-    verify_output(stream, output, host, 1u, "compute-small");
+    enum class Boundary { submit, completion };
+    const auto measure = [&](const auto &shader, const ComputePipeline<> &pipeline, uint2 dim,
+                             uint iterations, Boundary boundary, const char *variant) {
+        gpu << initial.copyTo(output);
+        gpu.commit().wait();
 
-    reset_output(stream, output, host);
-    const auto raygen_total_us = measure_total_us(stream, options, options.large_launches(), [&] {
-        stream << raygen_large(output).dispatch(large_dim) << commit();
-    });
-    verify_output(stream, output, host, uint(host.size()), "raygen-large");
-    reset_output(stream, output, host);
-    const auto compute_default_total_us = measure_total_us(stream, options, options.large_launches(), [&] {
-        stream << compute_default_large(output).dispatch(large_dim) << commit();
-    });
-    verify_output(stream, output, host, uint(host.size()), "compute-default-large");
-    reset_output(stream, output, host);
-    const auto compute_tiled_total_us = measure_total_us(stream, options, options.large_launches(), [&] {
-        stream << compute_tiled_large(output).dispatch(large_dim) << commit();
-    });
-    verify_output(stream, output, host, uint(host.size()), "compute-tiled-large");
+        // Encoding and command construction are timed. Each iteration completes
+        // before the next, even when the measurement ends at submission.
+        const uint warmups = options.warmups();
+        double total_us = 0.0;
+        for (uint i = 0; i < warmups + iterations; ++i) {
+            const auto begin = clock_type::now();
+            {
+                const auto args = shader.encode(dim, destination);
+                for (const auto &part : args.parts)
+                    gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                             args.arguments, args.address_offset, args.pointers);
+                gpu.commit();
+            }
+            if (boundary == Boundary::completion) gpu.wait();
+            const auto end = clock_type::now();
+            if (i >= warmups)
+                total_us += std::chrono::duration<double, std::micro>(end - begin).count();
+            if (boundary == Boundary::submit) gpu.wait();
+        }
+
+        gpu << output.copyTo(readback);
+        gpu.commit().wait();
+        if (!readback.copyToData(host)) {
+            std::cerr << "launch-latency readback failed for " << variant << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
+        verify_output(host, dim.x * dim.y, variant);
+        return total_us / static_cast<double>(iterations);
+    };
+    const auto compute_submit_us = measure(compute_small, small_pipeline, make_uint2(1u, 1u),
+                                           options.launches(), Boundary::submit, "compute-small");
+    const auto compute_default_total_us = measure(compute_default_large, large_pipeline, large_dim,
+                                                  options.large_launches(), Boundary::completion, "compute-default-large");
+    const auto compute_tiled_total_us = measure(compute_tiled_large, tiled, large_dim,
+                                                options.large_launches(), Boundary::completion, "compute-tiled-large");
 
     cout << "launch-latency benchmark mode=" << (options.ci ? "ci" : "full") << endl;
     cout << "small dispatch dim=1" << endl;
-    cout << "raygen_submit_us=" << raygen_submit_us << endl;
     cout << "compute_submit_us=" << compute_submit_us << endl;
     cout << "large dispatch dim=" << large_dim.x << "x" << large_dim.y << endl;
-    cout << "raygen_total_us=" << raygen_total_us << endl;
     cout << "compute_default_total_us=" << compute_default_total_us << endl;
     cout << "compute_tiled_total_us=" << compute_tiled_total_us << endl;
 
-    stream << synchronize() << commit();
-    cout << "LAUNCH_LATENCY_VERIFIED,variants=5" << endl;
+    cout << "LAUNCH_LATENCY_VERIFIED,variants=3" << endl;
     return EXIT_SUCCESS;
 }

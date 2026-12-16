@@ -1,7 +1,9 @@
 #include "tests/backend_test.h"
+#include "generator/slang/shader_parameters.h"
 #include "tests/codegen/slang_diagnostic_source.h"
 #include "dsl/dsl.h"
-#include "rhi/context.h"
+#include "dsl/compiler/compute.h"
+#include <Horizon.h>
 #include <cmath>
 #include <bit>
 #include <cstring>
@@ -47,6 +49,8 @@ OC_STRUCT(, NestedIntegerStorageRecord, prefix, signed_pair, unsigned_pair, sign
 static_assert(sizeof(NestedIntegerStorageRecord) == 64u);
 
 namespace {
+constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
+
 void require(bool condition, const char *message) {
     if (!condition) {
         std::cerr << message << std::endl;
@@ -54,7 +58,7 @@ void require(bool condition, const char *message) {
     }
 }
 
-void test_nested_writes(Device &device) {
+void test_nested_writes() {
     constexpr uint count = 6;
     array<StorageRecord, count> initial{};
     for (uint i = 0; i < count; ++i) {
@@ -63,11 +67,11 @@ void test_nested_writes(Device &device) {
         initial[i].transform = float3x3(make_float3(11.f, 12.f, 13.f), make_float3(14.f, 15.f, 16.f),
                                            make_float3(17.f, 18.f, 19.f));
     }
-    auto typed = device.create_buffer<StorageRecord>(count);
-    auto bytes = device.create_byte_buffer(sizeof(initial));
-    auto indirect = device.create_byte_buffer(sizeof(initial));
-    auto bindless = device.create_bindless_array();
-    auto slot = bindless.emplace(indirect.view(sizeof(StorageRecord), 4u * sizeof(StorageRecord)));
+    HardwareBuffer typed(initial, storage);
+    HardwareBuffer bytes(sizeof(initial), storage, initial.data());
+    HardwareBuffer indirect(sizeof(initial), storage, initial.data());
+    BindlessArray bindless;
+    auto slot = bindless.emplace(ByteBuffer{indirect, sizeof(StorageRecord), 4u * sizeof(StorageRecord)});
     Kernel kernel = [&bindless, slot](BufferVar<StorageRecord> out, ByteBufferVar raw) {
         Uint i = dispatch_id();
         Uint point = i % 2u;
@@ -88,14 +92,19 @@ void test_nested_writes(Device &device) {
         buffer.load_as<StorageRecord>(offset).points[point].xz() = buffer.load_as<StorageRecord>(offset).points[point].zx();
         buffer.load_as<StorageRecord>(offset).transform[column][row] = cast<float>(30u + i);
     };
-    auto shader = device.compile(kernel, "storage-parity-nested-writes");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-nested-writes");
+    const ComputePipeline<> pipeline(shader.variant().compute);
     array<StorageRecord, count> typed_host{}, bytes_host{}, indirect_host{};
-    Stream stream = device.create_stream();
-    stream << typed.upload(initial.data()) << bytes.upload(initial.data()) << indirect.upload(initial.data())
-           << bindless.upload_handles()
-           << shader(typed.view(1u, 4u), bytes.view(sizeof(StorageRecord), 4u * sizeof(StorageRecord))).dispatch(4u)
-           << typed.download(typed_host.data()) << bytes.download(bytes_host.data())
-           << indirect.download(indirect_host.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    const auto args = shader.encode(4u, Buffer<StorageRecord>{typed, 1u, 4u},
+                                    ByteBuffer{bytes, sizeof(StorageRecord), 4u * sizeof(StorageRecord)});
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    require(typed.copyToData(typed_host), "failed to read typed");
+    require(bytes.copyToData(bytes_host), "failed to read bytes");
+    require(indirect.copyToData(indirect_host), "failed to read indirect");
     auto expected = initial;
     for (uint i = 0; i < 4u; ++i) {
         expected[i + 1].tag = 100u + i;
@@ -120,7 +129,7 @@ void test_nested_writes(Device &device) {
     }
 }
 
-void test_vector_record_copies(Device &device) {
+void test_vector_record_copies() {
     constexpr uint count = 4u;
     array<VectorStorageRecord, count> source{}, destination{}, expected{};
     std::memset(source.data(), 0xa5, sizeof(source));
@@ -141,17 +150,21 @@ void test_vector_record_copies(Device &device) {
         for (uint j = 0; j < 3u; ++j) expected[i].point[j] = source[i].point[j];
         expected[i].guard = source[i].guard;
     }
-    auto typed_source = device.create_buffer<VectorStorageRecord>(count);
-    auto typed_destination = device.create_buffer<VectorStorageRecord>(count);
+    HardwareBuffer typed_source(source, storage);
+    HardwareBuffer typed_destination(destination, storage);
     Kernel typed_kernel = [](BufferVar<VectorStorageRecord> in, BufferVar<VectorStorageRecord> out) {
         out.write(dispatch_id(), in.read(dispatch_id()));
     };
-    auto typed_shader = device.compile(typed_kernel, "storage-parity-native-vector-record");
+    auto typed_shader = compile_kernel(typed_kernel, ComputePipeline<>::capabilities(), "storage-parity-native-vector-record");
+    const ComputePipeline<> typed_pipeline(typed_shader.variant().compute);
     array<VectorStorageRecord, count> typed_host{};
-    Stream stream = device.create_stream();
-    stream << typed_source.upload(source.data()) << typed_destination.upload(destination.data())
-           << typed_shader(typed_source, typed_destination).dispatch(count)
-           << typed_destination.download(typed_host.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    const auto args = typed_shader.encode(count, typed_source, typed_destination);
+    for (const auto &part : args.parts)
+        gpu << typed_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                       args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    require(typed_destination.copyToData(typed_host), "failed to read typed_destination");
     require(std::memcmp(typed_host.data(), expected.data(), sizeof(expected)) == 0,
             "native vector record copy changed FP32 bits, padding or scalar fields");
 
@@ -162,31 +175,35 @@ void test_vector_record_copies(Device &device) {
         vector<uchar> input(byte_count, 0xa5u), output(byte_count, 0xcdu), expected_bytes(byte_count, 0xcdu);
         std::memcpy(input.data() + prefix, source.data(), sizeof(source));
         std::memcpy(expected_bytes.data() + prefix, expected.data(), sizeof(expected));
-        auto bytes_source = device.create_byte_buffer(byte_count);
-        auto bytes_destination = device.create_byte_buffer(byte_count);
-        auto indirect_destination = device.create_byte_buffer(byte_count);
-        auto bindless = device.create_bindless_array();
-        auto source_slot = bindless.emplace(bytes_source.view(prefix, sizeof(source)));
-        auto destination_slot = bindless.emplace(indirect_destination.view(prefix, sizeof(source)));
+        HardwareBuffer bytes_source(input, storage);
+        HardwareBuffer bytes_destination(output, storage);
+        HardwareBuffer indirect_destination(output, storage);
+        BindlessArray bindless;
+        auto source_slot = bindless.emplace(ByteBuffer{bytes_source, prefix, sizeof(source)});
+        auto destination_slot = bindless.emplace(ByteBuffer{indirect_destination, prefix, sizeof(source)});
         Kernel bytes_kernel = [&bindless, source_slot, destination_slot](ByteBufferVar in, ByteBufferVar out) {
             Uint offset = dispatch_id() * uint(sizeof(VectorStorageRecord));
             out.store(offset, in.load_as<VectorStorageRecord>(offset));
             bindless.byte_buffer_var(destination_slot).store(offset,
                 bindless.byte_buffer_var(source_slot).load_as<VectorStorageRecord>(offset));
         };
-        auto bytes_shader = device.compile(bytes_kernel, "storage-parity-vector-record-byte-root-" + std::to_string(prefix));
+        auto bytes_shader = compile_kernel(bytes_kernel, ComputePipeline<>::capabilities(), "storage-parity-vector-record-byte-root-" + std::to_string(prefix));
+        const ComputePipeline<> bytes_pipeline(bytes_shader.variant().compute);
         vector<uchar> direct_host(byte_count), indirect_host(byte_count);
-        stream << bytes_source.upload(input.data()) << bytes_destination.upload(output.data())
-               << indirect_destination.upload(output.data()) << bindless.upload_handles()
-               << bytes_shader(bytes_source.view(prefix, sizeof(source)), bytes_destination.view(prefix, sizeof(source))).dispatch(count)
-               << bytes_destination.download(direct_host.data()) << indirect_destination.download(indirect_host.data())
-               << synchronize() << commit();
+        const auto args = bytes_shader.encode(count, ByteBuffer{bytes_source, prefix, sizeof(source)},
+                                                   ByteBuffer{bytes_destination, prefix, sizeof(source)});
+        for (const auto &part : args.parts)
+            gpu << bytes_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+        gpu.commit().wait();
+        require(bytes_destination.copyToData(direct_host), "failed to read bytes_destination");
+        require(indirect_destination.copyToData(indirect_host), "failed to read indirect_destination");
         require(direct_host == expected_bytes && indirect_host == expected_bytes,
                 "vector record byte copy changed unaligned fields, padding, sentinels or FP32 payloads");
     }
 }
 
-void test_nested_integer_vector_copies(Device &device) {
+void test_nested_integer_vector_copies() {
     constexpr uint count = 4u;
     array<NestedIntegerStorageRecord, count> initial{}, host{};
     for (uint i = 0u; i < count; ++i) {
@@ -198,30 +215,35 @@ void test_nested_integer_vector_copies(Device &device) {
         initial[i].signed_quad = make_int4(-1, 0, 2147483647, std::bit_cast<int>(0x80000000u));
         initial[i].unsigned_quad = make_uint4(0u, 0xffffffffu, 0x80000000u + i, 0x7fffffffu - i);
     }
-    auto input = device.create_buffer<NestedIntegerStorageRecord>(count);
-    auto output = device.create_buffer<NestedIntegerStorageRecord>(count);
+    HardwareBuffer input(initial, storage);
+    HardwareBuffer output(count, sizeof(NestedIntegerStorageRecord), storage);
     Kernel kernel = [](BufferVar<NestedIntegerStorageRecord> in, BufferVar<NestedIntegerStorageRecord> out) {
         out.write(dispatch_id(), in.read(dispatch_id()));
     };
-    auto shader = device.compile(kernel, "storage-parity-nested-native-integer-vectors");
-    Stream stream = device.create_stream();
-    stream << input.upload(initial.data()) << shader(input, output).dispatch(count)
-           << output.download(host.data()) << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-nested-native-integer-vectors");
+    const ComputePipeline<> pipeline(shader.variant().compute);
+    HardwareExecutor gpu;
+    const auto args = shader.encode(count, input, output);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    require(output.copyToData(host), "failed to read output");
     require(std::memcmp(host.data(), initial.data(), sizeof(initial)) == 0,
             "nested vector copying changed NaN payloads, nested offsets or int/uint vector bits");
 }
 
 template<uint N>
-void test_bool_vectors(Device &device) {
+void test_bool_vectors() {
     using Value = Vector<bool, N>;
     array<Value, 6> initial{};
     for (uint i = 0; i < initial.size(); ++i)
         for (uint j = 0; j < N; ++j) initial[i][j] = ((i + j) % 2u) != 0;
-    auto input = device.create_byte_buffer(sizeof(initial));
-    auto output = device.create_byte_buffer(sizeof(initial));
-    auto raw = device.create_byte_buffer(sizeof(initial));
-    auto bindless = device.create_bindless_array();
-    auto slot = bindless.emplace(input.view(sizeof(Value), 4u * sizeof(Value)));
+    HardwareBuffer input(sizeof(initial), storage, initial.data());
+    HardwareBuffer output(sizeof(initial), storage, initial.data());
+    HardwareBuffer raw(sizeof(initial), storage, initial.data());
+    BindlessArray bindless;
+    auto slot = bindless.emplace(ByteBuffer{input, sizeof(Value), 4u * sizeof(Value)});
     Kernel kernel = [&bindless, slot](ByteBufferVar src, ByteBufferVar dst, ByteBufferVar bytes) {
         Uint i = dispatch_id();
         Uint offset = i * uint(sizeof(Value));
@@ -230,13 +252,19 @@ void test_bool_vectors(Device &device) {
         bytes.store(offset, bindless.byte_buffer_var(slot).load_as<Value>(offset));
         bytes.load_as<Value>(i * uint(sizeof(Value)))[i % N] = true;
     };
-    auto shader = device.compile(kernel, "storage-parity-bool" + std::to_string(N));
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-bool" + std::to_string(N));
+    const ComputePipeline<> pipeline(shader.variant().compute);
     array<Value, 6> typed_host{}, raw_host{};
-    Stream stream = device.create_stream();
-    stream << input.upload(initial.data()) << output.upload(initial.data()) << raw.upload(initial.data())
-           << bindless.upload_handles()
-           << shader(input.view(sizeof(Value), 4u * sizeof(Value)), output.view(sizeof(Value), 4u * sizeof(Value)), raw.view(sizeof(Value), 4u * sizeof(Value))).dispatch(4u)
-           << output.download(typed_host.data()) << raw.download(raw_host.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    const auto args = shader.encode(4u, ByteBuffer{input, sizeof(Value), 4u * sizeof(Value)},
+                                    ByteBuffer{output, sizeof(Value), 4u * sizeof(Value)},
+                                    ByteBuffer{raw, sizeof(Value), 4u * sizeof(Value)});
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    require(output.copyToData(typed_host), "failed to read output");
+    require(raw.copyToData(raw_host), "failed to read raw");
     for (uint i = 0; i < initial.size(); ++i)
         for (uint j = 0; j < N; ++j) {
             bool expected = (i >= 1u && i <= 4u && j == (i - 1u) % N) || initial[i][j];
@@ -245,21 +273,25 @@ void test_bool_vectors(Device &device) {
         }
 }
 
-void test_half_vectors(Device &device) {
+void test_half_vectors() {
     array<half3, 6> halves{};
     for (uint i = 0; i < 6; ++i) {
         halves[i] = make_half3(half(1.f), half(2.f), half(3.f));
     }
-    auto h = device.create_buffer<half3>(6u);
+    HardwareBuffer h(halves.size(), sizeof(half3), storage, halves.data());
     Kernel kernel = [](BufferVar<half3> h) {
         Uint i = dispatch_id();
         h[i][i % 3u] = cast<half>(cast<float>(i) + 0.5f);
     };
-    auto shader = device.compile(kernel, "storage-parity-half-vectors");
-    Stream stream = device.create_stream();
-    stream << h.upload(halves.data()) << shader(h.view(1u, 4u)).dispatch(4u)
-           << h.download(halves.data())
-           << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-half-vectors");
+    const ComputePipeline<> pipeline(shader.variant().compute);
+    HardwareExecutor gpu;
+    const auto args = shader.encode(4u, Buffer<half3>{h, 1u, 4u});
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    require(h.copyToData(halves.data(), halves.size() * sizeof(half3)), "failed to read half vectors");
     for (uint i = 0; i < 6; ++i)
         for (uint j = 0; j < 3; ++j) {
             bool changed = i >= 1u && i <= 4u && j == (i - 1u) % 3u;
@@ -267,11 +299,11 @@ void test_half_vectors(Device &device) {
         }
 }
 
-void test_math_edges(Device &device) {
+void test_math_edges() {
     array<float, 8> inputs{0.f, -0.f, .5f, -.5f, 1.5f, -1.5f, 2.5f, -2.5f};
-    auto input = device.create_buffer<float>(inputs.size());
-    auto output = device.create_buffer<float4>(inputs.size() + 1u);
-    auto integers = device.create_buffer<uint4>(2u);
+    HardwareBuffer input(inputs, storage);
+    HardwareBuffer output(static_cast<uint>(inputs.size() + 1u), sizeof(float4), storage);
+    HardwareBuffer integers(2u, sizeof(uint4), storage);
     Kernel kernel = [](BufferVar<float> in, BufferVar<float4> out, BufferVar<uint4> integers) {
         Uint i = dispatch_id();
         Float value = in.read(i);
@@ -286,12 +318,18 @@ void test_math_edges(Device &device) {
             integers.write(1u, sqr(make_uint4(Uint(4097u), Uint(65535u), Uint(4099u), Uint(65533u))));
         };
     };
-    auto shader = device.compile(kernel, "storage-parity-math-edges");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-math-edges");
+    const ComputePipeline<> pipeline(shader.variant().compute);
     array<float4, 9> host{};
     array<uint4, 2> integer_host{};
-    Stream stream = device.create_stream();
-    stream << input.upload(inputs.data()) << shader(input, output, integers).dispatch(uint(inputs.size()))
-           << integers.download(integer_host.data()) << output.download(host.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    const auto args = shader.encode(uint(inputs.size()), input, output, integers);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    require(integers.copyToData(integer_host), "failed to read integers");
+    require(output.copyToData(host), "failed to read output");
     for (uint i = 0; i < inputs.size(); ++i) {
         float expected_sign = inputs[i] >= 0.f ? 1.f : -1.f;
         require(host[i].x == expected_sign && host[i].z == expected_sign, "sign of signed zero differs from DSL");
@@ -313,7 +351,7 @@ void test_math_edges(Device &device) {
             require(integer_host[i][j] == expected_integers[i][j], "integer square lost precision by converting through float");
 }
 
-void test_fma32_rounding(Device &device) {
+void test_fma32_rounding() {
     // Compare bits, including signed zero and gradual underflow. A double
     // multiply/add is not an independent FMA oracle near binary32 midpoints.
     const array<uint, 21> edges{0u, 0x80000000u, 1u, 0x80000001u, 0x007fffffu, 0x807fffffu,
@@ -375,8 +413,8 @@ void test_fma32_rounding(Device &device) {
         }
     }
     static constexpr uint rows = 3u;
-    auto source = device.create_buffer<uint4>(inputs.size());
-    auto destination = device.create_buffer<uint4>(inputs.size() * rows);
+    HardwareBuffer source(inputs, storage);
+    HardwareBuffer destination(static_cast<uint>(inputs.size() * rows), sizeof(uint4), storage);
     Kernel kernel = [](BufferVar<uint4> in, BufferVar<uint4> out) {
         Uint i = dispatch_id();
         Uint4 bits = in.read(i);
@@ -392,12 +430,17 @@ void test_fma32_rounding(Device &device) {
         auto result = fma(matrix_a, matrix_b, matrix_c);
         out.write(i * rows + 2u, as<uint4>(make_float4(result[0u], result[1u])));
     };
-    auto shader = device.compile(kernel, "storage-parity-fma32-rne", CS,
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-fma32-rne",
                                  {.float32_fma_mode = Float32FmaMode::Software});
+    const ComputePipeline<> pipeline(shader.variant().compute);
     vector<uint4> actual(inputs.size() * rows);
-    auto stream = device.create_stream();
-    stream << source.upload(inputs.data()) << shader(source, destination).dispatch(uint(inputs.size()))
-           << destination.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    const auto args = shader.encode(uint(inputs.size()), source, destination);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    require(destination.copyToData(actual), "failed to read destination");
     uint failures = 0u;
     auto check = [&](uint result, uint a, uint b, uint c, uint index, const char *shape) {
         uint expected = std::bit_cast<uint>(std::fma(std::bit_cast<float>(a), std::bit_cast<float>(b), std::bit_cast<float>(c)));
@@ -443,7 +486,7 @@ void check_fma32_spirv(const fs::path &path, bool expect_native) {
     require(!fp32_rte, "an FP32-only FMA shader must omit the RTE32 execution mode");
 }
 
-void test_fma32_modes(Device &device, bool require_native) {
+void test_fma32_modes(bool require_native) {
     // Cancellation and both midpoint directions with normal operands and results.
     constexpr size_t case_count = 4u;
     constexpr float half_ulp = 0x1p-24f;
@@ -457,14 +500,18 @@ void test_fma32_modes(Device &device, bool require_native) {
         Float4 v = in.read(i);
         out.write(i, as<uint>(fma(v.x, v.y, v.z)));
     };
-    auto source = device.create_buffer<float4>(inputs.size());
-    auto destination = device.create_buffer<uint>(inputs.size());
-    auto stream = device.create_stream();
-    stream << source.upload(inputs.data()) << synchronize() << commit();
+    HardwareBuffer source(inputs, storage);
+    HardwareBuffer destination(static_cast<uint>(inputs.size()), sizeof(uint), storage);
+    HardwareExecutor gpu;
     auto verify = [&](const auto &shader, bool uses_native) {
         array<uint, case_count> actual{};
-        stream << shader(source, destination).dispatch(uint(inputs.size()))
-               << destination.download(actual.data()) << synchronize() << commit();
+        const ComputePipeline<> pipeline(shader.variant().compute);
+        const auto args = shader.encode(uint(inputs.size()), source, destination);
+        for (const auto &part : args.parts)
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
+        gpu.commit().wait();
+        require(destination.copyToData(actual), "failed to read destination");
         for (size_t i = 0u; i < inputs.size(); ++i) {
             const auto v = inputs[i];
             const uint nearest_even = std::bit_cast<uint>(std::fma(v.x, v.y, v.z));
@@ -474,7 +521,7 @@ void test_fma32_modes(Device &device, bool require_native) {
                     "FP32 FMA rounded outside the permitted result");
         }
     };
-    const auto cache = RHIContext::instance().cache_directory() / "slang_cache";
+    const auto cache = ShaderFiles::instance().cache_directory() / "slang_cache";
     auto new_module = [&](const fs::path &previous, const fs::path &also_previous = {}) {
         fs::path path;
         for (const auto &entry : fs::directory_iterator(cache)) {
@@ -486,8 +533,8 @@ void test_fma32_modes(Device &device, bool require_native) {
         return path;
     };
 
-    const bool has_native = device.supports_native_float32_fma();
-    const auto default_shader = device.compile(kernel, "storage-parity-fma32-default");
+    const bool has_native = ::ComputePipeline<>::capabilities().shaderFmaFloat32;
+    const auto default_shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-fma32-default");
     require(default_shader.requested_options().float32_fma_mode == Float32FmaMode::Auto,
             "default FP32 FMA mode must select automatically");
     const auto default_module = new_module({});
@@ -495,7 +542,7 @@ void test_fma32_modes(Device &device, bool require_native) {
     verify(default_shader, has_native);
 
     // Use the same description for both explicit modes to check cache separation.
-    const auto software = device.compile(kernel, "storage-parity-fma32-modes", CS,
+    const auto software = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-fma32-modes",
                                          {.float32_fma_mode = Float32FmaMode::Software});
     require(software.requested_options().float32_fma_mode == Float32FmaMode::Software,
             "compiled shader did not retain the requested software FP32 FMA mode");
@@ -507,7 +554,7 @@ void test_fma32_modes(Device &device, bool require_native) {
         std::cout << "FMA32_MODES software=verified native=unavailable default=software" << std::endl;
         return;
     }
-    const auto native = device.compile(kernel, "storage-parity-fma32-modes", CS,
+    const auto native = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-fma32-modes",
                                        {.float32_fma_mode = Float32FmaMode::Native});
     require(native.requested_options().float32_fma_mode == Float32FmaMode::Native,
             "compiled shader did not retain the requested native FP32 FMA mode");
@@ -539,7 +586,7 @@ uint fma_half_reference(double value) {
     return sign | (uint(exponent + 15) << 10u) | (significand & 1023u);
 }
 
-void test_fma16_rounding(Device &device) {
+void test_fma16_rounding() {
     // Binary64 retains every relevant bit of a binary16 product/addend near a
     // Half rounding boundary; this oracle never rounds through binary32.
     const array<uint, 23> edges{0u, 0x8000u, 1u, 0x8001u, 0x3ffu, 0x83ffu,
@@ -566,8 +613,8 @@ void test_fma16_rounding(Device &device) {
         append(a, b, c);
     }
     static constexpr uint rows = 3u;
-    auto source = device.create_buffer<uint4>(inputs.size());
-    auto destination = device.create_buffer<uint4>(inputs.size() * rows);
+    HardwareBuffer source(inputs, storage);
+    HardwareBuffer destination(static_cast<uint>(inputs.size() * rows), sizeof(uint4), storage);
     Kernel kernel = [](BufferVar<uint4> in, BufferVar<uint4> out) {
         Uint i = dispatch_id();
         Uint4 bits = in.read(i);
@@ -585,11 +632,16 @@ void test_fma16_rounding(Device &device) {
         out.write(i * rows + 2u, make_uint4(matrix_packed.x & 0xffffu, matrix_packed.x >> 16u,
                                          matrix_packed.y & 0xffffu, matrix_packed.y >> 16u));
     };
-    auto shader = device.compile(kernel, "storage-parity-fma16-rne");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-fma16-rne");
+    const ComputePipeline<> pipeline(shader.variant().compute);
     vector<uint4> actual(inputs.size() * rows);
-    auto stream = device.create_stream();
-    stream << source.upload(inputs.data()) << shader(source, destination).dispatch(uint(inputs.size()))
-           << destination.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    const auto args = shader.encode(uint(inputs.size()), source, destination);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    require(destination.copyToData(actual), "failed to read destination");
     uint failures = 0u;
     auto check = [&](uint result, uint a, uint b, uint c, uint index, const char *shape) {
         uint expected = fma_half_reference(std::fma(fma_half_value(a), fma_half_value(b), fma_half_value(c)));
@@ -612,30 +664,44 @@ void test_fma16_rounding(Device &device) {
     require(failures == 0u, "binary16 fma must round the exact product and sum once");
 }
 
-void test_64bit_buffer_metadata(Device &device) {
-    constexpr ulong large_size = (ulong(1) << 32u) + 17u;
-    auto backing = device.create_buffer<uint>(1u);
-    auto output = device.create_buffer<ulong>(2u);
-    // These synthetic views exercise descriptor metadata only. No shader load or
-    // store addresses the backing allocation through either large view.
-    BufferView<uint> typed_view(backing.handle(), large_size);
-    ByteBufferView byte_view(backing.handle(), large_size);
+void test_64bit_buffer_metadata() {
+    constexpr uint64_t large_size = (uint64_t(1) << 32u) + 17u;
+    HardwareBuffer output(2u, sizeof(ulong), storage);
     Kernel kernel = [](BufferVar<uint> in, ByteBufferVar bytes, BufferVar<ulong> out) {
         out.write(0u, in.size<ulong>());
         out.write(1u, bytes.size<ulong>());
     };
-    auto shader = device.compile(kernel, "storage-parity-64bit-metadata");
+    // Test the shader ABI in isolation. Both input addresses stay null.
+    // Only their 64-bit size words are read, so no oversized view or
+    // corresponding GPU allocation is needed.
+    auto code = compile_kernel(kernel, ::ComputePipeline<>::capabilities(), "storage-parity-64bit-metadata");
+    ::ComputePipeline<> pipeline(code.variant().compute);
+    auto args = code.encode(1u, Buffer<uint>{}, ByteBuffer{}, output);
+    require(args.parts.size() == 1u, "metadata probe needs a single workgroup");
+    auto &part = args.parts.front();
+    const ShaderParameterLayout layout{*kernel.function()};
+    auto &bytes = layout.is_inline() ? part.push : args.arguments;
+    const size_t first = layout.is_inline() ? ShaderParameterLayout::inline_offset : 0u;
+    static_assert(sizeof(BufferDesc<uint>) == sizeof(ByteBufferDesc));
+    static_assert(offsetof(BufferDesc<uint>, size) == offsetof(ByteBufferDesc, size));
+    require(bytes.size() >= first + 2 * sizeof(ByteBufferDesc), "missing buffer descriptor metadata");
+    for (size_t i = 0; i < 2; ++i) {
+        const size_t offset = first + i * sizeof(ByteBufferDesc) + offsetof(ByteBufferDesc, size);
+        std::memcpy(bytes.data() + offset, &large_size, sizeof(large_size));
+    }
+    HardwareExecutor gpu;
+    gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                             args.arguments, args.address_offset, args.pointers);
     array<ulong, 2> host{};
-    Stream stream = device.create_stream();
-    stream << shader(typed_view, byte_view, output).dispatch(1u)
-           << output.download(host.data()) << synchronize() << commit();
+    gpu.commit().wait();
+    require(output.copyToData(host), "failed to read output");
     require(host[0] == large_size && host[1] == large_size, "buffer size was truncated to 32 bits");
 }
 
-void test_global_block_barrier(Device &device) {
+void test_global_block_barrier() {
     constexpr uint count = 256;
-    auto scratch = device.create_buffer<uint>(count);
-    auto output = device.create_buffer<uint>(count);
+    HardwareBuffer scratch(count, sizeof(uint), storage);
+    HardwareBuffer output(count, sizeof(uint), storage);
     Kernel kernel = [](BufferVar<uint> scratch, BufferVar<uint> out) {
         Uint i = dispatch_id();
         scratch.write(i, i + 100u);
@@ -643,10 +709,16 @@ void test_global_block_barrier(Device &device) {
         out.write(i, scratch.read((i / 64u) * 64u + (i + 1u) % 64u));
     };
     kernel.function()->configure(make_uint3(4u, 1u, 1u), make_uint3(64u, 1u, 1u));
-    auto shader = device.compile(kernel, "storage-parity-global-block-barrier");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-global-block-barrier");
+    const ComputePipeline<> pipeline(shader.variant().compute);
     array<uint, count> host{};
-    Stream stream = device.create_stream();
-    stream << shader(scratch, output).dispatch(count) << output.download(host.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    const auto args = shader.encode(count, scratch, output);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    require(output.copyToData(host), "failed to read output");
     for (uint i = 0; i < count; ++i)
         require(host[i] == (i / 64u) * 64u + (i + 1u) % 64u + 100u,
                 "block barrier did not make global buffer writes visible to other lanes");
@@ -657,20 +729,19 @@ int main(int argc, char **argv) {
     const bool require_native = argc == 2 && std::string_view(argv[1]) == "--require-native";
     require(argc == 1 || require_native, "usage: test-runtime-storage-parity [--require-native]");
     test::SlangDiagnosticSource cache{"storage-parity"};
-    auto device = create_test_device();
-    test_fma32_modes(device, require_native);
+    test_fma32_modes(require_native);
     if (require_native) return EXIT_SUCCESS;
-    test_nested_writes(device);
-    test_vector_record_copies(device);
-    test_nested_integer_vector_copies(device);
-    test_bool_vectors<2>(device);
-    test_bool_vectors<3>(device);
-    test_bool_vectors<4>(device);
-    test_half_vectors(device);
-    test_math_edges(device);
-    test_fma32_rounding(device);
-    test_fma16_rounding(device);
-    test_64bit_buffer_metadata(device);
-    test_global_block_barrier(device);
+    test_nested_writes();
+    test_vector_record_copies();
+    test_nested_integer_vector_copies();
+    test_bool_vectors<2>();
+    test_bool_vectors<3>();
+    test_bool_vectors<4>();
+    test_half_vectors();
+    test_math_edges();
+    test_fma32_rounding();
+    test_fma16_rounding();
+    test_64bit_buffer_metadata();
+    test_global_block_barrier();
     std::cout << "storage and math parity checks passed" << std::endl;
 }

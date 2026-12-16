@@ -1,132 +1,111 @@
-#include "tests/backend_test.h"
-#include "dsl/dsl.h"
-#include "rhi/command.h"
-#include "backends/vulkan_compute/vulkan_interop.h"
+#include "dsl/compiler/compute.h"
+#include <Horizon.h>
 
-#include <atomic>
+#include <array>
+#include <chrono>
+#include <future>
 #include <cstdlib>
 #include <iostream>
-#include <memory>
 
 using namespace ocarina;
 
 namespace {
+constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
 void require(bool condition, const char *message) {
     if (!condition) {
-        std::cerr << "native callback: " << message << std::endl;
+        std::cerr << "native transfer: " << message << std::endl;
         std::exit(EXIT_FAILURE);
     }
 }
 
-struct NativeWork {
-    // Releasing the last callback capture must safely release engine resources,
-    // including when the recording thread retires a GPU-only batch.
-    Buffer<uint> lifetime_buffer;
-    std::atomic<bool> &destroyed;
-    VkDevice device{};
-    VkCommandPool pool{};
-    PFN_vkDestroyCommandPool destroy_pool{};
-    NativeWork(Device &d, std::atomic<bool> &flag)
-        : lifetime_buffer(d.create_buffer<uint>(1u)), destroyed(flag) {}
-    ~NativeWork() {
-        if (pool) destroy_pool(device, pool, nullptr);
-        destroyed = true;
-    }
-};
-
-NativeCallbackFunction make_native_copy(std::shared_ptr<NativeWork> owner, uint64_t source,
-                                       uint64_t destination, uint count,
-                                       std::atomic<bool> &called, std::atomic<bool> *host_ready = nullptr) {
-    return [owner = std::move(owner), source, destination, count, &called, host_ready]
-           (const NativeInteropContext &context) {
-        require(context.backend == NativeInteropBackend::VulkanCompute, "Vulkan context missing");
-        require(!host_ready || host_ready->load(), "native callback ran before its preceding host callback");
-        const auto &vk = *static_cast<const VulkanInteropContext *>(context.native);
-        auto get_device_proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
-            vk.get_instance_proc_addr(vk.instance, "vkGetDeviceProcAddr"));
-        auto create_pool = reinterpret_cast<PFN_vkCreateCommandPool>(get_device_proc(vk.device, "vkCreateCommandPool"));
-        auto allocate = reinterpret_cast<PFN_vkAllocateCommandBuffers>(get_device_proc(vk.device, "vkAllocateCommandBuffers"));
-        auto begin = reinterpret_cast<PFN_vkBeginCommandBuffer>(get_device_proc(vk.device, "vkBeginCommandBuffer"));
-        auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(get_device_proc(vk.device, "vkCmdPipelineBarrier"));
-        auto copy = reinterpret_cast<PFN_vkCmdCopyBuffer>(get_device_proc(vk.device, "vkCmdCopyBuffer"));
-        auto fill = reinterpret_cast<PFN_vkCmdFillBuffer>(get_device_proc(vk.device, "vkCmdFillBuffer"));
-        auto end = reinterpret_cast<PFN_vkEndCommandBuffer>(get_device_proc(vk.device, "vkEndCommandBuffer"));
-        auto submit = reinterpret_cast<PFN_vkQueueSubmit>(get_device_proc(vk.device, "vkQueueSubmit"));
-        owner->device = vk.device;
-        owner->destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(get_device_proc(vk.device, "vkDestroyCommandPool"));
-        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-        pool.queueFamilyIndex = vk.queue_family;
-        require(create_pool(vk.device, &pool, nullptr, &owner->pool) == VK_SUCCESS, "native command pool creation failed");
-        VkCommandBufferAllocateInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        info.commandPool = owner->pool; info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; info.commandBufferCount = 1u;
-        VkCommandBuffer cb{};
-        require(allocate(vk.device, &info, &cb) == VK_SUCCESS, "native command allocation failed");
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        require(begin(cb, &bi) == VK_SUCCESS, "native command begin failed");
-        VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        memory.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        memory.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0u, 1u, &memory, 0u, nullptr, 0u, nullptr);
-        VkDeviceSize source_offset{}, destination_offset{};
-        const auto src = vk.resolve_buffer(vk.backend, source, &source_offset);
-        const auto dst = vk.resolve_buffer(vk.backend, destination, &destination_offset);
-        require(src && dst, "native buffer lookup failed");
-        VkBufferCopy region{source_offset, destination_offset, VkDeviceSize(count) * sizeof(uint)};
-        copy(cb, src, dst, 1u, &region);
-        memory.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        memory.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0u, 1u, &memory, 0u, nullptr, 0u, nullptr);
-        fill(cb, dst, destination_offset + VkDeviceSize(count - 1u) * sizeof(uint), sizeof(uint), 99u);
-        require(end(cb) == VK_SUCCESS, "native command end failed");
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1u; si.pCommandBuffers = &cb;
-        require(submit(vk.compute_queue, 1u, &si, VK_NULL_HANDLE) == VK_SUCCESS, "native queue submission failed");
-        called = true;
-    };
-}
 }// namespace
 
 int main() {
-    auto device = create_test_device();
-    auto stream = device.create_stream();
     constexpr uint count = 257u;
-    auto source = device.create_buffer<uint>(count), destination = device.create_buffer<uint>(count);
-    auto result = device.create_buffer<uint>(count);
-    Kernel produce = [](BufferVar<uint> out) { Uint i = dispatch_id(); out.write(i, i + 1u); };
+    auto source = HardwareBuffer::deviceLocal(count, sizeof(uint), storage);
+    auto destination = HardwareBuffer::deviceLocal(count, sizeof(uint), storage);
+    auto result = HardwareBuffer::deviceLocal(count, sizeof(uint), storage);
+    Kernel produce = [](BufferVar<uint> out, Uint seed) { Uint i = dispatch_id(); out.write(i, i + seed); };
     Kernel consume = [](BufferVar<uint> in, BufferVar<uint> out) {
         Uint i = dispatch_id(); out.write(i, in.read(i) * 3u);
     };
-    auto producer = device.compile(produce, "native-callback-produce");
-    auto consumer = device.compile(consume, "native-callback-consume");
+    const auto caps = ComputePipeline<>::capabilities();
+    auto producer = compile_kernel(produce, caps, "native-copy-produce");
+    auto consumer = compile_kernel(consume, caps, "native-copy-consume");
+    ComputePipeline<> write(producer.variant().compute), consume_words(consumer.variant().compute);
     vector<uint> actual(count);
-    for (bool deferred : {false, true}) {
-        std::atomic<bool> destroyed{}, called{}, host_ready{};
-        auto owner = std::make_shared<NativeWork>(device, destroyed);
-        auto fn = make_native_copy(owner, source.handle(), destination.handle(), count,
-                                   called, deferred ? &host_ready : nullptr);
-        owner.reset();
-        stream << producer(source).dispatch(count);
-        if (deferred) stream << HostFunctionCommand::create(true, [&] { host_ready = true; });
-        stream << native_callback(std::move(fn)) << consumer(destination, result).dispatch(count)
-               << result.download(actual.data()) << synchronize() << commit();
-        require(called && destroyed, "native callback/capture retirement did not finish");
+    for (bool handoff : {false, true}) {
+        const uint seed = handoff ? 17u : 1u;
+        HardwareExecutor first;
+        {
+            const auto args = producer.encode(count, source, seed);
+            for (const auto &part : args.parts)
+                first << write.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+        }
+        if (handoff) first.commit();
+
+        // In the first pass all commands share one submission on the caller.
+        // In the second pass a worker takes over after the producer commit.
+        auto task = std::async(handoff ? std::launch::async : std::launch::deferred, [&] {
+            HardwareExecutor second;
+            auto &gpu = handoff ? second : first;
+            if (handoff) {
+                HardwareBuffer first_word(sizeof(uint), storage);
+                gpu.wait(&first);
+                gpu << source.copyTo(first_word, 0, 0, sizeof(uint));
+                gpu.commit().wait();
+                uint value{};
+                require(first_word.copyToData(&value, sizeof(value)) && value == seed,
+                        "worker read a stale value from the producing executor");
+            }
+            {
+                HardwareBuffer last_word(std::array<uint, 1>{99u}, storage);
+                gpu << source.copyTo(destination)
+                    << last_word.copyTo(destination, 0, (count - 1u) * sizeof(uint), sizeof(uint));
+                const auto args = consumer.encode(count, destination, result);
+                for (const auto &part : args.parts)
+                    gpu << consume_words.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                                  args.arguments, args.address_offset, args.pointers);
+            }
+            HardwareBuffer readback(count, sizeof(uint), storage);
+            gpu << result.copyTo(readback);
+            gpu.commit().wait();
+            require(readback.copyToData(actual), "consumer readback failed");
+        });
+        task.get();
         for (uint i = 0u; i < count; ++i)
-            require(actual[i] == (i + 1u == count ? 99u : i + 1u) * 3u,
-                    "engine/native/engine ordering or memory visibility failed");
+            require(actual[i] == (i + 1u == count ? 99u : i + seed) * 3u,
+                    "producer, native copy and consumer ran out of order");
     }
-    // A terminal native callback must still be included in stream synchronize,
-    // with its capture kept alive until the post-native engine fence completes.
-    std::atomic<bool> destroyed{}, called{};
-    auto owner = std::make_shared<NativeWork>(device, destroyed);
-    auto fn = make_native_copy(owner, source.handle(), destination.handle(), count, called);
-    owner.reset();
-    stream << native_callback(std::move(fn)) << commit();
-    require(called && !destroyed, "terminal native capture was not retained through its fence");
-    stream << synchronize() << commit();
-    require(destroyed, "terminal native capture was not released after synchronization");
-    std::cout << "native queue ordering, deferred host work, capture lifetime and terminal fence passed" << std::endl;
+
+    // The main thread releases both sources after recording on a worker.
+    // No application handles to either source remain when the worker commits.
+    HardwareBuffer last_word(std::array<uint, 1>{101u}, storage);
+    std::promise<void> recorded, released;
+    auto pending = std::async(std::launch::async, [&] {
+        HardwareExecutor gpu;
+        gpu << HardwareBuffer(vector<uint>(count), storage).copyTo(destination)
+            << source.copyTo(destination)
+            << last_word.copyTo(destination, 0, (count - 1u) * sizeof(uint), sizeof(uint));
+        recorded.set_value();
+        require(released.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+                "worker timed out waiting for source release");
+        gpu.commit().wait();
+    });
+    require(recorded.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+            "worker did not finish recording the copies");
+    source = {};
+    last_word = {};
+    released.set_value();
+    pending.get();
+
+    HardwareExecutor reader;
+    HardwareBuffer readback(count, sizeof(uint), storage);
+    reader << destination.copyTo(readback);
+    reader.commit().wait();
+    require(readback.copyToData(actual), "terminal copy readback failed");
+    for (uint i = 0u; i < count; ++i)
+        require(actual[i] == (i + 1u == count ? 101u : i + 17u), "recorded copies lost their source buffers");
+    std::cout << "native copy ordering, host handoff and retained source buffers passed" << std::endl;
 }

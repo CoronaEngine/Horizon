@@ -52,10 +52,6 @@ public:
 
     [[nodiscard]] static Printer &printer() noexcept { return instance().printer_; }
     [[nodiscard]] static Debugger &debugger() noexcept { return instance().debugger_; }
-    void init(Device &device) {
-        printer_.init(device);
-        debugger_.init(device);
-    }
     [[nodiscard]] static bool is_printer_enabled() noexcept { return printer().enabled(); }
     template<typename T>
     requires is_scalar_expr_v<T> || is_vector_expr_v<T>

@@ -1,9 +1,38 @@
 # Horizon
 
-Ocarina 的着色器统一通过 C++ EDSL 构建 AST，再生成 Slang、编译为 SPIR-V，
-最终在 Vulkan Compute 后端执行。
+Ocarina 的 C++ EDSL 构建着色器 AST，生成 Slang 并编译为 SPIR-V。
+主机端只通过 [Horizon.h](include/Horizon.h) 的公开接口访问 HardwareWrapper，
+由 Horizon 创建资源、查询能力并提交计算、光栅和光追命令。
 
-Ocarina 的源码目录已合并到 `src/`，旧 Horizon 的独立模块已移除。
+### 从 Kernel 到 GPU
+
+应用直接使用 [Horizon.h](include/Horizon.h) 创建资源、管线和执行器。Ocarina 提供着色器编译结果、参数布局及每次调用的数据。当前着色器以 Vulkan 为目标，Slang 中的 `vk::` 标注规定资源绑定和数据布局。
+
+完整的最小示例见 [EDSL 安装包测试](tests/package/edsl.cpp)。下面的片段假定 `kernel` 向缓冲区写入给定整数加一的结果，`out` 是一个可存储至少一个 `uint` 的 `HardwareBuffer`。
+
+```cpp
+using namespace ocarina;
+auto code = compile_kernel(kernel, ComputePipeline<>::capabilities(), "increment");
+ComputePipeline<> pipeline{code.variant().compute};
+HardwareExecutor gpu;
+const auto args = code.encode(1u, out, 41u);
+for (const auto &part : args.parts) {
+    gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                             args.arguments, args.address_offset, args.pointers);
+}
+gpu.commit().wait();
+```
+
+- **分支与参数**　每次调用先用 `variant()` 求值主机分支，按当前程序的变体选择或复用原生管线。再用 `encode()` 打包本次参数。遍历全部 `parts` 可处理超过单次工作组数量限制的网格。
+- **缓冲区**　用 `HardwareBuffer::deviceLocal` 分配设备存储。参数可直接传原生缓冲区。用 `Buffer<T>::view()` 按元素切片，用 `ByteBuffer::view()` 按字节切片。`DynamicBuffer<T>` 描述精度和 AOS 或 SOA 布局，主机编解码交给 `HostDynamicBuffer<T>`。用 `StoragePrecisionPolicy` 指定存储精度，`ComputePipeline<>::capabilities().shaderFloat16` 表示原生半精度能力。
+- **计数与绑定表**　`CountedBuffer` 使用载荷末尾的 4 字节对齐计数器，首次追加前由应用清零。已满时 `push_back` 返回 `UINT32_MAX`。绑定表删槽会压紧索引。再次编码前须恢复捕获时的槽位数量或重新构建 Kernel。
+- **图像**　用 `HardwareImage::Usage` 指定访问用途，通过 `viewInfo()` 和 `transferByteSize()` 查询当前视图。`sample()` 和 `read_native()` 要求图像支持采样。`read()` 优先通过存储视图读取。只有 `uint` 或 `uint2` 写入需要保留同一纹素的其他通道时，才由调用方提供可容纳 `TextureDesc::write_lock_count` 个 `uint32_t` 的共享存储缓冲区，首次使用前清零。计算传给 `code.texture_locks`，光栅传给 `program.parameters(locks)`。
+- **传输与同步**　将 `copyTo`、`dispatch` 和绘制命令排入同一个 `HardwareExecutor`。需要在 CPU 读取结果时，先提交并等待完成，再调用映射缓冲区的 `copyToData`。主机任务和异常由应用调度，跨执行器依赖使用 `wait(&producer)`。
+- **光栅与显示**　`compile_raster` 提供顶点和片元着色器。图形状态、`RasterPipeline<>` 和 `HardwareDisplayer` 由应用创建。参见[光栅示例](examples/OcarinaRasterization/README.md)。
+
+旧的设备、队列和资源工厂接口已移除。已有代码请将 `subview()` 改为 `view()`，将 `load2/3/4` 改为 `load<N>`，将 `List` 和 `create_list` 改为直接构造 `CountedBuffer`。升级时请使用干净的安装目录，重新编译调用方。
+
+Ocarina 的源码目录已合并到 `src/`。
 共享日志由 `src/logging/` 提供，Ocarina 的结构体布局 tuple 位于 `src/core/tuple.h`。
 
 ## Windows 构建指南
@@ -19,7 +48,7 @@ Windows 推荐按下面顺序安装；安装后重新打开 PowerShell，使 `PA
 - [Python 3.11 或更高版本](https://www.python.org/downloads/)：首次 Configure 用它创建 `.venv`，并通过 pip 安装 Ninja（见 `build_tools/requirements-build.txt`）。
 - CMake **4.0 或更高版本**：需预先安装并能在终端中运行。所有 preset 使用 Ninja；缺少 Ninja 时由 pip 装入项目环境。
 - Visual Studio 或 Visual Studio Build Tools：安装“使用 C++ 的桌面开发”、MSVC x64/x86 生成工具和 Windows SDK。项目会自动识别本机已安装的 VS/MSVC，不限定某个 VS 年份。
-- Vulkan 开发组件：Vulkan Headers、Loader、Volk 和 VMA 来自 `third_party/` 下的 Git submodule，无需单独安装 Vulkan SDK；Slang 使用按 SHA-256 固定的上游二进制 SDK，由构建脚本下载到 `.workspace/cache/dependencies/`。Windows 构建会部署 `vulkan-1.dll` 和 Slang 运行时；运行时仍需支持所需 Vulkan 功能的 GPU 驱动。Ocarina 固定使用 Vulkan Compute。
+- Vulkan 开发组件：Vulkan Headers、Loader、Volk 和 VMA 来自 `third_party/` 下的 Git submodule，无需单独安装 Vulkan SDK；Slang 使用按 SHA-256 固定的上游二进制 SDK，由构建脚本下载到 `.workspace/cache/dependencies/`。Windows 构建会部署 `vulkan-1.dll` 和 Slang 运行时；运行时仍需支持所需 Vulkan 功能的 GPU 驱动。Ocarina 与手写着色器共享 HardwareWrapper 的设备和资源管理。
 - VS Code 和 **CMake Tools** 扩展：仅在使用 VS Code 构建时需要。
 
 先在 PowerShell 运行以下命令。它们都能显示版本号，就说明基础工具已准备好：
@@ -143,7 +172,7 @@ Disney 光栅示例在初始化时上传球体几何、110 份材质球参数和
 
 #### 用 Ocarina 追踪同一组场景
 
-构建 `HorizonExamples` 时会自动编译三个 Ocarina 示例及其 Vulkan Compute 后端。先从仓库根目录编译，再选择一个模式。运行光追需要支持 Vulkan 加速结构和 ray query 的 GPU。
+构建 `HorizonExamples` 时会编译 Ocarina 的光追与光栅示例。自动光追模式优先使用 RayQuery，其次使用硬件光追管线。两者均不可用时在计算着色器中进行软件求交。
 
 ```powershell
 cmake --preset examples-release
@@ -157,7 +186,7 @@ $examples = Resolve-Path build/examples/release/bin/Release/HorizonExamples.exe
 | `baseline_ocarina` | 载入 Viking Room，建立三角形加速结构，为每个像素发出相机射线。命中后插值 UV、采样模型纹理，与 Tutorial 显示相同的无光照材质。[源码](examples/Baseline/Ocarina/example_baseline_ocarina.cpp) |
 | `disney_ocarina` | 110 个实例共用一个球体，用命中的实例编号选择 Disney 材质。三个 Disney 模式都使用同一束方向光，并从两张 DDS 环境贴图采样漫反射和镜面光照。相机固定在材质球阵列前。[源码](examples/Disney/Ocarina/example_disney_ocarina.cpp) |
 | `drawstress_ocarina` | 默认 40³ 个立方体共用一份底层加速结构（BLAS）。每帧更新变换并更新顶层加速结构（TLAS）。三个 DrawStress 示例各自的类头文件中都有 `dim` 常量，可将网格边长设为 2 到 40。[源码](examples/DrawStress/Ocarina/example_drawstress_ocarina.cpp) |
-| `baseline_raster` | 同一份 Viking Room 改用光栅管线呈现：顶点/片元 Kernel、深度测试和 swapchain 直接输出。albedo 纹理由片元 Kernel 直接捕获采样，着色用逐帧 bound 的 tint uniform，顶点只携带 clip 位置、UV 和顶点光照系数。[源码](examples/Baseline/Raster/example_baseline_raster.cpp) |
+| `baseline_raster` | 同一份 Viking Room 改用光栅管线呈现：顶点/片元 Kernel、深度测试和 HardwareDisplayer 呈现。albedo 纹理由片元 Kernel 直接捕获采样，着色用逐帧 bound 的 tint uniform，顶点只携带 clip 位置、UV 和顶点光照系数。[源码](examples/Baseline/Raster/example_baseline_raster.cpp) |
 | `disney_raster` | Disney 材质球阵列的光栅版本：110 个球体合并为一次索引绘制，CPU 侧按 Disney 风格烘焙漫反射和高光到逐顶点颜色，再乘以逐帧的 tint uniform。[源码](examples/Disney/Raster/example_disney_raster.cpp) |
 | `drawstress_raster` | 40³ 个立方体合并为一次索引绘制（约 150 万三角形），压测光栅化和索引绘制路径；场景为静态，避免每帧重传顶点，颜色经 tint uniform 调制。[源码](examples/DrawStress/Raster/example_drawstress_raster.cpp) |
 
@@ -174,8 +203,7 @@ $examples = Resolve-Path build/examples/release/bin/Release/HorizonExamples.exe
 
 Horizon 也可以安装为独立的 CMake 包，供其他工程通过 `find_package(Horizon CONFIG REQUIRED)`
 链接 `Horizon::Horizon`；依赖会以私有 `Horizon::vendor::*` 目标封装，不向父工程泄漏通用上游目标。
-构建、安装与消费方式见 [CMake 独立包文档](docs/cmake-package.md)，最小消费示例在
-[tests/package](tests/package/CMakeLists.txt)。
+最小消费示例见 [tests/package](tests/package/CMakeLists.txt)。验证包含 Ocarina 的安装包时，配置该示例请传入 `-DHORIZON_REQUIRE_OCARINA=ON`。构建后在示例构建目录运行 `ctest --output-on-failure`，可同时检查原生接口和 EDSL 的实际执行结果。
 
 构建工具与源码检查可分别运行：
 
@@ -204,24 +232,26 @@ ocarina_add_test(test-my-check CATEGORY core SOURCES core/test_my_check.cpp)
 
 ### Ocarina 运行时光追模式
 
-每次创建 shader 时，`ShaderCompileOptions::trace_mode` 决定这次编译请求。已有的 `compile(kernel, name)` 和 `async_compile` 调用默认使用 `Auto`。没有实际 trace 调用的 kernel 始终生成普通 compute shader。对带有 `trace_closest` 或 `trace_occlusion` 的 kernel（包括 callable 中的调用），`Auto` 优先选择设备已启用的 ray query。只有设备缺少 query、具备原生光追管线且 kernel 语义兼容时，才选择 raygen 管线。
+`compile_kernel(kernel, target, name, options)` 和 `async_compile_kernel(ocarina::move(kernel), target, name, options)` 默认使用 `TraceMode::Auto`。没有求交调用的 Kernel 使用普通计算。含有直接或间接 `trace_closest`、`trace_occlusion` 调用时，自动模式优先选择 RayQuery，其次是兼容的原生光追管线。两种硬件路径均不可用时，可在具备缓冲区设备地址和 64 位整数支持的设备上使用[软件求交](#软件求交)。
 
 ```cpp
 using namespace ocarina;
-auto caps = device.trace_capabilities();
-auto shader = device.compile(kernel, "camera", CS, ShaderCompileOptions{TraceMode::Auto});
-auto requested = shader.requested_options().trace_mode;
-auto actual = shader.execution_mode();  // Compute, ComputeRayQuery, RayTracingPipeline
-if (caps.ray_tracing_pipeline) {
-    auto native = device.compile(kernel, "native-camera", CS,
-                                 ShaderCompileOptions{TraceMode::RayTracingPipeline});
-    stream << native(ray_buffer, hit_buffer).dispatch(width, height) << commit();
+const auto target = ComputePipeline<>::capabilities();
+const auto caps = trace_capabilities(target);
+auto code = compile_kernel(kernel, target, "camera");
+auto requested = code.requested_options().trace_mode;
+auto actual = code.execution_mode();
+if (actual == ShaderExecutionMode::RayTracingPipeline) {
+    RayTracePipeline<> pipeline{code.variant().rays};
+    // Pass the encoded arguments to pipeline.dispatch as in the compute example.
 }
 ```
 
-同一 kernel 可以创建多个 shader，每个 shader 的模式固定。四参数重载也接受 `TraceMode::RayQuery`。强制模式不可用或 kernel 不兼容时，创建失败。普通编译或提交错误同样会直接报错。原生路径支持三角形 closest-hit、遮挡查询及完整的一至三维 dispatch。任一维为零时跳过提交，超出设备每维或总调用数上限时拒绝。依赖 shared memory、工作组 barrier、block/thread 内建值、warp 操作、自定义 Slang 代码或 header 的 trace kernel 需要 query 路径。可以用 `trace_capabilities().ray_query` 查询该能力。`supports_raytracing()` 表示至少一条路径可用。本次后端虚接口发生变化，更新后请统一重建应用和后端模块。
+同一 Kernel 可以编译多次，每个程序的模式固定。第四个参数可传入 `ShaderCompileOptions{TraceMode::RayQuery}` 或 `ShaderCompileOptions{TraceMode::RayTracingPipeline}`。显式请求的模式不可用或 Kernel 与原生管线不兼容时，编译会报错。RayQuery 和软件求交都使用 `ComputePipeline<>`。硬件场景由应用构建和更新，场景更新后重新绑定 `Accel`。已经录制的命令保留原场景。
 
-修改 trace 选择、代码生成、缓存、AS 或提交逻辑时，提交前在实体 GPU 上运行本地对照。记录 GPU 型号、驱动及版本、启用的能力、请求和实际模式、命令、正确性和计时结果。只支持单一路径时，注明另一条路径未验证。测试开关默认关闭，独立目标使用 `trace-mode-local` 标签。
+原生光追管线支持三角形最近命中、遮挡查询和一至三维 dispatch。任一维为零时跳过提交，超出设备每维或总调用数上限时拒绝。使用共享内存、工作组屏障、块或线程内建值、warp 或子组操作、自定义 Slang 源码或头文件的 Kernel 需要计算路径。可用 `caps.ray_query` 查询硬件 RayQuery 能力。
+
+修改 trace 选择、代码生成、缓存、AS 或提交逻辑时，提交前在实体 GPU 上运行本地对照。记录 GPU 型号、驱动及版本、启用的能力、请求和实际模式、命令、正确性和主机端耗时。只支持单一路径时，注明另一条路径未验证。测试开关默认关闭，独立目标使用 `trace-mode-local` 标签。
 
 ```sh
 python build_tools/dev.py install --configuration Release --target-family ocarina-tests
@@ -230,7 +260,7 @@ python build_tools/dev.py build-fast ocarina-trace-mode-tests --configuration Re
 ctest --test-dir build/ocarina-tests/release -C Release -L trace-mode-local --no-tests=error -V
 ```
 
-`horizon.trace_mode.performance` 在同一设备、同一场景、同一批射线和输出上报告两条路径的 shader 创建耗时、Vulkan timestamp 平均每次 dispatch 耗时，以及批次从提交 16 次 dispatch 到读回完成的耗时。后两项均在预热后测量。保留 CTest 的详细日志，记录因缺少设备能力而跳过的用例。
+`horizon.trace_mode.performance` 在同一设备上用相同的场景和射线验证 RayQuery 和 RayTracingPipeline 的输出。测试在主机端分别记录两条路径的 shader 创建耗时，以及预热后连续执行 16 次 dispatch 并等待读回完成的整批耗时。保留 CTest 的详细日志，记录因缺少设备能力而跳过的用例。
 
 ### 在 CLion 运行 All CTest
 
@@ -384,7 +414,7 @@ executor.commit();
 | 拷贝与所有权 | 偏移和长度被丢弃；同一资源重复锁定；部分图像 barrier 与整体布局记录不一致 | 传递并校验拷贝范围；修复同槽锁定；图像转换与整体布局记录保持一致 |
 | 图像释放 | `destroyImage` 的释放代码被注释，退出时触发 VMA 泄漏断言 | 分配和缓存视图由共享所有权管理，最后一个图像/子视图释放时销毁 |
 
-旧版 RHI 的 `HardwareBuffer` 和 `HardwareImage` 通过 `std::shared_ptr` 持有各自的 Vulkan 资源包装对象。
+HardwareWrapper 的 `HardwareBuffer` 和 `HardwareImage` 通过 `std::shared_ptr` 持有各自的 Vulkan 资源包装对象。
 拷贝命令持有资源包装对象，executor 通过 timeline semaphore 保留资源到 GPU 完成。
 测试覆盖头文件独立包含、无窗口 displayer 的移动语义、
 临时缓冲区保活、整块/局部/同缓冲区拷贝、越界拒绝、图像 mip/数组层/偏移往返和子视图保活，
@@ -397,10 +427,11 @@ CPU 测试不初始化 Vulkan；GPU 测试要求 Vulkan 1.4，无相应 loader/d
 
 Linux 窗口 surface 创建尚未实现。
 
-## Vulkan 软件求交
+## 软件求交
 
-Ocarina Vulkan compute 的自动软件求交 fallback、依赖和验证方法见
-[TinyBVH 软件求交说明](docs/vulkan-software-tracing.md)。
+Ocarina 通过 [TinyBVH 构建软件场景](src/dsl/arguments/software_scene.cpp)。应用将场景和网格的字节数组上传到原生存储缓冲区，绑定 `Accel` 后由计算着色器执行求交。
+要在支持硬件光追的设备上验证回退路径，可在测试进程中设置 `OC_SOFTWARE_TRACE=1`。
+[光追模式测试](src/tests/trace_modes/CMakeLists.txt) 覆盖自动选择、显式模式和软件回退。
 
 ## tracy用法
 
@@ -449,21 +480,3 @@ Helicon 的光栅和计算 EDSL 都通过 bindless 描述符表访问纹理和 `
 | set 1 | bindless storage buffer |
 | set 2 | bindless storage image |
 | set 3 | per-pass 共享 UBO |
-
-### REBLUR GPU 时间戳诊断
-
-启用 `REBLUR_GPU_PROFILE` 时，可额外将 `REBLUR_GPU_PROFILE_DIAGNOSTICS`
-设为另一个 CSV 文件路径，记录原始 GPU begin/end tick、时间戳周期及有效位掩码，
-以及同一批次提交、fence 等待和 query 读取前后的 CPU 时钟。两份输出必须是不同文件。
-Windows CPU 时钟使用 QPC，其他平台使用 steady_clock 纳秒；频率写入 CSV。
-此诊断不增加 GPU 命令或改变 query 边界，开启后每批次增加六次 CPU 时钟读取及
-fence 完成后的 CSV 写入。CPU 与 GPU 时钟有频率偏差，跨时钟关联需要校准，
-不能直接相减。未设置诊断变量时不采集这些时钟或写入附加 CSV。
-
-`REBLUR_GPU_PROFILE_MODE=intervals` 为 REBLUR 同时采集五个共享的
-`BOTTOM_OF_PIPE` 时间点，输出 `REBLUR-Pack`、`REBLUR-NRD`、
-`REBLUR-Unpack`、`REBLUR-Epilogue` 和 `REBLUR-Filter`。
-完整区间直接取首尾时间戳，满足 `Filter = Pack + NRD + Unpack + Epilogue`。
-Pack 结束于其可见性屏障之后；NRD 结束于最终 dispatch 之后、出站依赖屏障之前，
-该屏障计入 Unpack。Unpack 结束于输出屏障之后。EDSL 没有额外的资源状态恢复，
-Epilogue 的两个时间点相邻。原来的逐 dispatch、`nrd` 和 `filter` 模式保留。

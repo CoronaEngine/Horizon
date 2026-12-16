@@ -157,6 +157,26 @@ void test_typed_buffer_usage() {
     require_single_call(relay, relay.arguments()[0], Variable::Tag::BUFFER, expected_usage);
 }
 
+void test_texture_call_usage() {
+    Callable load = [](Texture3DVar image) -> Float4 {
+        return image.read<float4>(0u, 0u, 0u);
+    };
+    Kernel kernel = [&](Texture3DVar writable, Texture3DVar sampled) {
+        Callable store = [](Texture3DVar image) {
+            image.write(make_float4(1.f), 0u, 0u, 0u);
+        };
+        store(Texture3DVar{writable.expression()});
+        [[maybe_unused]] Float4 first = load(Texture3DVar{writable.expression()});
+        [[maybe_unused]] Float4 second = load(Texture3DVar{sampled.expression()});
+    };
+    const auto arguments = kernel.function()->arguments();
+    const auto read_write = Usage(to_underlying(Usage::READ_TEXEL) | to_underlying(Usage::WRITE));
+    require_usage(arguments[0].usage(), read_write, "texture written and read by callables");
+    require(has_usage(arguments[0].usage(), Usage::READ_WRITE), "texel read/write must retain both access bits");
+    require_usage(arguments[1].usage(), Usage::READ_TEXEL, "texture read by a shared callable");
+    require_usage(load.function()->arguments()[0].usage(), Usage::READ_TEXEL, "shared texture reader parameter");
+}
+
 const MemberExpr &require_member(const Expression *expression, const Function &owner, bool swizzle,
                                   const char *message) {
     require(expression != nullptr && expression->tag() == Expression::Tag::MEMBER &&
@@ -258,6 +278,7 @@ void test_function_corrector_parameters() {
     test_typed_buffer_usage<ocarina::Usage::WRITE>();
     test_typed_buffer_usage<ocarina::Usage::READ_WRITE>();
     test_typed_buffer_usage<ocarina::Usage::WRITE, true>();
+    test_texture_call_usage();
     test_nested_parameter_struct();
     test_capture_of_parameter_leaf();
 }

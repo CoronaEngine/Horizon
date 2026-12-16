@@ -132,7 +132,6 @@ private:
     // for as long as the function is alive.
     std::shared_ptr<void> host_owner_;
     bool allow_dsl_capture_{false};
-    mutable bool raytracing_{false};
     // Requires a native compute pipeline supporting inline ray queries. This
     // does not change logical tracing, argument packing, or dispatch semantics.
     bool ray_query_compute_workgroups_{false};
@@ -454,12 +453,6 @@ public:
         }
         return false;
     }
-    [[nodiscard]] constexpr bool is_raytracing_kernel() const noexcept { return is_raytracing() && is_kernel(); }
-    [[nodiscard]] constexpr bool is_general_kernel() const noexcept {
-        return !is_raytracing() && is_kernel();
-    }
-    [[nodiscard]] constexpr bool is_raytracing() const noexcept { return raytracing_; }
     [[nodiscard]] constexpr const Type *return_type() const noexcept { return ret_; }
-    constexpr void set_raytracing(bool val) const noexcept { raytracing_ = val; }
 };
 }// namespace ocarina

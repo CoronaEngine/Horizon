@@ -7,6 +7,7 @@
 #include <ranges>
 #include <source_location>
 #include <span>
+#include <string>
 #include <utility>
 #include <memory>
 #include <optional>
@@ -19,6 +20,25 @@
 #include "Codegen/VariateProxy.h"
 #include "Compiler/ShaderCodeCompiler.h"
 #include <ktm/ktm.h>
+
+// Descriptor layout shared by runtime SPIR-V compute, raster and ray shaders.
+// Sets [0, tableCount) are arrays at tableBinding. The optional parameter set
+// contains a uniform buffer and/or a scene. Slot zero is a valid array index.
+struct RuntimeShaderLayout {
+    static constexpr uint32_t sampledImageSet = 0;  // Combined image and sampler
+    static constexpr uint32_t storageBufferSet = 1;
+    static constexpr uint32_t storageImageSet = 2;
+    static constexpr uint32_t tableBinding = 0;
+    static constexpr uint32_t tableCount = 3;
+    static constexpr uint32_t parameterSet = tableCount;
+    static constexpr uint32_t uniformBinding = 0;
+    static constexpr uint32_t sceneBinding = 1;
+
+    // A narrow descriptor patch reserves the upper byte for client tags.
+    // UINT32_MAX is never a valid patched value, even with all tag bits set.
+    static constexpr uint32_t indexBits = 24;
+    static constexpr uint32_t indexMask = (1u << indexBits) - 1u;
+};
 
 struct HardwareExecutor
 {
@@ -51,6 +71,7 @@ public:
         friend struct HardwareBuffer;
         friend struct HardwareImage;
         friend struct PipelineBinding;
+        friend struct BindingSnapshot;
 
         struct Impl;
         explicit Descriptor(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
@@ -81,6 +102,8 @@ private:
 struct HardwareBuffer
 {
 public:
+    // Allocated StorageBuffer resources also support vertex and index input,
+    // and acceleration structure build input when the device supports it.
     enum class Usage : uint32_t {
         VertexBuffer = 1, IndexBuffer = 2, UniformBuffer = 4, StorageBuffer = 8, RasterIndirect = 16,
     };
@@ -166,7 +189,8 @@ public:
     [[nodiscard]] uint64_t getElementCount() const;
 
 private:
-    static HardwareBuffer rasterUpload(uint32_t bytes);
+    static HardwareBuffer parameterUpload(uint32_t bytes);
+    friend struct BindingSnapshot;
     struct Impl;
     std::shared_ptr<Impl> impl_;
     friend struct ResourceManager;
@@ -190,8 +214,13 @@ public:
         ASTC_4x4_UNORM, ASTC_4x4_SRGB,
         RGBA8_UNORM, R32_FLOAT,
         BC7_UNORM, BC7_SRGB, BGRA8_SRGB,
+        R8_UINT, RG8_UINT, R8_UNORM, RG8_UNORM, RGBA8_SNORM,
+        R16_UINT, RG16_UINT, R16_UNORM, RG16_UNORM, RGBA16_UNORM,
+        R32_UINT, RG32_UINT, R16_FLOAT, RG16_FLOAT, RGB10A2_UNORM, R11G11B10_FLOAT,
     };
 
+    // SampledImage and SampledStorageImage include color attachment usage
+    // for uncompressed 2D color targets. Use DepthImage for depth attachments.
     enum class Usage : uint32_t {
         SampledImage = 1, StorageImage = 2, DepthImage = 3, SampledStorageImage = 4,
     };
@@ -202,14 +231,20 @@ public:
         Usage usage = Usage::SampledImage;
         int arrayLayers{1}, mipLevels{1};
         bool cube{}, linearFiltering{}; // Linear filtering covers min/mag/mip with supported anisotropy.
+        uint32_t depth{}; // Zero selects 2D. Nonzero selects a 3D volume with a single array layer.
+        bool mirroredRepeat{}; // Mirror U/V/W at texture boundaries, including filtered edge taps.
     };
 
     HardwareImage() = default;
     HardwareImage(uint32_t width, uint32_t height, Format format, Usage usage = Usage::SampledImage, int arrayLayers = 1);
     HardwareImage(const CreateInfo& createInfo);
 
-    // image[layer][mip]
+    // image[layer][mip] for arrays, image[mip] for a single layer or 3D volume.
     HardwareImage operator[](const uint32_t index);
+    // Effective properties of this view. A selected layer or mip has its own extent and range.
+    [[nodiscard]] CreateInfo viewInfo() const;
+    // Bytes copied for one layer of the given mip, including all depth slices of a volume.
+    [[nodiscard]] uint32_t transferByteSize(uint32_t mip = 0) const;
     explicit operator bool() const;
 
     [[nodiscard]] HardwareExecutor::Descriptor storeReadDescriptor() const;
@@ -240,6 +275,9 @@ struct HardwareDisplayer
 public:
     // Prefer the render device when it can present to the surface.
     explicit HardwareDisplayer(void* surface = nullptr);
+    // A count of zero selects the platform default. The surface may restrict
+    // both the requested image count and the available presentation modes.
+    HardwareDisplayer(void* surface, uint32_t imageCount, bool vsync);
     // Format of the swapchain on the selected presentation device.
     uint32_t vulkanSurfaceFormat() const;
     HardwareDisplayer(HardwareDisplayer&&) noexcept = default;
@@ -279,6 +317,60 @@ public:
     ComputePipeline& operator=(ComputePipeline&&) noexcept;
 
     [[nodiscard]] HardwareExecutor::Command operator()(uint16_t x, uint16_t y = 1, uint16_t z = 1);
+
+    // Runtime-compiled SPIR-V uses Horizon's three descriptor tables and optional set-3 UBO.
+    struct RuntimeShader {
+        std::vector<uint32_t> spirv;
+        std::string entryPoint{"main"};
+        uint32_t pushBytes{}, uniformBytes{};
+    };
+    explicit ComputePipeline(RuntimeShader shader);
+
+    struct Capabilities {
+        ktm::uvec3 maxGroupCount{}, maxGroupSize{};
+        uint32_t maxGroupInvocations{}, maxPushBytes{}, maxUniformBytes{}, subgroupSize{};
+        bool subgroupBasic{}, subgroupArithmetic{}, subgroupBallot{};
+        bool bufferDeviceAddress{}, scalarBlockLayout{}, shaderInt64{}, shaderFloat64{};
+        bool shaderFloat16{}, shaderInt16{}, shaderInt8{}, storageBuffer8BitAccess{}, storageBuffer16BitAccess{};
+        bool shaderBufferInt64Atomics{}, shaderSharedInt64Atomics{};
+        bool shaderFmaFloat32{}, denormPreserveFloat32{};
+        bool signedZeroInfNanPreserveFloat16{}, signedZeroInfNanPreserveFloat32{}, signedZeroInfNanPreserveFloat64{};
+        bool roundingModeRTEFloat16{}, roundingModeRTEFloat32{}, roundingModeRTEFloat64{};
+        bool independentFloat32Rounding{};
+        bool accelerationStructure{}, rayQuery{}, rayTracingPipeline{};
+        uint32_t maxRayDispatchInvocationCount{};
+        ktm::uvec3 maxRayDimensions{};
+
+        // Same validation as RayTracePipeline::dispatch. A zero axis skips the dispatch.
+        void validateRayDispatch(ktm::uvec3 dimensions) const;
+    };
+    [[nodiscard]] static Capabilities capabilities();
+
+    enum class Target { Push, Uniform, Arguments, KeepAlive };
+    // By default a patch writes the device address at bufferOffset or a zero-extended
+    // image table index. narrowIndex writes a 32-bit table index for either resource.
+    // KeepAlive only records the access.
+    struct Binding {
+        HardwareExecutor::Descriptor descriptor;
+        Target target{Target::Push};
+        uint32_t offset{};
+        uint64_t bufferOffset{};
+        bool narrowIndex{};
+        uint32_t indexMask{}; // Tag bits outside RuntimeShaderLayout::indexMask, narrow indices only.
+    };
+    struct ArgumentPointer {
+        Target target;
+        uint32_t offset;
+        uint32_t argumentOffset;
+    };
+
+    // Capture all inputs by value. Offsets are in bytes. Nonempty arguments use a private
+    // read-only buffer. Its address goes in push unless argumentAddressOffset is UINT32_MAX.
+    // Additional pointers may reference subranges in that same allocation.
+    [[nodiscard]] HardwareExecutor::Command dispatch(
+        ktm::uvec3 groups, std::span<const std::byte> push, std::span<const Binding> bindings = {},
+        std::span<const std::byte> uniform = {}, std::span<const std::byte> arguments = {},
+        uint32_t argumentAddressOffset = 0, std::span<const ArgumentPointer> pointers = {}) const;
 };
 
 extern template struct ComputePipeline<void>;
@@ -297,15 +389,16 @@ private:
     std::unique_ptr<Impl> impl_;
 
 public:
-    enum class Compare { Less, LessEqual, Equal, Always };
+    enum class Compare { Less, LessEqual, Equal, Always, Greater, GreaterEqual, NotEqual, Never };
     enum class Blend { Alpha, Opaque, Additive };
-    enum class Topology { TriangleList, TriangleStrip };
+    enum class Topology { TriangleList, TriangleStrip, PointList, LineList, LineStrip };
 
     struct State {
         bool depthWrite{true};
         Compare compare{Compare::Less};
         Blend blend{Blend::Alpha};
         Topology topology{Topology::TriangleList};
+        bool depthTest{true};
         bool operator==(const State&) const = default;
     };
 
@@ -326,6 +419,36 @@ public:
         int32_t baseVertex{};
         uint32_t parameterWord{};
     };
+
+    // Runtime stages use ordinary vertex inputs, one color output and optional depth.
+    enum class VertexFormat { Float, Float2, Float3, Float4, UInt, UInt2, UInt3, UInt4 };
+    struct VertexAttribute {
+        uint32_t location{}, offset{};
+        VertexFormat format{VertexFormat::Float3};
+    };
+    struct RuntimeShader {
+        std::vector<uint32_t> vertex, fragment;
+        std::string vertexEntry{"main"}, fragmentEntry{"main"};
+        uint32_t pushBytes{}, uniformBytes{}, vertexStride{};
+        std::vector<VertexAttribute> vertexAttributes;
+    };
+    explicit RasterPipeline(RuntimeShader shader, State state = {});
+
+    struct DrawInfo {
+        HardwareImage color, depth;
+        HardwareBuffer vertices, indices;
+        uint32_t indexCount{};
+        bool index32{true}, clear{true};
+        std::array<float, 4> clearColor{0.f, 0.f, 0.f, 1.f};
+        float clearDepth{1.f};
+        uint32_t firstIndex{};
+        int32_t vertexOffset{};
+    };
+    [[nodiscard]] HardwareExecutor::Command drawIndexed(
+        const DrawInfo& info, std::span<const std::byte> push = {},
+        std::span<const ComputePipeline<>::Binding> bindings = {}, std::span<const std::byte> uniform = {},
+        std::span<const std::byte> arguments = {}, uint32_t argumentAddressOffset = UINT32_MAX,
+        std::span<const ComputePipeline<>::ArgumentPointer> pointers = {}) const;
 
     // Creates an empty handle for later assignment. Assign a pipeline before drawing.
     RasterPipeline();
@@ -402,14 +525,31 @@ struct RayTracePipeline
     struct Instance;
 
     struct AccelerationStructure {
+        struct TriangleRange {
+            // Byte offsets to the first float3 position and to the first triangle index.
+            uint64_t vertexOffset{}, indexOffset{};
+            uint32_t vertexStride{}, vertexCount{}, indexCount{}, indexBytes{4};
+            bool preferFastBuild{}, opaque{true}, noDuplicateAnyHit{};
+        };
         // Replace this handle and capture inputs for a triangle BLAS or an instance TLAS.
         [[nodiscard]] HardwareExecutor::Command build(const HardwareBuffer& vertices, const HardwareBuffer& indices,
                                                       uint32_t positionOffset = 0);
         [[nodiscard]] HardwareExecutor::Command build(std::span<const Instance> instances);
+        [[nodiscard]] HardwareExecutor::Command build(std::span<const Instance> instances, bool allowUpdate,
+                                                      bool preferFastBuild = false);
+        // Refit from a retained, update-enabled TLAS into a new allocation.
+        [[nodiscard]] HardwareExecutor::Command update(std::span<const Instance> instances, const AccelerationStructure& source);
+        [[nodiscard]] HardwareExecutor::Command build(const HardwareBuffer& vertices, const HardwareBuffer& indices,
+                                                      TriangleRange range);
+        // Runtime compute/trace shaders receive a retained TLAS address. An empty scene writes zero.
+        [[nodiscard]] HardwareExecutor::Descriptor storeReadDescriptor() const;
 
     private:
         friend struct RayTracePipeline;
         friend class HardwareExecutor::Command;
+        friend struct BindingSnapshot;
+        HardwareExecutor::Command buildInstances(std::span<const Instance> instances, bool allowUpdate,
+                                                bool preferFastBuild, const AccelerationStructure* source);
         struct Impl;
         std::shared_ptr<Impl> impl_;
     };
@@ -419,7 +559,19 @@ struct RayTracePipeline
         ktm::fmat4x4 transform = ktm::fmat4x4::from_eye();
         uint32_t id = 0;
         uint8_t mask = 0xff;
+        bool disableFaceCulling{};
     };
+
+    struct RuntimeShader {
+        std::vector<uint32_t> raygen, miss, closestHit;
+        std::string raygenEntry{"main"}, missEntry{"ocMiss"}, closestHitEntry{"ocClosestHit"};
+        uint32_t pushBytes{}, uniformBytes{};
+    };
+    explicit RayTracePipeline(RuntimeShader shader);
+    [[nodiscard]] HardwareExecutor::Command dispatch(
+        ktm::uvec3 dimensions, std::span<const std::byte> push, std::span<const ComputePipeline<>::Binding> bindings = {},
+        std::span<const std::byte> uniform = {}, std::span<const std::byte> arguments = {},
+        uint32_t argumentAddressOffset = 0, std::span<const ComputePipeline<>::ArgumentPointer> pointers = {}) const;
 
     ~RayTracePipeline();
     RayTracePipeline(RayTracePipeline&&) noexcept;

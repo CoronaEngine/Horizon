@@ -5,8 +5,6 @@
 
 #include "core/stl.h"
 #include "dsl/dsl.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
 
 using namespace ocarina;
 
@@ -59,16 +57,16 @@ int verify_scalar(const char *label, int actual, int expected) {
     return 1;
 }
 
-int test_buffer_fetch_add(Device &device, Stream &stream) {
+int test_buffer_fetch_add(HardwareExecutor &gpu) {
     std::cout << "=== test_buffer_fetch_add ===" << std::endl;
     constexpr uint count = 128u;
-    auto counter = device.create_buffer<int>(1u, "test_atomic_buffer_fetch_add_counter");
-    auto old_values = device.create_buffer<int>(count, "test_atomic_buffer_fetch_add_old_values");
+    HardwareBuffer counter(1u, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer old_values(count, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
 
     int counter_init = 0;
     int host_counter = -1;
     vector<int> host_old_values(count, -1);
-    counter.upload_immediately(&counter_init);
+    if (!counter.copyFromData(&counter_init, sizeof(counter_init))) throw std::runtime_error("Failed to initialize counter");
 
     Kernel kernel = [&](BufferVar<int> dst_counter, BufferVar<int> dst_old_values, Uint n) {
         Uint index = dispatch_id();
@@ -78,12 +76,15 @@ int test_buffer_fetch_add(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_atomic_buffer_fetch_add");
-    stream << shader(counter, old_values, count).dispatch(count)
-           << counter.download(&host_counter)
-           << old_values.download(host_old_values.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_atomic_buffer_fetch_add");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, counter, old_values, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!counter.copyToData(&host_counter, sizeof(host_counter))) throw std::runtime_error("Failed to read counter");
+    if (!old_values.copyToData(host_old_values)) throw std::runtime_error("Failed to read old_values");
 
     int failures = 0;
     failures += verify_scalar("buffer_fetch_add_counter", host_counter, static_cast<int>(count));
@@ -94,16 +95,16 @@ int test_buffer_fetch_add(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_buffer_fetch_sub(Device &device, Stream &stream) {
+int test_buffer_fetch_sub(HardwareExecutor &gpu) {
     std::cout << "=== test_buffer_fetch_sub ===" << std::endl;
     constexpr uint count = 96u;
-    auto counter = device.create_buffer<int>(1u, "test_atomic_buffer_fetch_sub_counter");
-    auto old_values = device.create_buffer<int>(count, "test_atomic_buffer_fetch_sub_old_values");
+    HardwareBuffer counter(1u, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer old_values(count, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
 
     int counter_init = static_cast<int>(count * 2u);
     int host_counter = -1;
     vector<int> host_old_values(count, -1);
-    counter.upload_immediately(&counter_init);
+    if (!counter.copyFromData(&counter_init, sizeof(counter_init))) throw std::runtime_error("Failed to initialize counter");
 
     Kernel kernel = [&](BufferVar<int> dst_counter, BufferVar<int> dst_old_values, Uint n) {
         Uint index = dispatch_id();
@@ -113,12 +114,15 @@ int test_buffer_fetch_sub(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_atomic_buffer_fetch_sub");
-    stream << shader(counter, old_values, count).dispatch(count)
-           << counter.download(&host_counter)
-           << old_values.download(host_old_values.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_atomic_buffer_fetch_sub");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, counter, old_values, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!counter.copyToData(&host_counter, sizeof(host_counter))) throw std::runtime_error("Failed to read counter");
+    if (!old_values.copyToData(host_old_values)) throw std::runtime_error("Failed to read old_values");
 
     int failures = 0;
     failures += verify_scalar("buffer_fetch_sub_counter", host_counter, static_cast<int>(count));
@@ -129,11 +133,11 @@ int test_buffer_fetch_sub(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_buffer_exchange(Device &device, Stream &stream) {
+int test_buffer_exchange(HardwareExecutor &gpu) {
     std::cout << "=== test_buffer_exchange ===" << std::endl;
     constexpr uint count = 64u;
-    auto values = device.create_buffer<int>(count, "test_atomic_buffer_exchange_values");
-    auto old_values = device.create_buffer<int>(count, "test_atomic_buffer_exchange_old_values");
+    HardwareBuffer values(count, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer old_values(count, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
 
     vector<int> host_initial(count, 0);
     vector<int> host_values(count, -1);
@@ -143,7 +147,8 @@ int test_buffer_exchange(Device &device, Stream &stream) {
         host_initial[index] = static_cast<int>(index * 7u + 3u);
         expected_final[index] = 1000 + static_cast<int>(index);
     }
-    values.upload_immediately(host_initial.data());
+    if (!values.copyFromData(host_initial.data(), std::span{host_initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize values");
 
     Kernel kernel = [&](BufferVar<int> dst_values, BufferVar<int> dst_old_values, Uint n) {
         Uint index = dispatch_id();
@@ -154,12 +159,15 @@ int test_buffer_exchange(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_atomic_buffer_exchange");
-    stream << shader(values, old_values, count).dispatch(count)
-           << values.download(host_values.data())
-           << old_values.download(host_old_values.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_atomic_buffer_exchange");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, values, old_values, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!values.copyToData(host_values)) throw std::runtime_error("Failed to read values");
+    if (!old_values.copyToData(host_old_values)) throw std::runtime_error("Failed to read old_values");
 
     int failures = 0;
     failures += verify_vector_equals("buffer_exchange_old_values", host_old_values, host_initial);
@@ -170,12 +178,12 @@ int test_buffer_exchange(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_atomic_cas(Device &device, Stream &stream) {
+int test_atomic_cas(HardwareExecutor &gpu) {
     std::cout << "=== test_atomic_cas ===" << std::endl;
     constexpr uint count = 64u;
-    auto values = device.create_buffer<int>(count, "test_atomic_cas_values");
-    auto success_old_values = device.create_buffer<int>(count, "test_atomic_cas_success_old_values");
-    auto failed_old_values = device.create_buffer<int>(count, "test_atomic_cas_failed_old_values");
+    HardwareBuffer values(count, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer success_old_values(count, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer failed_old_values(count, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
 
     vector<int> host_initial(count, 0);
     vector<int> host_values(count, -1);
@@ -188,7 +196,8 @@ int test_atomic_cas(Device &device, Stream &stream) {
         expected_final[index] = static_cast<int>(index + 100u);
         expected_failed_old_values[index] = expected_final[index];
     }
-    values.upload_immediately(host_initial.data());
+    if (!values.copyFromData(host_initial.data(), std::span{host_initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize values");
 
     Kernel kernel = [&](BufferVar<int> dst_values,
                         BufferVar<int> dst_success_old_values,
@@ -205,13 +214,16 @@ int test_atomic_cas(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_atomic_cas");
-    stream << shader(values, success_old_values, failed_old_values, count).dispatch(count)
-           << values.download(host_values.data())
-           << success_old_values.download(host_success_old_values.data())
-           << failed_old_values.download(host_failed_old_values.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_atomic_cas");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, values, success_old_values, failed_old_values, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!values.copyToData(host_values)) throw std::runtime_error("Failed to read values");
+    if (!success_old_values.copyToData(host_success_old_values)) throw std::runtime_error("Failed to read success_old_values");
+    if (!failed_old_values.copyToData(host_failed_old_values)) throw std::runtime_error("Failed to read failed_old_values");
 
     int failures = 0;
     failures += verify_vector_equals("atomic_cas_success_old_values", host_success_old_values, host_initial);
@@ -223,16 +235,16 @@ int test_atomic_cas(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_byte_buffer_fetch_add(Device &device, Stream &stream) {
+int test_byte_buffer_fetch_add(HardwareExecutor &gpu) {
     std::cout << "=== test_byte_buffer_fetch_add ===" << std::endl;
     constexpr uint count = 128u;
-    auto counter = device.create_byte_buffer(sizeof(int), "test_atomic_byte_buffer_fetch_add_counter");
-    auto old_values = device.create_buffer<int>(count, "test_atomic_byte_buffer_fetch_add_old_values");
+    HardwareBuffer counter(sizeof(int), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer old_values(count, sizeof(int), HardwareBuffer::Usage::StorageBuffer);
 
     int counter_init = 0;
     int host_counter = -1;
     vector<int> host_old_values(count, -1);
-    counter.upload_immediately(&counter_init);
+    if (!counter.copyFromData(&counter_init, sizeof(counter_init))) throw std::runtime_error("Failed to initialize counter");
 
     Kernel kernel = [&](ByteBufferVar dst_counter, BufferVar<int> dst_old_values, Uint n) {
         Uint index = dispatch_id();
@@ -242,12 +254,15 @@ int test_byte_buffer_fetch_add(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_atomic_byte_buffer_fetch_add");
-    stream << shader(counter, old_values, count).dispatch(count)
-           << counter.download(&host_counter)
-           << old_values.download(host_old_values.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_atomic_byte_buffer_fetch_add");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, counter, old_values, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!counter.copyToData(&host_counter, sizeof(host_counter))) throw std::runtime_error("Failed to read counter");
+    if (!old_values.copyToData(host_old_values)) throw std::runtime_error("Failed to read old_values");
 
     int failures = 0;
     failures += verify_scalar("byte_buffer_fetch_add_counter", host_counter, static_cast<int>(count));
@@ -261,16 +276,14 @@ int test_byte_buffer_fetch_add(Device &device, Stream &stream) {
 }// namespace
 
 int main() {
-    RHIContext &context = RHIContext::instance();
-    Device device = create_test_device();
-    Stream stream = device.create_stream();
+    HardwareExecutor gpu;
 
     int total_failures = 0;
-    total_failures += test_buffer_fetch_add(device, stream);
-    total_failures += test_buffer_fetch_sub(device, stream);
-    total_failures += test_buffer_exchange(device, stream);
-    total_failures += test_atomic_cas(device, stream);
-    total_failures += test_byte_buffer_fetch_add(device, stream);
+    total_failures += test_buffer_fetch_add(gpu);
+    total_failures += test_buffer_fetch_sub(gpu);
+    total_failures += test_buffer_exchange(gpu);
+    total_failures += test_atomic_cas(gpu);
+    total_failures += test_byte_buffer_fetch_add(gpu);
 
     if (total_failures != 0) {
         std::cerr << "[test-atomic] failed with " << total_failures << " mismatches" << std::endl;

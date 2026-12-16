@@ -1,22 +1,34 @@
-#include "backends/vulkan_compute/vk_trace_dispatch_limits.h"
+#include <Horizon.h>
+#include <stdexcept>
+#include <string_view>
 
-using ocarina::VkTraceDispatchLimits;
+using Caps = ComputePipeline<>::Capabilities;
 
-constexpr VkTraceDispatchLimits small{{8, 16, 32}, 64};
-static_assert(!small.exceeded_axis({8, 16, 32}));
-static_assert(small.exceeded_axis({9, 2, 3}) == 0);
-static_assert(small.exceeded_axis({1, 17, 3}) == 1);
-static_assert(small.exceeded_axis({1, 2, 33}) == 2);
-static_assert(!small.exceeds_invocation_count({4, 4, 4}));
-static_assert(small.exceeds_invocation_count({5, 13, 1}));
+static bool rejected(const Caps &caps, ktm::uvec3 dim, std::string_view reason) {
+    try {
+        caps.validateRayDispatch(dim);
+    } catch (const std::out_of_range &error) {
+        return std::string_view(error.what()).find(reason) != std::string_view::npos;
+    }
+    return false;
+}
 
-constexpr VkTraceDispatchLimits large{{UINT64_MAX, UINT64_MAX, UINT64_MAX}, UINT32_MAX};
-static_assert(!large.exceeded_axis({UINT32_MAX, UINT32_MAX, UINT32_MAX}));
-static_assert(!large.exceeds_invocation_count({UINT32_MAX, 1, 1}));
-static_assert(large.exceeds_invocation_count({65536, 65536, 1}));
-// A three-factor product in uint64_t would wrap to zero.
-static_assert(large.exceeds_invocation_count({1u << 31u, 1u << 31u, 4}));
-static_assert(!large.exceeds_invocation_count({UINT32_MAX, UINT32_MAX, 0}));
-static_assert(!large.exceeds_invocation_count({0, UINT32_MAX, UINT32_MAX}));
+int main() {
+    Caps caps{};
+    caps.maxRayDimensions = ktm::uvec3(8, 16, 32);
+    caps.maxRayDispatchInvocationCount = 64;
+    caps.validateRayDispatch(ktm::uvec3(4, 4, 4));
+    caps.validateRayDispatch(ktm::uvec3(8, 1, 8));
+    if (!rejected(caps, ktm::uvec3(9, 2, 3), "axis 0") ||
+        !rejected(caps, ktm::uvec3(1, 17, 3), "axis 1") ||
+        !rejected(caps, ktm::uvec3(1, 2, 33), "axis 2") ||
+        !rejected(caps, ktm::uvec3(5, 13, 1), "maxRayDispatchInvocationCount")) return 1;
 
-int main() {}
+    caps.maxRayDimensions = ktm::uvec3(UINT32_MAX);
+    caps.maxRayDispatchInvocationCount = UINT32_MAX;
+    caps.validateRayDispatch(ktm::uvec3(UINT32_MAX, 1, 1));
+    caps.validateRayDispatch(ktm::uvec3(UINT32_MAX, UINT32_MAX, 0));
+    caps.validateRayDispatch(ktm::uvec3(0, UINT32_MAX, UINT32_MAX));
+    if (!rejected(caps, ktm::uvec3(65536, 65536, 1), "maxRayDispatchInvocationCount") ||
+        !rejected(caps, ktm::uvec3(1u << 31u, 1u << 31u, 4), "maxRayDispatchInvocationCount")) return 1;
+}

@@ -86,7 +86,7 @@ class CiEvidenceTests(unittest.TestCase):
                 self.assertTrue(errors)
 
     def test_feature_skip_cannot_hide_in_a_zero_exit_result(self):
-        for marker in ("SKIPPED (vulkan-compute): no ray queries", "SKIP: missing feature"):
+        for marker in ("SKIPPED (horizon): no ray queries", "SKIP: missing feature"):
             with self.subTest(marker=marker):
                 cases, errors = self.results(output="prefix\n" + marker + "\nother checks passed")
                 self.assertEqual(cases[0]["status"], "skipped")

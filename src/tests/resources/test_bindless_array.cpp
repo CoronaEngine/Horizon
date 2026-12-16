@@ -1,15 +1,15 @@
-#include "tests/backend_test.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <Horizon.h>
+#include <stdexcept>
 
 #include "core/stl.h"
-#include "dsl/dsl.h"
 #include "math/base.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
+#include "dsl/compiler/compute.h"
+#include "tests/debug/printer_logs.h"
 
 using namespace ocarina;
 
@@ -26,10 +26,8 @@ OC_STRUCT(, TestRecord, lhs, rhs) {
 
 namespace {
 
-struct CapturedLog {
-    int level;
-    string message;
-};
+using test::CapturedLog;
+constexpr auto storage_buffer = HardwareBuffer::Usage::StorageBuffer;
 
 static_assert(sizeof(TestRecord) == sizeof(float4) * 2,
               "TestRecord must stay tightly packed for SOA packing");
@@ -156,24 +154,6 @@ static_assert(sizeof(TestRecord) == sizeof(float4) * 2,
            }) != logs.end();
 }
 
-void capture_logs(Stream &stream, vector<CapturedLog> &logs) {
-    stream << Env::printer().retrieve([&](int level, const char *message) {
-        logs.emplace_back(level, string{message});
-    });
-}
-
-template<typename Shader, typename... Args>
-[[nodiscard]] vector<CapturedLog> run_and_capture(Stream &stream, Shader &shader, uint dispatch_size, Args &&...args) {
-    vector<CapturedLog> logs;
-    stream << shader(OC_FORWARD(args)...).dispatch(dispatch_size)
-           << Env::printer().retrieve([&](int level, const char *message) {
-               logs.emplace_back(level, string{message});
-           })
-           << synchronize()
-           << commit();
-    return logs;
-}
-
 int verify_logs(const char *label, const vector<CapturedLog> &logs, std::initializer_list<string> expected_logs) {
     int failures = 0;
     for (const auto &expected : expected_logs) {
@@ -201,21 +181,20 @@ void log_record_mismatch(const char *label, uint index, const TestRecord &actual
               << std::endl;
 }
 
-int test_bindless_buffer_read_write(Device &device, Stream &stream) {
+int test_bindless_buffer_read_write(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== test_bindless_buffer_read_write ===" << std::endl;
     int failures = 0;
 
     constexpr uint count = 16u;
-    auto src = device.create_buffer<float4>(count, "test_bindless_buffer_read_write_src");
-    auto dst = device.create_buffer<float4>(count, "test_bindless_buffer_read_write_dst");
+    HardwareBuffer dst(count, sizeof(float4), storage_buffer);
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_buffer_value(index);
     }
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, storage_buffer);
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint src_slot = bindless.emplace(src);
     uint dst_slot = bindless.emplace(dst);
 
@@ -228,11 +207,15 @@ int test_bindless_buffer_read_write(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_bindless_buffer_read_write");
-    stream << bindless->upload_buffer_handles(false)
-           << shader(count).dispatch(count)
-           << dst.download(host_dst.data());
-    stream << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_buffer_read_write");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(count, count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst))
+        throw std::runtime_error("Failed to read back buffer contents");
 
     for (uint index = 0; index < count; ++index) {
         float4 expected = transform_buffer_value(host_src[index]);
@@ -242,7 +225,9 @@ int test_bindless_buffer_read_write(Device &device, Stream &stream) {
         }
     }
 
-    Env::printer().reset();
+    test::PrinterWords words{};
+    if (!printer.copyFromData(words.data(), sizeof(words)))
+        throw std::runtime_error("Failed to clear the printer buffer");
     Kernel print_kernel = [&](BufferVar<float4> input, Uint n) {
         Uint index = dispatch_id();
         $if(index < n && (index == 0u || index == n / 2u || index + 1u == n)) {
@@ -255,9 +240,16 @@ int test_bindless_buffer_read_write(Device &device, Stream &stream) {
                                 value.w.cast<int>());
         };
     };
-    auto print_shader = device.compile(print_kernel, "test_bindless_buffer_read_write_printer");
-    Stream print_stream = device.create_stream();
-    auto logs = run_and_capture(print_stream, print_shader, count, dst, count);
+    auto print_shader = compile_kernel(print_kernel, ComputePipeline<>::capabilities(), "test_bindless_buffer_read_write_printer");
+    const ComputePipeline<> print_pipeline{print_shader.variant().compute};
+    const auto print_args = print_shader.encode(count, dst, count);
+    for (const auto &part : print_args.parts)
+        gpu << print_pipeline.dispatch(part.groups, part.push, print_args.bindings, print_args.uniform,
+                                       print_args.arguments, print_args.address_offset, print_args.pointers);
+    gpu.commit().wait();
+    if (!printer.copyToData(words))
+        throw std::runtime_error("Failed to read back printer output");
+    const auto logs = test::decode_logs(words);
     failures += verify_logs("bindless_buffer_printer", logs, {
         format_log_message("bindless_buffer", 0u, transform_buffer_value(host_src.front())),
         format_log_message("bindless_buffer", count / 2u, transform_buffer_value(host_src[count / 2u])),
@@ -269,7 +261,7 @@ int test_bindless_buffer_read_write(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_bindless_buffer_inline_retrieve_regression(Device &device, Stream &stream) {
+int test_bindless_buffer_inline_retrieve_regression(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== test_bindless_buffer_inline_retrieve_regression ===" << std::endl;
     int failures = 0;
 
@@ -292,31 +284,32 @@ int test_bindless_buffer_inline_retrieve_regression(Device &device, Stream &stre
         };
     };
 
-    auto shader = device.compile(kernel, "test_bindless_buffer_inline_retrieve_regression");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_buffer_inline_retrieve_regression");
+    const ComputePipeline<> pipeline{shader.variant().compute};
     for (uint iteration = 0; iteration < iterations; ++iteration) {
-        auto src = device.create_buffer<float4>(count, "test_bindless_buffer_inline_retrieve_src");
-        auto dst = device.create_buffer<float4>(count, "test_bindless_buffer_inline_retrieve_dst");
+        HardwareBuffer dst(count, sizeof(float4), storage_buffer);
         vector<float4> host_src(count);
         vector<float4> host_dst(count, make_float4(0.f));
         for (uint index = 0; index < count; ++index) {
             host_src[index] = make_buffer_value(index + iteration * count);
         }
-        src.upload_immediately(host_src.data());
+        HardwareBuffer src(host_src, storage_buffer);
 
-        BindlessArray bindless = device.create_bindless_array();
+        BindlessArray bindless;
         (void)bindless.emplace(src);
         (void)bindless.emplace(dst);
 
-        vector<CapturedLog> logs;
-        Env::printer().reset();
-        stream << bindless->upload_buffer_handles(false)
-             << shader(bindless, count).dispatch(count)
-               << dst.download(host_dst.data())
-               << Env::printer().retrieve([&](int level, const char *message) {
-                   logs.emplace_back(level, string{message});
-               })
-               << synchronize()
-               << commit();
+        test::PrinterWords words{};
+        if (!printer.copyFromData(words.data(), sizeof(words)))
+            throw std::runtime_error("Failed to clear the printer buffer");
+        const auto args = shader.encode(count, bindless, count);
+        for (const auto &part : args.parts)
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
+        gpu.commit().wait();
+        if (!dst.copyToData(host_dst) || !printer.copyToData(words))
+            throw std::runtime_error("Failed to read back printer output");
+        const auto logs = test::decode_logs(words);
 
         for (uint index = 0; index < count; ++index) {
             float4 expected = transform_buffer_value(host_src[index]);
@@ -346,21 +339,20 @@ int test_bindless_buffer_inline_retrieve_regression(Device &device, Stream &stre
     return failures;
 }
 
-int test_bindless_byte_buffer_read_write(Device &device, Stream &stream) {
+int test_bindless_byte_buffer_read_write(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== test_bindless_byte_buffer_read_write ===" << std::endl;
     int failures = 0;
 
     constexpr uint count = 12u;
-    auto src = device.create_byte_buffer(count * sizeof(float4), "test_bindless_byte_buffer_read_write_src");
-    auto dst = device.create_byte_buffer(count * sizeof(float4), "test_bindless_byte_buffer_read_write_dst");
+    HardwareBuffer dst(count, sizeof(float4), storage_buffer);
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_byte_buffer_value(index);
     }
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, storage_buffer);
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint src_slot = bindless.emplace(src);
     uint dst_slot = bindless.emplace(dst);
 
@@ -374,11 +366,15 @@ int test_bindless_byte_buffer_read_write(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_bindless_byte_buffer_read_write");
-    stream << bindless->upload_buffer_handles(false)
-           << shader(count).dispatch(count)
-           << dst.download(host_dst.data());
-    stream << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_byte_buffer_read_write");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(count, count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst))
+        throw std::runtime_error("Failed to read back buffer contents");
 
     for (uint index = 0; index < count; ++index) {
         float4 expected = transform_byte_buffer_value(host_src[index]);
@@ -388,7 +384,9 @@ int test_bindless_byte_buffer_read_write(Device &device, Stream &stream) {
         }
     }
 
-    Env::printer().reset();
+    test::PrinterWords words{};
+    if (!printer.copyFromData(words.data(), sizeof(words)))
+        throw std::runtime_error("Failed to clear the printer buffer");
     Kernel print_kernel = [&](ByteBufferVar input) {
         Uint index = dispatch_id();
         Uint offset = index * static_cast<uint>(sizeof(float4));
@@ -402,9 +400,16 @@ int test_bindless_byte_buffer_read_write(Device &device, Stream &stream) {
                                 value.w.cast<int>());
         };
     };
-    auto print_shader = device.compile(print_kernel, "test_bindless_byte_buffer_read_write_printer");
-    Stream print_stream = device.create_stream();
-    auto logs = run_and_capture(print_stream, print_shader, count, dst);
+    auto print_shader = compile_kernel(print_kernel, ComputePipeline<>::capabilities(), "test_bindless_byte_buffer_read_write_printer");
+    const ComputePipeline<> print_pipeline{print_shader.variant().compute};
+    const auto print_args = print_shader.encode(count, dst);
+    for (const auto &part : print_args.parts)
+        gpu << print_pipeline.dispatch(part.groups, part.push, print_args.bindings, print_args.uniform,
+                                       print_args.arguments, print_args.address_offset, print_args.pointers);
+    gpu.commit().wait();
+    if (!printer.copyToData(words))
+        throw std::runtime_error("Failed to read back printer output");
+    const auto logs = test::decode_logs(words);
     failures += verify_logs("bindless_byte_buffer_printer", logs, {
         "byte_buffer 0 5 11 17 23",
         format_log_message("byte_buffer", count / 2u, transform_byte_buffer_value(host_src[count / 2u])),
@@ -416,21 +421,20 @@ int test_bindless_byte_buffer_read_write(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_bindless_aos_view_read_write(Device &device, Stream &stream) {
+int test_bindless_aos_view_read_write(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== test_bindless_aos_view_read_write ===" << std::endl;
     int failures = 0;
 
     constexpr uint count = 10u;
-    auto src = device.create_byte_buffer(count * sizeof(TestRecord), "test_bindless_aos_view_read_write_src");
-    auto dst = device.create_byte_buffer(count * sizeof(TestRecord), "test_bindless_aos_view_read_write_dst");
+    HardwareBuffer dst(count, sizeof(TestRecord), storage_buffer);
     vector<TestRecord> host_src(count);
     vector<TestRecord> host_dst(count);
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_test_record(index);
     }
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, storage_buffer);
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint src_slot = bindless.emplace(src);
     uint dst_slot = bindless.emplace(dst);
 
@@ -446,11 +450,15 @@ int test_bindless_aos_view_read_write(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_bindless_aos_view_read_write");
-    stream << bindless->upload_buffer_handles(false)
-           << shader(count).dispatch(count)
-           << dst.download(host_dst.data());
-    stream << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_aos_view_read_write");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(count, count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst))
+        throw std::runtime_error("Failed to read back buffer contents");
 
     for (uint index = 0; index < count; ++index) {
         TestRecord expected = transform_record(host_src[index]);
@@ -460,7 +468,9 @@ int test_bindless_aos_view_read_write(Device &device, Stream &stream) {
         }
     }
 
-    Env::printer().reset();
+    test::PrinterWords words{};
+    if (!printer.copyFromData(words.data(), sizeof(words)))
+        throw std::runtime_error("Failed to clear the printer buffer");
     Kernel print_kernel = [&](ByteBufferVar input, Uint n) {
         Uint index = dispatch_id();
         $if(index < n && (index == 0u || index == n / 2u || index + 1u == n)) {
@@ -478,9 +488,16 @@ int test_bindless_aos_view_read_write(Device &device, Stream &stream) {
                                 value.rhs.w.cast<int>());
         };
     };
-    auto print_shader = device.compile(print_kernel, "test_bindless_aos_view_read_write_printer");
-    Stream print_stream = device.create_stream();
-    auto logs = run_and_capture(print_stream, print_shader, count, dst, count);
+    auto print_shader = compile_kernel(print_kernel, ComputePipeline<>::capabilities(), "test_bindless_aos_view_read_write_printer");
+    const ComputePipeline<> print_pipeline{print_shader.variant().compute};
+    const auto print_args = print_shader.encode(count, dst, count);
+    for (const auto &part : print_args.parts)
+        gpu << print_pipeline.dispatch(part.groups, part.push, print_args.bindings, print_args.uniform,
+                                       print_args.arguments, print_args.address_offset, print_args.pointers);
+    gpu.commit().wait();
+    if (!printer.copyToData(words))
+        throw std::runtime_error("Failed to read back printer output");
+    const auto logs = test::decode_logs(words);
     failures += verify_logs("bindless_aos_printer", logs, {
         format_record_log_message("bindless_aos", 0u, transform_record(host_src.front())),
         format_record_log_message("bindless_aos", count / 2u, transform_record(host_src[count / 2u])),
@@ -492,22 +509,21 @@ int test_bindless_aos_view_read_write(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_bindless_soa_view_read_write(Device &device, Stream &stream) {
+int test_bindless_soa_view_read_write(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== test_bindless_soa_view_read_write ===" << std::endl;
     int failures = 0;
 
     constexpr uint count = 10u;
-    auto src = device.create_byte_buffer(count * sizeof(TestRecord), "test_bindless_soa_view_read_write_src");
-    auto dst = device.create_byte_buffer(count * sizeof(TestRecord), "test_bindless_soa_view_read_write_dst");
+    HardwareBuffer dst(count * sizeof(TestRecord), storage_buffer);
     vector<TestRecord> host_records(count);
     for (uint index = 0; index < count; ++index) {
         host_records[index] = make_test_record(index + 20u);
     }
     vector<std::byte> host_src = pack_records_soa(host_records);
     vector<std::byte> host_dst(count * sizeof(TestRecord));
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, storage_buffer);
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint src_slot = bindless.emplace(src);
     uint dst_slot = bindless.emplace(dst);
 
@@ -523,11 +539,15 @@ int test_bindless_soa_view_read_write(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_bindless_soa_view_read_write");
-    stream << bindless->upload_buffer_handles(false)
-           << shader(count).dispatch(count)
-           << dst.download(host_dst.data());
-    stream << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_soa_view_read_write");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(count, count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst))
+        throw std::runtime_error("Failed to read back buffer contents");
 
     vector<TestRecord> unpacked = unpack_records_soa(host_dst, count);
     for (uint index = 0; index < count; ++index) {
@@ -538,7 +558,9 @@ int test_bindless_soa_view_read_write(Device &device, Stream &stream) {
         }
     }
 
-    Env::printer().reset();
+    test::PrinterWords words{};
+    if (!printer.copyFromData(words.data(), sizeof(words)))
+        throw std::runtime_error("Failed to clear the printer buffer");
     Kernel print_kernel = [&](ByteBufferVar input, Uint n) {
         Uint index = dispatch_id();
         $if(index < n && (index == 0u || index == n / 2u || index + 1u == n)) {
@@ -556,9 +578,16 @@ int test_bindless_soa_view_read_write(Device &device, Stream &stream) {
                                 value.rhs.w.cast<int>());
         };
     };
-    auto print_shader = device.compile(print_kernel, "test_bindless_soa_view_read_write_printer");
-    Stream print_stream = device.create_stream();
-    auto logs = run_and_capture(print_stream, print_shader, count, dst, count);
+    auto print_shader = compile_kernel(print_kernel, ComputePipeline<>::capabilities(), "test_bindless_soa_view_read_write_printer");
+    const ComputePipeline<> print_pipeline{print_shader.variant().compute};
+    const auto print_args = print_shader.encode(count, dst, count);
+    for (const auto &part : print_args.parts)
+        gpu << print_pipeline.dispatch(part.groups, part.push, print_args.bindings, print_args.uniform,
+                                       print_args.arguments, print_args.address_offset, print_args.pointers);
+    gpu.commit().wait();
+    if (!printer.copyToData(words))
+        throw std::runtime_error("Failed to read back printer output");
+    const auto logs = test::decode_logs(words);
     failures += verify_logs("bindless_soa_printer", logs, {
         format_record_log_message("bindless_soa", 0u, transform_record(host_records.front())),
         format_record_log_message("bindless_soa", count / 2u, transform_record(host_records[count / 2u])),
@@ -570,7 +599,7 @@ int test_bindless_soa_view_read_write(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_bindless_texture2d_sampling(Device &device, Stream &stream) {
+int test_bindless_texture2d_sampling(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== test_bindless_texture2d_sampling ===" << std::endl;
     int failures = 0;
 
@@ -584,11 +613,14 @@ int test_bindless_texture2d_sampling(Device &device, Stream &stream) {
         }
     }
 
-    auto tex = device.create_texture2d(res, PixelStorage::FLOAT4, "test_bindless_texture2d");
-    auto out = device.create_buffer<float4>(count, "test_bindless_texture2d_out");
-    tex.upload_immediately(host_texels.data());
+    HardwareImage image{HardwareImage::CreateInfo{
+        .width = res.x, .height = res.y, .format = HardwareImage::Format::RGBA32_FLOAT,
+        .linearFiltering = true, .mirroredRepeat = true}};
+    Texture2D tex{image};
+    HardwareBuffer out(count, sizeof(float4), storage_buffer);
+    gpu << image.copyFrom(host_texels.data());
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint tex_slot = bindless.emplace(tex);
     if (bindless.texture2d_num() != 1u || bindless.texture3d_num() != 0u) {
         std::cerr << "  FAIL [bindless_texture2d] unexpected slot counts: texture2d_num="
@@ -606,12 +638,15 @@ int test_bindless_texture2d_sampling(Device &device, Stream &stream) {
         output.write(linear, value);
     };
 
-    auto shader = device.compile(kernel, "test_bindless_texture2d_sampling");
-    stream << bindless->upload_texture2d_handles(true)
-           << synchronize()
-           << shader(out, count).dispatch(res)
-           << out.download(host_out.data());
-    stream << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_texture2d_sampling");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(res, out, count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!out.copyToData(host_out))
+        throw std::runtime_error("Failed to read back buffer contents");
 
     for (uint y = 0; y < res.y; ++y) {
         for (uint x = 0; x < res.x; ++x) {
@@ -624,7 +659,9 @@ int test_bindless_texture2d_sampling(Device &device, Stream &stream) {
         }
     }
 
-    Env::printer().reset();
+    test::PrinterWords words{};
+    if (!printer.copyFromData(words.data(), sizeof(words)))
+        throw std::runtime_error("Failed to clear the printer buffer");
     Kernel print_kernel = [&](BufferVar<float4> input, Uint n) {
         Uint index = dispatch_id();
         $if(index < n && (index == 0u || index == n / 2u || index + 1u == n)) {
@@ -637,9 +674,16 @@ int test_bindless_texture2d_sampling(Device &device, Stream &stream) {
                                 value.w.cast<int>());
         };
     };
-    auto print_shader = device.compile(print_kernel, "test_bindless_texture2d_sampling_printer");
-    Stream print_stream = device.create_stream();
-    auto logs = run_and_capture(print_stream, print_shader, count, out, count);
+    auto print_shader = compile_kernel(print_kernel, ComputePipeline<>::capabilities(), "test_bindless_texture2d_sampling_printer");
+    const ComputePipeline<> print_pipeline{print_shader.variant().compute};
+    const auto print_args = print_shader.encode(count, out, count);
+    for (const auto &part : print_args.parts)
+        gpu << print_pipeline.dispatch(part.groups, part.push, print_args.bindings, print_args.uniform,
+                                       print_args.arguments, print_args.address_offset, print_args.pointers);
+    gpu.commit().wait();
+    if (!printer.copyToData(words))
+        throw std::runtime_error("Failed to read back printer output");
+    const auto logs = test::decode_logs(words);
     failures += verify_logs("bindless_tex2d_printer", logs, {
         format_log_message("bindless_tex2d", 0u, host_texels.front()),
         format_log_message("bindless_tex2d", count / 2u, host_texels[count / 2u]),
@@ -651,7 +695,7 @@ int test_bindless_texture2d_sampling(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_bindless_texture3d_sampling(Device &device, Stream &stream) {
+int test_bindless_texture3d_sampling(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== test_bindless_texture3d_sampling ===" << std::endl;
     int failures = 0;
 
@@ -667,11 +711,14 @@ int test_bindless_texture3d_sampling(Device &device, Stream &stream) {
         }
     }
 
-    auto tex = device.create_texture3d(res, PixelStorage::FLOAT4, "test_bindless_texture3d");
-    auto out = device.create_buffer<float4>(count, "test_bindless_texture3d_out");
-    tex.upload_immediately(host_texels.data());
+    HardwareImage image{HardwareImage::CreateInfo{
+        .width = res.x, .height = res.y, .format = HardwareImage::Format::RGBA32_FLOAT,
+        .linearFiltering = true, .depth = res.z, .mirroredRepeat = true}};
+    Texture3D tex{image};
+    HardwareBuffer out(count, sizeof(float4), storage_buffer);
+    gpu << image.copyFrom(host_texels.data());
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint tex_slot = bindless.emplace(tex);
     if (bindless.texture3d_num() != 1u) {
         std::cerr << "  FAIL [bindless_texture3d] unexpected texture3d_num=" << bindless.texture3d_num() << std::endl;
@@ -688,12 +735,15 @@ int test_bindless_texture3d_sampling(Device &device, Stream &stream) {
         output.write(linear, value);
     };
 
-    auto shader = device.compile(kernel, "test_bindless_texture3d_sampling");
-    stream << bindless->upload_texture3d_handles(true)
-           << synchronize()
-           << shader(out, count).dispatch(res)
-           << out.download(host_out.data());
-    stream << synchronize() << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_texture3d_sampling");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(res, out, count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!out.copyToData(host_out))
+        throw std::runtime_error("Failed to read back buffer contents");
 
     for (uint z = 0; z < res.z; ++z) {
         for (uint y = 0; y < res.y; ++y) {
@@ -708,7 +758,9 @@ int test_bindless_texture3d_sampling(Device &device, Stream &stream) {
         }
     }
 
-    Env::printer().reset();
+    test::PrinterWords words{};
+    if (!printer.copyFromData(words.data(), sizeof(words)))
+        throw std::runtime_error("Failed to clear the printer buffer");
     Kernel print_kernel = [&](BufferVar<float4> input, Uint n) {
         Uint index = dispatch_id();
         $if(index < n && (index == 0u || index == n / 2u || index + 1u == n)) {
@@ -721,9 +773,16 @@ int test_bindless_texture3d_sampling(Device &device, Stream &stream) {
                                 value.w.cast<int>());
         };
     };
-    auto print_shader = device.compile(print_kernel, "test_bindless_texture3d_sampling_printer");
-    Stream print_stream = device.create_stream();
-    auto logs = run_and_capture(print_stream, print_shader, count, out, count);
+    auto print_shader = compile_kernel(print_kernel, ComputePipeline<>::capabilities(), "test_bindless_texture3d_sampling_printer");
+    const ComputePipeline<> print_pipeline{print_shader.variant().compute};
+    const auto print_args = print_shader.encode(count, out, count);
+    for (const auto &part : print_args.parts)
+        gpu << print_pipeline.dispatch(part.groups, part.push, print_args.bindings, print_args.uniform,
+                                       print_args.arguments, print_args.address_offset, print_args.pointers);
+    gpu.commit().wait();
+    if (!printer.copyToData(words))
+        throw std::runtime_error("Failed to read back printer output");
+    const auto logs = test::decode_logs(words);
     failures += verify_logs("bindless_tex3d_printer", logs, {
         format_log_message("bindless_tex3d", 0u, host_texels.front()),
         format_log_message("bindless_tex3d", count / 2u, host_texels[count / 2u]),
@@ -738,19 +797,18 @@ int test_bindless_texture3d_sampling(Device &device, Stream &stream) {
 }// namespace
 
 int main() {
-    RHIContext &context = RHIContext::instance();
-    Device device = create_test_device();
-    Stream stream = device.create_stream();
-    Env::printer().init(device);
+    HardwareExecutor gpu;
+    HardwareBuffer printer(test::PrinterWords{}, storage_buffer);
+    Env::printer().init(printer);
 
     int total_failures = 0;
-    total_failures += test_bindless_buffer_read_write(device, stream);
-    total_failures += test_bindless_buffer_inline_retrieve_regression(device, stream);
-    total_failures += test_bindless_byte_buffer_read_write(device, stream);
-    total_failures += test_bindless_aos_view_read_write(device, stream);
-    total_failures += test_bindless_soa_view_read_write(device, stream);
-    total_failures += test_bindless_texture2d_sampling(device, stream);
-    total_failures += test_bindless_texture3d_sampling(device, stream);
+    total_failures += test_bindless_buffer_read_write(gpu, printer);
+    total_failures += test_bindless_buffer_inline_retrieve_regression(gpu, printer);
+    total_failures += test_bindless_byte_buffer_read_write(gpu, printer);
+    total_failures += test_bindless_aos_view_read_write(gpu, printer);
+    total_failures += test_bindless_soa_view_read_write(gpu, printer);
+    total_failures += test_bindless_texture2d_sampling(gpu, printer);
+    total_failures += test_bindless_texture3d_sampling(gpu, printer);
 
     if (total_failures != 0) {
         std::cerr << "[test-bindless-array] failed with " << total_failures << " issue(s)" << std::endl;

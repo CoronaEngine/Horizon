@@ -196,15 +196,12 @@ public:
 
 template<typename T>
 struct Ref<Buffer<T>>
-    : detail::EnableReadAndWrite<Ref<Buffer<T>>>,
-      detail::EnableSubscriptAccess<Ref<Buffer<T>>>,
+    : detail::EnableReadAndWrite<Ref<Buffer<T>>, T>,
+      detail::EnableSubscriptAccess<Ref<Buffer<T>>, T>,
       detail::BufferAsAtomicAddress<Ref<Buffer<T>>, T> {
     OC_REF_COMMON(Ref<Buffer<T>>)
 
 public:
-    void set(const BufferDesc<T> &buffer) noexcept {
-        /// empty
-    }
     template<typename int_type = ulong>
     [[nodiscard]] auto size() const noexcept {
         const CallExpr *expr = Function::current()->call_builtin(Type::of<int_type>(), CallOp::BUFFER_SIZE, {expression()});
@@ -219,9 +216,6 @@ struct Ref<ByteBuffer>
     OC_REF_COMMON(Ref<ByteBuffer>)
 
 public:
-    void set(const BufferDesc<> &buffer) noexcept {
-        /// empty
-    }
     template<typename int_type = uint>
     [[nodiscard]] auto size_in_byte() const noexcept {
         const CallExpr *expr = Function::current()->call_builtin(Type::of<int_type>(), CallOp::BYTE_BUFFER_SIZE, {expression()});
@@ -256,35 +250,6 @@ struct Ref<Texture2D>
     : detail::EnableTextureSample<Ref<Texture2D>, 2>,
       detail::EnableTextureReadAndWrite<Ref<Texture2D>, 2> {
     OC_REF_COMMON(Ref<Texture2D>)
-
-public:
-    // Vulkan native typed access. The texture descriptor must be uniform and
-    // callers must supply in-bounds coordinates and the matching numeric type.
-    template<typename Output, typename XY>
-    requires(is_general_integer_vector2_v<remove_device_t<XY>> &&
-             (is_float_element_expr_v<Output> || is_uint_element_expr_v<Output>))
-    [[nodiscard]] Var<Output> read_native(const XY &pixel) const noexcept {
-        const Expression *texture = expression();
-        texture->mark(Usage::READ);
-        static_assert(std::is_same_v<Output, float> || std::is_same_v<Output, float2> ||
-                      std::is_same_v<Output, float4> || std::is_same_v<Output, uint> ||
-                      std::is_same_v<Output, uint2> || std::is_same_v<Output, uint4>,
-                      "Unsupported native texture access type");
-        return eval<Output>(Function::current()->call_builtin(
-            Type::of<Output>(), CallOp::TEX2D_READ_NATIVE, {texture, OC_EXPR(pixel)}));
-    }
-
-    // Store the entire texel through the actual float/uint image view.
-    template<typename XY, typename Value>
-    requires(is_general_integer_vector2_v<remove_device_t<XY>> &&
-             (is_float_element_expr_v<Value> || is_uint_element_expr_v<Value>))
-    void write_native(const XY &pixel, const Value &value) const noexcept {
-        const Expression *texture = expression();
-        texture->mark(Usage::WRITE);
-        auto *function = Function::current();
-        function->expr_statement(function->call_builtin(nullptr, CallOp::TEX2D_WRITE_NATIVE,
-                                                         {texture, OC_EXPR(pixel), OC_EXPR(value)}));
-    }
 };
 
 template<>

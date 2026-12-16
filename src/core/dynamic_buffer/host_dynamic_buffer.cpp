@@ -78,6 +78,7 @@ void detail::HostDynamicBufferStorage::resize(size_t element_count) {
     ensure_capacity(element_count);
     storage_.resize(layout_plan_.storage_bytes(element_count));
     element_count_ = element_count;
+    dirty_segments_.clear();
     if (!storage_.empty()) {
         mark_dirty(ByteRegion{0u, storage_.size()});
     }

@@ -353,10 +353,11 @@ void detail::HostDynamicBufferStorage::write_all(span<const T> values) {
                                         storage_,
                                         layout_plan_.policy(),
                                         DynamicBufferLayout::AOS);
+    dirty_segments_.clear();
     if (!values.empty()) {
         mark_dirty(ByteRegion{0u, storage_.size()});
-        generation_++;
     }
+    generation_++;
 }
 
 template<typename TField>

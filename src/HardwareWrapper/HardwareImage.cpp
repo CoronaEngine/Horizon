@@ -16,6 +16,22 @@ ImageFormatInfo convertImageFormat(HardwareImage::Format format)
     switch (format)
     {
     // Uncompressed formats
+    case R8_UINT: return {VK_FORMAT_R8_UINT, 1, false};
+    case RG8_UINT: return {VK_FORMAT_R8G8_UINT, 2, false};
+    case R8_UNORM: return {VK_FORMAT_R8_UNORM, 1, false};
+    case RG8_UNORM: return {VK_FORMAT_R8G8_UNORM, 2, false};
+    case RGBA8_SNORM: return {VK_FORMAT_R8G8B8A8_SNORM, 4, false};
+    case R16_UINT: return {VK_FORMAT_R16_UINT, 2, false};
+    case RG16_UINT: return {VK_FORMAT_R16G16_UINT, 4, false};
+    case R16_UNORM: return {VK_FORMAT_R16_UNORM, 2, false};
+    case RG16_UNORM: return {VK_FORMAT_R16G16_UNORM, 4, false};
+    case RGBA16_UNORM: return {VK_FORMAT_R16G16B16A16_UNORM, 8, false};
+    case R32_UINT: return {VK_FORMAT_R32_UINT, 4, false};
+    case RG32_UINT: return {VK_FORMAT_R32G32_UINT, 8, false};
+    case R16_FLOAT: return {VK_FORMAT_R16_SFLOAT, 2, false};
+    case RG16_FLOAT: return {VK_FORMAT_R16G16_SFLOAT, 4, false};
+    case RGB10A2_UNORM: return {VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, false};
+    case R11G11B10_FLOAT: return {VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4, false};
     case RGBA8_UNORM: return {VK_FORMAT_R8G8B8A8_UNORM, 4, false};
     case R32_FLOAT: return {VK_FORMAT_R32_SFLOAT, 4, false};
     case BC7_UNORM: return {VK_FORMAT_BC7_UNORM_BLOCK, 1, true};
@@ -128,15 +144,13 @@ VkImageUsageFlags convertImageUsage(HardwareImage::Usage usage, bool isCompresse
 namespace {
 uint32_t uploadByteCount(const ResourceManager::ImageHardwareWrap& image, uint32_t mip)
 {
-    const uint64_t width = std::max(1u, image.imageSize.x >> mip);
-    const uint64_t height = std::max(1u, image.imageSize.y >> mip);
-    const bool compressed = image.pixelSize < 2;
-    const uint64_t columns = compressed ? (width + 3) / 4 : width;
-    const uint64_t rows = compressed ? (height + 3) / 4 : height;
-    const auto blockBytes = static_cast<uint32_t>(image.pixelSize * (compressed ? 16 : 1));
-    if (!blockBytes || columns * rows > UINT32_MAX / blockBytes)
+    const auto [width, height, depth] = image.extent(mip);
+    const uint64_t columns = image.compressed ? (uint64_t(width) + 3) / 4 : width;
+    const uint64_t rows = image.compressed ? (uint64_t(height) + 3) / 4 : height;
+    const auto blockBytes = static_cast<uint32_t>(image.pixelSize * (image.compressed ? 16 : 1));
+    if (!blockBytes || columns * rows > UINT32_MAX / blockBytes / depth)
         throw std::length_error("Image upload exceeds the supported staging buffer size");
-    return static_cast<uint32_t>(columns * rows * blockBytes);
+    return static_cast<uint32_t>(columns * rows * blockBytes * depth);
 }
 
 void releaseImage(ResourceManager::ImageHardwareWrap* image)
@@ -151,17 +165,28 @@ HardwareImage::HardwareImage(const CreateInfo& createInfo)
     if (!createInfo.width || !createInfo.height)
         throw std::invalid_argument("Image extent must be nonzero");
     if (createInfo.arrayLayers <= 0 || createInfo.mipLevels <= 0 ||
-        static_cast<unsigned>(createInfo.mipLevels) > std::bit_width(std::max(createInfo.width, createInfo.height)))
+        static_cast<unsigned>(createInfo.mipLevels) > std::bit_width(std::max({createInfo.width, createInfo.height, createInfo.depth})))
         throw std::invalid_argument("Invalid image layer or mip count");
     if (createInfo.cube && (createInfo.width != createInfo.height || createInfo.arrayLayers != 6))
         throw std::invalid_argument("A cubemap requires six square faces");
     const auto [vkFormat, pixelSize, isCompressed] = convertImageFormat(createInfo.format);
+    auto usage = convertImageUsage(createInfo.usage, isCompressed);
+    if (createInfo.depth) {
+        if (createInfo.cube || createInfo.arrayLayers != 1 || createInfo.usage == Usage::DepthImage)
+            throw std::invalid_argument("A 3D volume requires one color layer and cannot be a cubemap");
+        usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
     auto& manager = getHardwareContext().getMainDevice()->resourceManager;
     impl_.reset(new Impl(manager.createImage(
         ktm::uvec2(createInfo.width, createInfo.height), vkFormat, pixelSize,
-        convertImageUsage(createInfo.usage, isCompressed), createInfo.arrayLayers, createInfo.mipLevels,
-        VK_IMAGE_TILING_OPTIMAL, createInfo.cube)), releaseImage);
+        usage, createInfo.arrayLayers, createInfo.mipLevels,
+        VK_IMAGE_TILING_OPTIMAL, createInfo.cube, createInfo.depth)), releaseImage);
+    impl_->format = createInfo.format;
+    // Allocation flags may include internal transfer and sampling capabilities.
+    impl_->usage = isCompressed ? Usage::SampledImage : createInfo.usage;
+    impl_->compressed = isCompressed;
     impl_->linearFiltering = createInfo.linearFiltering;
+    impl_->mirroredRepeat = createInfo.mirroredRepeat;
 }
 
 HardwareImage::HardwareImage(uint32_t width, uint32_t height, Format format, Usage usage, int arrayLayers)
@@ -175,9 +200,13 @@ HardwareImage HardwareImage::operator[](uint32_t index)
     result.impl_.reset(new Impl{.resourceManager = parent->resourceManager}, releaseImage);
     auto* view = result.impl_.get();
     view->device = parent->device;
+    view->format = parent->format;
+    view->usage = parent->usage;
     view->imageFormat = parent->imageFormat;
     view->linearFiltering = parent->linearFiltering;
+    view->mirroredRepeat = parent->mirroredRepeat;
     view->pixelSize = parent->pixelSize;
+    view->compressed = parent->compressed;
     view->imageLayout = parent->imageLayout;
     view->aspectMask = parent->aspectMask;
     view->clearValue = parent->clearValue;
@@ -193,7 +222,9 @@ HardwareImage HardwareImage::operator[](uint32_t index)
         if (index >= parent->mipLevels) throw std::out_of_range("Image mip view exceeds its parent");
         view->baseMipLevel += index;
         view->imageView = parent->resourceManager->createImageView(*parent, 0, index);
-        view->imageSize = ktm::uvec2(std::max(1u, parent->imageSize.x >> index), std::max(1u, parent->imageSize.y >> index));
+        const auto extent = parent->extent(index);
+        view->imageSize = ktm::uvec2(extent.width, extent.height);
+        view->depth = parent->depth ? extent.depth : 0;
         view->arrayLayers = 1;
         view->mipLevels = 1;
     }
@@ -207,6 +238,20 @@ HardwareImage HardwareImage::operator[](uint32_t index)
         view->mipLevels = parent->mipLevels;
     }
     return result;
+}
+
+HardwareImage::CreateInfo HardwareImage::viewInfo() const
+{
+    if (!*this) throw std::logic_error("Empty image view");
+    const auto& v = *impl_;
+    return {v.imageSize.x, v.imageSize.y, v.format, v.usage, int(v.arrayLayers), int(v.mipLevels),
+            v.cube, v.linearFiltering, v.depth, v.mirroredRepeat};
+}
+
+uint32_t HardwareImage::transferByteSize(uint32_t mip) const
+{
+    if (!*this || mip >= impl_->mipLevels) throw std::out_of_range("Invalid image transfer mip");
+    return uploadByteCount(*impl_, mip);
 }
 
 HardwareImage::operator bool() const

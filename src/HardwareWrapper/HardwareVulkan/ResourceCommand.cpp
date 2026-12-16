@@ -10,16 +10,17 @@ void validateBufferImageRegion(const ResourceManager::BufferHardwareWrap& buffer
     if (mip >= image.mipLevels || mip >= 32 || layer >= image.arrayLayers ||
         layers == 0 || layers > image.arrayLayers - layer)
         throw std::out_of_range("Image copy subresource is out of range");
-    const uint64_t width = std::max(1u, image.imageSize.x >> mip);
-    const uint64_t height = std::max(1u, image.imageSize.y >> mip);
+    const auto extent = image.extent(mip);
+    const uint64_t width = extent.width;
+    const uint64_t height = extent.height;
     // All compressed formats exposed by the legacy API use 4x4 blocks.
-    const bool compressed = image.pixelSize < 2.0f;
+    const bool compressed = image.compressed;
     const uint64_t blockBytes = static_cast<uint64_t>(image.pixelSize * (compressed ? 16 : 1));
     const uint64_t blockCount = compressed ? ((width + 3) / 4) * ((height + 3) / 4) : width * height;
     const uint64_t capacity = uint64_t(buffer.elementCount) * buffer.elementSize;
     if (blockBytes == 0 || offset % blockBytes != 0 || offset % 4 != 0)
         throw std::invalid_argument("Image copy buffer offset is not aligned");
-    if (offset > capacity || blockCount > (capacity - offset) / blockBytes / layers)
+    if (offset > capacity || blockCount > (capacity - offset) / blockBytes / layers / extent.depth)
         throw std::out_of_range("Image copy exceeds the buffer size");
 }
 }
@@ -96,7 +97,8 @@ void CopyImageCommand::commitCommand(HardwareExecutorVulkan &hardwareExecutor)
     region.dstSubresource = {dstImage.aspectMask, dstImage.baseMipLevel + dstMip, dstImage.baseArrayLayer + dstLayer, 1};
     region.extent = {
         std::max(1u, std::min(srcImage.imageSize.x >> srcMip, dstImage.imageSize.x >> dstMip)),
-        std::max(1u, std::min(srcImage.imageSize.y >> srcMip, dstImage.imageSize.y >> dstMip)), 1};
+        std::max(1u, std::min(srcImage.imageSize.y >> srcMip, dstImage.imageSize.y >> dstMip)),
+        std::min(srcImage.extent(srcMip).depth, dstImage.extent(dstMip).depth)};
     vkCmdCopyImage(hardwareExecutor.currentRecordQueue->commandBuffer,
                    srcImage.imageHandle, srcImage.imageLayout, dstImage.imageHandle, dstImage.imageLayout, 1, &region);
 
@@ -164,8 +166,7 @@ void CopyBufferToImageCommand::commitCommand(HardwareExecutorVulkan &hardwareExe
     VkBufferImageCopy region{};
     region.bufferOffset = bufferOffset;
     region.imageSubresource = {dstImage.aspectMask, dstImage.baseMipLevel + mipLevel, dstImage.baseArrayLayer + imageLayer, layerCount};
-    region.imageExtent = {std::max(1u, dstImage.imageSize.x >> mipLevel),
-                          std::max(1u, dstImage.imageSize.y >> mipLevel), 1};
+    region.imageExtent = dstImage.extent(mipLevel);
     vkCmdCopyBufferToImage(hardwareExecutor.currentRecordQueue->commandBuffer,
                            srcBuffer.bufferHandle, dstImage.imageHandle,
                            dstImage.imageLayout, 1, &region);
@@ -209,8 +210,7 @@ void CopyImageToBufferCommand::commitCommand(HardwareExecutorVulkan &hardwareExe
     VkBufferImageCopy region{};
     region.bufferOffset = bufferOffset;
     region.imageSubresource = {srcImage.aspectMask, srcImage.baseMipLevel + mipLevel, srcImage.baseArrayLayer + imageLayer, layerCount};
-    region.imageExtent = {std::max(1u, srcImage.imageSize.x >> mipLevel),
-                          std::max(1u, srcImage.imageSize.y >> mipLevel), 1};
+    region.imageExtent = srcImage.extent(mipLevel);
     vkCmdCopyImageToBuffer(hardwareExecutor.currentRecordQueue->commandBuffer,
                            srcImage.imageHandle, srcImage.imageLayout,
                            dstBuffer.bufferHandle, 1, &region);

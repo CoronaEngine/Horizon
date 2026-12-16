@@ -1,7 +1,7 @@
 #include "dsl/dsl.h"
 #include "DisneyOcarina.h"
 
-#include "rhi/context.h"
+#include "dsl/arguments/software_scene.h"
 #include "math/ktm_bridge.h"
 
 #include <ktm/ktm.h>
@@ -14,19 +14,18 @@
 #include <vector>
 
 DisneyOcarina::DisneyOcarina(void* native_window)
-    : ExampleBase(native_window), display(native_window),
-      device(ocarina::RHIContext::instance().create_device()), stream(device.create_stream())
+    : ExampleBase(native_window), display(native_window)
 {
-    device.init_rtx();
-
+    const auto caps = ComputePipeline<>::capabilities();
+    constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
     using ocarina::Float, ocarina::Float2, ocarina::Float3, ocarina::Float4;
     using ocarina::make_float2, ocarina::make_float3, ocarina::make_float4;
 
     struct Environment {
-        ocarina::Texture2D& atlas;
+        ocarina::Texture2D atlas;
         unsigned face_size, levels;
     };
-    const Environment radiance{radiance_atlas, 256, 9}, irradiance{irradiance_atlas, 128, 1};
+    Environment radiance{{}, 256, 9}, irradiance{{}, 128, 1};
 
     // Pack the six faces of each DDS mip into a row of a 2D texture.
     const auto assets = std::filesystem::path(__FILE__).parent_path().parent_path() / "assets" / "env";
@@ -47,13 +46,15 @@ DisneyOcarina::DisneyOcarina(void* native_window)
                 }
             }
         }
-        env->atlas = device.create_texture2d(ocarina::make_uint2(atlas_width, atlas_height), ocarina::PixelStorage::HALF4);
-        env->atlas.upload_immediately(texels.data());
+        HardwareImage image(HardwareImage::CreateInfo{.width = atlas_width, .height = atlas_height,
+            .format = HardwareImage::Format::RGBA16_FLOAT, .linearFiltering = true, .mirroredRepeat = true});
+        gpu << image.copyFrom(texels.data());
+        env->atlas = ocarina::Texture2D{image};
     }
 
     // Trace the same indexed sphere at each of the 110 chart positions.
     ocarina::vector<ocarina::float3> positions;
-    ocarina::vector<ocarina::uint3> triangles;
+    ocarina::vector<ocarina::Triangle> triangles;
     constexpr int slices = 48, stacks = 24;
     positions.reserve((slices + 1) * (stacks + 1));
     triangles.reserve(2 * slices * stacks);
@@ -75,16 +76,16 @@ DisneyOcarina::DisneyOcarina(void* native_window)
         for (int x = 0; x < slices; ++x) {
             const unsigned top = y * (slices + 1) + x;
             const unsigned bottom = top + slices + 1;
-            triangles.push_back(ocarina::make_uint3(top, bottom, top + 1));
-            triangles.push_back(ocarina::make_uint3(top + 1, bottom, bottom + 1));
+            triangles.emplace_back(top, bottom, top + 1);
+            triangles.emplace_back(top + 1, bottom, bottom + 1);
         }
     }
-    vertices = device.create_buffer<ocarina::float3>(positions.size());
-    indices = device.create_buffer<ocarina::uint3>(triangles.size());
-    stream << vertices.upload(positions.data()) << indices.upload(triangles.data()) << ocarina::synchronize() << ocarina::commit();
-    auto mesh = device.create_mesh(vertices, indices);
-    stream << mesh.build_bvh() << ocarina::synchronize() << ocarina::commit();
-    chart = device.create_accel();
+    HardwareBuffer vertex_buffer, index_buffer;
+    gpu << vertex_buffer.createDeviceLocal(storage, positions.data(), positions.size(), sizeof(ocarina::float3))
+        << index_buffer.createDeviceLocal(storage, triangles.data(), triangles.size(), sizeof(ocarina::Triangle));
+    const ocarina::Buffer<ocarina::float3> vertices{vertex_buffer};
+    const ocarina::Buffer<ocarina::Triangle> indices{index_buffer};
+    std::vector<ktm::fmat4x4> transforms;
 
     struct Material {
         ocarina::float4 baseColorMetallic;
@@ -113,11 +114,7 @@ DisneyOcarina::DisneyOcarina(void* native_window)
         for (int row = 0; row < rows; ++row) {
             const float y = ((rows - 1) * 0.5f - row) * spacing;
             const auto model = ktm::translate3d(ktm::fvec3(x, y, 0.0f)) * ktm::scale3d(ktm::fvec3(radius));
-            const auto transform = ocarina::bridge::from_ktm(model);
-            if (col == 0 && row == 0)
-                chart.add_instance(ocarina::move(mesh), transform);
-            else
-                chart.add_instance(0u, transform);
+            transforms.push_back(model);
 
             // The hit instance indexes four float4s in this same insertion order.
             const auto& material = column[row];
@@ -128,8 +125,32 @@ DisneyOcarina::DisneyOcarina(void* native_window)
         }
     }
 
-    materials = device.create_buffer<ocarina::float4>(material_data.size());
-    stream << materials.upload(material_data.data()) << chart.build_bvh() << ocarina::synchronize() << ocarina::commit();
+    HardwareBuffer material_buffer;
+    gpu << material_buffer.createDeviceLocal(storage, material_data.data(), material_data.size(), sizeof(ocarina::float4));
+    const ocarina::Buffer<ocarina::float4> materials{material_buffer};
+
+    ocarina::Accel chart;
+    if (ocarina::trace_capabilities(caps).software) {
+        const std::array meshes{ocarina::build_software_mesh(positions, triangles)};
+        std::vector<ocarina::SoftwareInstance> instances;
+        for (const auto &model : transforms) instances.push_back({0, ocarina::bridge::from_ktm(model)});
+        const auto data = ocarina::build_software_scene(meshes, instances);
+        std::array<HardwareBuffer, 1> mesh_buffers;
+        HardwareBuffer scene_buffer;
+        gpu << mesh_buffers[0].createDeviceLocal(storage, meshes[0].bytes.data(), meshes[0].bytes.size(), 1)
+            << scene_buffer.createDeviceLocal(storage, data.bytes.data(), data.bytes.size(), 1);
+        chart = ocarina::Accel{data, scene_buffer, mesh_buffers};
+    } else {
+        using Trace = RayTracePipeline<>;
+        Trace::AccelerationStructure mesh, tlas;
+        const Trace::AccelerationStructure::TriangleRange range{0, 0, sizeof(ocarina::float3),
+            uint32_t(positions.size()), uint32_t(triangles.size() * 3)};
+        gpu << mesh.build(vertex_buffer, index_buffer, range);
+        std::vector<Trace::Instance> instances;
+        for (const auto &model : transforms) instances.push_back({mesh, model, uint32_t(instances.size())});
+        gpu << tlas.build(instances);
+        chart = ocarina::Accel{tlas};
+    }
 
     // Each invocation traces one camera ray and shades the surface it hits.
     ocarina::Kernel trace = [&](ocarina::BufferVar<unsigned> output) {
@@ -147,8 +168,8 @@ DisneyOcarina::DisneyOcarina(void* native_window)
         auto hit = chart.trace_closest(ray);
         Float3 color = make_float3(.5f);
         $if (hit->is_hit()) {
-            ocarina::Uint3 tri = indices.read(hit->prim_id);
-            Float3 local = hit->triangle_lerp(vertices.read(tri.x), vertices.read(tri.y), vertices.read(tri.z));
+            auto tri = indices.read(hit->prim_id);
+            Float3 local = hit->triangle_lerp(vertices.read(tri.i), vertices.read(tri.j), vertices.read(tri.k));
             ocarina::Uint start = 4u * hit->inst_id;
             Float4 m0 = materials.read(start), m1 = materials.read(start + 1u), m2 = materials.read(start + 2u);
             Float clearcoatGloss = materials.read(start + 3u).w;
@@ -247,9 +268,13 @@ DisneyOcarina::DisneyOcarina(void* native_window)
         output.write(pixel, ocarina::cast<unsigned>(bytes.x) | (ocarina::cast<unsigned>(bytes.y) << 8u) |
                             (ocarina::cast<unsigned>(bytes.z) << 16u) | 0xff000000u);
     };
-    shader = device.compile(trace, "disney_ocarina");
-    pixels.resize(width * height);
-    output_buffer = device.create_buffer<uint32_t>(pixels.size());
+    shader = ocarina::compile_kernel(trace, caps, "disney_ocarina");
+    const auto &variant = shader.variant();
+    if (shader.execution_mode() == ocarina::ShaderExecutionMode::RayTracingPipeline)
+        pipeline.emplace<RayTracePipeline<>>(variant.rays);
+    else
+        pipeline.emplace<ComputePipeline<>>(variant.compute);
+    gpu.commit();
 
     light_direction = ocarina::bridge::from_ktm(ktm::normalize(ktm::fvec3(-0.35f, 0.55f, -0.75f)));
     constexpr float yaw = ktm::pi<float>, pitch = 0.42f * ktm::pi<float>;
@@ -261,9 +286,12 @@ void DisneyOcarina::run(float)
 {
     shader.set(eye_uniform, camera_position);
     shader.set(light_uniform, light_direction);
-    stream << shader(output_buffer).dispatch(width, height)
-           << output_buffer.download_sync(pixels.data()) << ocarina::commit();
-
-    executor << frame.copyFrom(pixels.data()) << display(frame);
-    executor.commit();
+    const auto args = shader.encode(ocarina::make_uint2(width, height), output_buffer);
+    std::visit([&](const auto &active) {
+        for (const auto &part : args.parts)
+            gpu << active.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                   args.arguments, args.address_offset, args.pointers);
+    }, pipeline);
+    gpu << output_buffer.copyTo(frame) << display(frame);
+    gpu.commit();
 }

@@ -33,29 +33,9 @@
 #define OC_CORE_API OC_DLL_IMPORT
 #endif
 
-#ifdef OC_DSL_EXPORT_DLL
-#define OC_DSL_API OC_DLL_EXPORT
-#else
-#define OC_DSL_API OC_DLL_IMPORT
-#endif
-
-#ifdef OC_GENERATOR_EXPORT_DLL
-#define OC_GENERATOR_API OC_DLL_EXPORT
-#else
-#define OC_GENERATOR_API OC_DLL_IMPORT
-#endif
-
-#ifdef OC_RHI_EXPORT_DLL
-#define OC_RHI_API OC_DLL_EXPORT
-#else
-#define OC_RHI_API OC_DLL_IMPORT
-#endif
-
-#ifdef OC_BACKENDS_EXPORT_DLL
-#define OC_BACKENDS_API OC_DLL_EXPORT
-#else
-#define OC_BACKENDS_API OC_DLL_IMPORT
-#endif
+// DSL and generator are linked into the executable alongside Horizon.
+#define OC_DSL_API
+#define OC_GENERATOR_API
 
 #ifdef OC_UTIL_EXPORT_DLL
 #define OC_UTIL_API OC_DLL_EXPORT

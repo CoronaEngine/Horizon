@@ -55,7 +55,6 @@ protected:
     virtual void _emit_types_define() noexcept;
     virtual void _emit_variable_define(const Variable &v) noexcept;
     virtual void _emit_type_name(const Type *type) noexcept;
-    virtual void _emit_raytracing_param(const Function &f) noexcept {}
     virtual void _emit_function(const Function &f) noexcept;
     virtual void _emit_arguments(const Function &f) noexcept;
     virtual void _emit_argument(const Variable &v) noexcept;

@@ -1,7 +1,5 @@
 #include "tests/backend_test.h"
 #include "tests/codegen/slang_diagnostic_source.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
 #include <slang.h>
 #include <slang-com-ptr.h>
 #include <iostream>
@@ -14,7 +12,7 @@ OC_STRUCT(, SlangAliasRecord, value) {};
 namespace {
 
 bool compile_source(const string &source, string &diagnostic_text) {
-    auto &context = RHIContext::instance();
+    auto &context = ShaderFiles::instance();
     Slang::ComPtr<slang::IGlobalSession> global;
     if (SLANG_FAILED(slang::createGlobalSession(global.writeRef()))) return false;
     slang::TargetDesc target{};
@@ -52,7 +50,6 @@ int main() {
     // The annotation still needs physical line boundaries when other source is compacted.
     Env::set_code_obfuscation(true);
     test::SlangDiagnosticSource diagnostic{"slang-alias"};
-    auto device = create_test_device();
     Kernel kernel = [](BufferVar<float> out) {
         Callable mutate = [](Float &first, Float &second) {
             first = 1.f;
@@ -72,7 +69,7 @@ int main() {
         // Slang 2026.10 mistakes the same member of distinct objects for aliases.
         out.write(1u, mutate(first.value, second.value));
     };
-    auto shader = device.compile(kernel, "slang-reference-alias-diagnostics");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "slang-reference-alias-diagnostics");
     string source = diagnostic.compute_main();
     string diagnostics;
     if (source.empty() || !compile_source(source, diagnostics)) {

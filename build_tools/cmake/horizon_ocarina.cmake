@@ -19,10 +19,8 @@ target_include_directories(ocarina-include INTERFACE ${PROJECT_SOURCE_DIR}/src)
 add_subdirectory(src/core)
 add_subdirectory(src/math)
 add_subdirectory(src/ast)
-add_subdirectory(src/dsl)
 add_subdirectory(src/generator)
-add_subdirectory(src/rhi)
-add_subdirectory(src/backends)
+add_subdirectory(src/dsl)
 
 add_library(ocarina-native INTERFACE)
 target_link_libraries(ocarina-native INTERFACE
@@ -30,12 +28,18 @@ target_link_libraries(ocarina-native INTERFACE
         ocarina-dsl
         ocarina-ast
         ocarina-generator
-        ocarina-backend
-        ocarina-rhi
         ocarina-core)
+
+# Keep shader assets beside the executable in both build and install trees.
+add_custom_target(ocarina-shader-assets
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
+        "${PROJECT_SOURCE_DIR}/src/generator/slang/builtin/slang"
+        "$<TARGET_FILE_DIR:ocarina-core>/slang" VERBATIM)
+add_dependencies(ocarina-dsl ocarina-shader-assets)
 
 add_library(ocarina SHARED src/main.cpp)
 target_link_libraries(ocarina ocarina-native)
+helicon_install_runtime_deps(ocarina)
 
 
 # ocarina tests are opt-in from the root Horizon project.

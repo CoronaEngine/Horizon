@@ -2,7 +2,7 @@
 
 #include "dsl/dsl.h"
 #include "math/geometry.h"
-#include "rhi/common.h"
+#include "tests/runtime/trace_fixture.h"
 #include <cmath>
 #include <cstdlib>
 #include <iostream>

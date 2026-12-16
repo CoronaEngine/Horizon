@@ -29,10 +29,6 @@ template<typename T>
     return "kernel_" + ocarina::move(desc) + "_" + ocarina::format("{:016x}", hash);
 }
 
-[[nodiscard]] inline string raygen_name(uint64_t hash, string desc = "") {
-    return "__raygen__" + ocarina::move(desc) + "_" + ocarina::format("{:016x}", hash);
-}
-
 [[nodiscard]] inline string member_name(uint index) {
     return "m" + to_string(index);
 }

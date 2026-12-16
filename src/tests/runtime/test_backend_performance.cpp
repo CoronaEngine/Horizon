@@ -1,11 +1,12 @@
 #include "tests/backend_test.h"
 #include "core/util/logging.h"
-#include "dsl/dsl.h"
 #include "math/geometry.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
+#include "dsl/compiler/compute.h"
+#include "trace_fixture.h"
+#include <Horizon.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -21,6 +22,7 @@ using namespace ocarina;
 namespace {
 
 using Clock = std::chrono::steady_clock;
+constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
 constexpr uint block_size = 64u;
 constexpr uint batch_size = 64u;
 constexpr uint arithmetic_steps = 64u;
@@ -66,13 +68,8 @@ void require(bool condition, const char *message) {
     }
 }
 
-void finish(Stream &stream) {
-    stream << synchronize() << commit();
-}
-
 template<typename Signature>
 void configure(Kernel<Signature> &kernel, uint elements) {
-    kernel.function()->set_raytracing(false);
     kernel.function()->configure(make_uint3((elements + block_size - 1u) / block_size, 1u, 1u),
                                  make_uint3(block_size, 1u, 1u));
 }
@@ -80,22 +77,26 @@ void configure(Kernel<Signature> &kernel, uint elements) {
 // Each operation includes host command construction, submission and completion.
 // A batch has one completion boundary after all its dispatches. Samples are
 // round means, so their p95 is NOT a per-dispatch tail latency measurement.
-template<typename Enqueue>
-Samples measure(Stream &stream, const Options &options, uint iterations,
-                uint batch, uint elements, Enqueue &&enqueue) {
-    for (uint i = 0; i < options.warmups(); ++i) {
-        enqueue();
-        finish(stream);
-    }
+template<typename Pipeline, typename Encode>
+Samples measure(HardwareExecutor &gpu, const Options &options, uint iterations, uint batch,
+                uint elements, const Pipeline &pipeline, Encode &&encode) {
     Samples samples{{}, iterations, batch, elements};
     samples.us_per_dispatch.reserve(options.rounds());
-    for (uint round = 0; round < options.rounds(); ++round) {
+    // Round zero warms up the same dispatch path and contributes no samples.
+    for (uint round = 0; round <= options.rounds(); ++round) {
+        const uint repeats = round == 0 ? options.warmups() : iterations;
         const auto begin = Clock::now();
-        for (uint i = 0; i < iterations; ++i) {
-            enqueue();
-            finish(stream);
+        for (uint i = 0; i < repeats; ++i) {
+            for (uint slot = 0; slot < batch; ++slot) {
+                const auto args = encode(slot);
+                for (const auto &part : args.parts)
+                    gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                             args.arguments, args.address_offset, args.pointers);
+            }
+            gpu.commit().wait();
         }
         const auto end = Clock::now();
+        if (round == 0) continue;
         const auto elapsed = std::chrono::duration<double, std::micro>(end - begin).count();
         samples.us_per_dispatch.push_back(elapsed / (double(iterations) * double(batch)));
     }
@@ -106,32 +107,34 @@ Samples measure(Stream &stream, const Options &options, uint iterations,
 // GPU execution can overlap commit(), so wait is neither pure GPU time nor pure
 // synchronization overhead. Batching amortizes completion latency without
 // requiring backend-specific timing APIs or changing either backend's kernels.
-template<typename Enqueue>
-PhaseSamples measure_phases(Stream &stream, const Options &options, uint iterations,
-                           uint batch, uint elements, Enqueue &&enqueue) {
-    for (uint i = 0; i < options.warmups(); ++i) {
-        enqueue();
-        stream << commit();
-        finish(stream);
-    }
+template<typename Pipeline, typename Encode>
+PhaseSamples measure_phases(HardwareExecutor &gpu, const Options &options, uint iterations, uint batch,
+                           uint elements, const Pipeline &pipeline, Encode &&encode) {
     const Samples empty{{}, iterations, batch, elements};
     PhaseSamples samples{empty, empty, empty, empty};
-    for (uint round = 0; round < options.rounds(); ++round) {
+    for (uint round = 0; round <= options.rounds(); ++round) {
+        const uint repeats = round == 0 ? options.warmups() : iterations;
         double enqueue_us = 0.0;
         double submit_us = 0.0;
         double wait_us = 0.0;
-        for (uint i = 0; i < iterations; ++i) {
+        for (uint i = 0; i < repeats; ++i) {
             const auto begin = Clock::now();
-            enqueue();
+            for (uint slot = 0; slot < batch; ++slot) {
+                const auto args = encode(slot);
+                for (const auto &part : args.parts)
+                    gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                             args.arguments, args.address_offset, args.pointers);
+            }
             const auto queued = Clock::now();
-            stream << commit();
+            gpu.commit();
             const auto submitted = Clock::now();
-            finish(stream);
+            gpu.wait();
             const auto completed = Clock::now();
             enqueue_us += std::chrono::duration<double, std::micro>(queued - begin).count();
             submit_us += std::chrono::duration<double, std::micro>(submitted - queued).count();
             wait_us += std::chrono::duration<double, std::micro>(completed - submitted).count();
         }
+        if (round == 0) continue;
         const double dispatches = double(iterations) * double(batch);
         samples.total.us_per_dispatch.push_back((enqueue_us + submit_us + wait_us) / dispatches);
         samples.enqueue.us_per_dispatch.push_back(enqueue_us / dispatches);
@@ -178,52 +181,58 @@ void report_phases(const char *backend, const char *codegen, const char *workloa
     report(backend, codegen, workload, "completion_wait_us_per_dispatch", samples.wait);
 }
 
-void benchmark_launch(Device &device, Stream &stream, const Options &options,
+void benchmark_launch(HardwareExecutor &gpu, const Options &options,
                       const char *backend, const char *codegen) {
-    auto output = device.create_buffer<uint>(batch_size, "performance-launch-output");
+    const auto output = HardwareBuffer::deviceLocal(batch_size, sizeof(uint), storage);
+    const HardwareBuffer readback(batch_size, sizeof(uint), storage);
+    const Buffer<uint> destination{output};
     Kernel kernel = [](BufferVar<uint> out, Uint slot, Uint value) { out.write(slot, value); };
     configure(kernel, 1u);
-    auto shader = device.compile(kernel, "backend-performance-launch");
-    auto single = [&] { stream << shader(output, 0u, 37u).dispatch(1u); };
-    single();
+    const auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "backend-performance-launch");
+    const ComputePipeline<> pipeline(shader.variant().compute);
+    const auto single_args = [&](uint) { return shader.encode(1u, destination, 0u, 37u); };
+    const auto batch_args = [&](uint i) { return shader.encode(1u, destination, i, 101u + i); };
+    for (const auto args = single_args(0u); const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
     uint first = 0u;
-    stream << output.view(0u, 1u).download(&first);
-    finish(stream);
-    require(first == 37u, "single dispatch output");
-    auto single_samples = measure(stream, options, options.iterations(32u, 128u), 1u, 1u, single);
-    stream << output.view(0u, 1u).download(&first);
-    finish(stream);
+    gpu << output.copyTo(readback, 0u, 0u, sizeof(first));
+    gpu.commit().wait();
+    require(readback.copyToData(&first, sizeof(first)) && first == 37u, "single dispatch output");
+    auto single_samples = measure(gpu, options, options.iterations(32u, 128u), 1u, 1u, pipeline, single_args);
+    gpu << output.copyTo(readback, 0u, 0u, sizeof(first));
+    gpu.commit().wait();
+    require(readback.copyToData(&first, sizeof(first)), "single dispatch readback");
     require(first == 37u, "single dispatch output after measurement");
     report(backend, codegen, "dispatch_single", "us_per_dispatch", single_samples);
 
-    auto batched = [&] {
-        for (uint i = 0; i < batch_size; ++i)
-            stream << shader(output, i, 101u + i).dispatch(1u);
-    };
-    auto batch_samples = measure(stream, options, options.iterations(4u, 16u),
-                                 batch_size, 1u, batched);
+    auto batch_samples = measure(gpu, options, options.iterations(4u, 16u),
+                                 batch_size, 1u, pipeline, batch_args);
     std::vector<uint> host(batch_size);
-    stream << output.download(host.data());
-    finish(stream);
+    gpu << output.copyTo(readback);
+    gpu.commit().wait();
+    require(readback.copyToData(host), "dispatch result readback");
     for (uint i = 0; i < batch_size; ++i)
         require(host[i] == 101u + i, "batched dispatch argument lifetime or ordering");
     report(backend, codegen, "dispatch_batch64", "us_per_dispatch", batch_samples);
 
-    auto single_phases = measure_phases(stream, options, options.iterations(32u, 128u), 1u, 1u, single);
-    stream << output.view(0u, 1u).download(&first);
-    finish(stream);
+    auto single_phases = measure_phases(gpu, options, options.iterations(32u, 128u), 1u, 1u, pipeline, single_args);
+    gpu << output.copyTo(readback, 0u, 0u, sizeof(first));
+    gpu.commit().wait();
+    require(readback.copyToData(&first, sizeof(first)), "single phase-measurement readback");
     require(first == 37u, "single phase-measurement dispatch output");
     report_phases(backend, codegen, "dispatch_single_phases", single_phases);
-    auto batch_phases = measure_phases(stream, options, options.iterations(4u, 16u),
-                                       batch_size, 1u, batched);
-    stream << output.download(host.data());
-    finish(stream);
+    auto batch_phases = measure_phases(gpu, options, options.iterations(4u, 16u),
+                                       batch_size, 1u, pipeline, batch_args);
+    gpu << output.copyTo(readback);
+    gpu.commit().wait();
+    require(readback.copyToData(host), "dispatch result readback");
     for (uint i = 0; i < batch_size; ++i)
         require(host[i] == 101u + i, "batched phase-measurement dispatch output");
     report_phases(backend, codegen, "dispatch_batch64_phases", batch_phases);
 }
 
-void benchmark_buffers(Device &device, Stream &stream, const Options &options,
+void benchmark_buffers(HardwareExecutor &gpu, const Options &options,
                        const char *backend, const char *codegen) {
     const uint count = options.memory_elements();
     std::vector<float> lhs(count), rhs(count), host(count);
@@ -231,22 +240,27 @@ void benchmark_buffers(Device &device, Stream &stream, const Options &options,
         lhs[i] = float(i % 1024u) / 1024.f;
         rhs[i] = float(i % 257u) / 256.f;
     }
-    auto a = device.create_buffer<float>(count, "performance-a");
-    auto b = device.create_buffer<float>(count, "performance-b");
-    auto output = device.create_buffer<float>(count, "performance-output");
-    stream << a.upload(lhs.data()) << b.upload(rhs.data());
-    finish(stream);
+    const auto caps = ComputePipeline<>::capabilities();
+    HardwareBuffer a, b;
+    const auto output = HardwareBuffer::deviceLocal(count, sizeof(float), storage);
+    const HardwareBuffer readback(count, sizeof(float), storage);
+    gpu << a.createDeviceLocal(storage, lhs.data(), count, sizeof(float))
+        << b.createDeviceLocal(storage, rhs.data(), count, sizeof(float));
+    gpu.commit().wait();
+    const Buffer<float> left{a}, right{b}, destination{output};
     Kernel memory_kernel = [](BufferVar<float> left, BufferVar<float> right, BufferVar<float> out) {
         Uint i = dispatch_id();
         out.write(i, left.read(i) * 1.75f + right.read(i) * 0.5f);
     };
     configure(memory_kernel, count);
-    auto memory_shader = device.compile(memory_kernel, "backend-performance-buffer-triad");
-    auto memory_samples = measure(stream, options, options.iterations(4u, 16u), 1u, count, [&] {
-        stream << memory_shader(a, b, output).dispatch(count);
-    });
-    stream << output.download(host.data());
-    finish(stream);
+    const auto memory_shader = compile_kernel(memory_kernel, caps, "backend-performance-buffer-triad");
+    const ComputePipeline<> memory_pipeline(memory_shader.variant().compute);
+    const auto memory_args = [&](uint) { return memory_shader.encode(count, left, right, destination); };
+    auto memory_samples = measure(gpu, options, options.iterations(4u, 16u),
+                                  1u, count, memory_pipeline, memory_args);
+    gpu << output.copyTo(readback);
+    gpu.commit().wait();
+    require(readback.copyToData(host), "dispatch result readback");
     for (uint i = 0; i < count; ++i)
         require(host[i] == lhs[i] * 1.75f + rhs[i] * 0.5f, "buffer triad output");
     report(backend, codegen, "buffer_triad", "us_per_dispatch", memory_samples);
@@ -254,13 +268,11 @@ void benchmark_buffers(Device &device, Stream &stream, const Options &options,
     // This is completed-work effective throughput, not a DRAM counter.
     report(backend, codegen, "buffer_triad", "GB_per_s", memory_samples, double(count) * 12.0 / 1000.0);
 
-    auto memory_batch = measure_phases(stream, options, options.iterations(2u, 4u),
-                                       batch_size, count, [&] {
-        for (uint i = 0; i < batch_size; ++i)
-            stream << memory_shader(a, b, output).dispatch(count);
-    });
-    stream << output.download(host.data());
-    finish(stream);
+    auto memory_batch = measure_phases(gpu, options, options.iterations(2u, 4u),
+                                       batch_size, count, memory_pipeline, memory_args);
+    gpu << output.copyTo(readback);
+    gpu.commit().wait();
+    require(readback.copyToData(host), "dispatch result readback");
     for (uint i = 0; i < count; ++i)
         require(host[i] == lhs[i] * 1.75f + rhs[i] * 0.5f, "batched buffer triad output");
     report_phases(backend, codegen, "buffer_triad_batch64", memory_batch);
@@ -278,13 +290,17 @@ void benchmark_buffers(Device &device, Stream &stream, const Options &options,
         out.write(i, value);
     };
     configure(arithmetic_kernel, arithmetic_count);
-    auto arithmetic_shader = device.compile(arithmetic_kernel, "backend-performance-arithmetic");
-    auto arithmetic_samples = measure(stream, options, options.iterations(4u, 16u), 1u,
-                                      arithmetic_count, [&] {
-        stream << arithmetic_shader(a, b, output).dispatch(arithmetic_count);
-    });
-    stream << output.view(0u, arithmetic_count).download(host.data());
-    finish(stream);
+    const auto arithmetic_shader = compile_kernel(arithmetic_kernel, caps, "backend-performance-arithmetic");
+    const ComputePipeline<> arithmetic_pipeline(arithmetic_shader.variant().compute);
+    const auto arithmetic_args = [&](uint) {
+        return arithmetic_shader.encode(arithmetic_count, left, right, destination);
+    };
+    auto arithmetic_samples = measure(gpu, options, options.iterations(4u, 16u),
+                                      1u, arithmetic_count, arithmetic_pipeline, arithmetic_args);
+    const auto arithmetic_bytes = arithmetic_count * sizeof(float);
+    gpu << output.copyTo(readback, 0u, 0u, arithmetic_bytes);
+    gpu.commit().wait();
+    require(readback.copyToData(host.data(), arithmetic_bytes), "arithmetic readback");
     std::vector<float> arithmetic_expected(arithmetic_count);
     for (uint i = 0; i < arithmetic_count; ++i) {
         float expected = lhs[i];
@@ -300,13 +316,11 @@ void benchmark_buffers(Device &device, Stream &stream, const Options &options,
     report(backend, codegen, "arithmetic64", "nominal_GFLOP_per_s", arithmetic_samples,
            double(arithmetic_count) * double(arithmetic_steps * 2u) / 1000.0);
 
-    auto arithmetic_batch = measure_phases(stream, options, options.iterations(2u, 4u),
-                                           batch_size, arithmetic_count, [&] {
-        for (uint i = 0; i < batch_size; ++i)
-            stream << arithmetic_shader(a, b, output).dispatch(arithmetic_count);
-    });
-    stream << output.view(0u, arithmetic_count).download(host.data());
-    finish(stream);
+    auto arithmetic_batch = measure_phases(gpu, options, options.iterations(2u, 4u),
+                                           batch_size, arithmetic_count, arithmetic_pipeline, arithmetic_args);
+    gpu << output.copyTo(readback, 0u, 0u, arithmetic_bytes);
+    gpu.commit().wait();
+    require(readback.copyToData(host.data(), arithmetic_bytes), "arithmetic readback");
     for (uint i = 0; i < arithmetic_count; ++i)
         require(std::isfinite(host[i]) && std::abs(host[i] - arithmetic_expected[i]) <= 2e-4f,
                 "batched arithmetic output");
@@ -315,24 +329,32 @@ void benchmark_buffers(Device &device, Stream &stream, const Options &options,
            double(arithmetic_count) * double(arithmetic_steps * 2u) / 1000.0);
 }
 
-void benchmark_rays(Device &device, Stream &stream, const Options &options,
+void benchmark_rays(HardwareExecutor &gpu, const Options &options,
                     const char *backend, const char *codegen) {
     const uint count = options.ray_elements();
     array<float3, 3> vertices{make_float3(-1.f, -1.f, 0.f), make_float3(1.f, -1.f, 0.f),
                               make_float3(0.f, 1.f, 0.f)};
     array<Triangle, 1> triangles{Triangle(0u, 1u, 2u)};
-    auto vertex_buffer = device.create_buffer<float3>(vertices.size(), "performance-ray-vertices");
-    auto index_buffer = device.create_buffer<Triangle>(triangles.size(), "performance-ray-indices");
-    stream << vertex_buffer.upload(vertices.data()) << index_buffer.upload(triangles.data());
-    finish(stream);
-    auto mesh = device.create_mesh(vertex_buffer.view(), index_buffer.view(), FAST_TRACE, DISABLE_ANYHIT);
-    stream << mesh.build_bvh();
-    finish(stream);
-    auto accel = device.create_accel(FAST_TRACE);
-    accel.add_instance(ocarina::move(mesh), make_float4x4(1.f));
-    stream << accel.build_bvh();
-    finish(stream);
-    auto output = device.create_buffer<uint>(count, "performance-ray-output");
+    const auto caps = ComputePipeline<>::capabilities();
+    Accel accel;
+    if (trace_capabilities(caps).software) {
+        const std::array transforms{make_float4x4(1.f)};
+        const auto geometry = build_software_mesh(vertices, triangles);
+        const auto layout = test::software_scene(geometry, transforms);
+        accel = Accel{layout, HardwareBuffer(layout.bytes, storage), std::array{HardwareBuffer(geometry.bytes, storage)}};
+    } else {
+        RayTracePipeline<>::AccelerationStructure mesh, tlas;
+        const RayTracePipeline<>::AccelerationStructure::TriangleRange range{
+            .vertexStride = sizeof(float3), .vertexCount = 3u, .indexCount = 3u};
+        gpu << mesh.build(HardwareBuffer(vertices, storage), HardwareBuffer(triangles, storage), range);
+        const std::array instances{RayTracePipeline<>::Instance{mesh}};
+        gpu << tlas.build(instances);
+        gpu.commit().wait();
+        accel = Accel{tlas};
+    }
+    const auto output = HardwareBuffer::deviceLocal(count, sizeof(uint), storage);
+    const HardwareBuffer readback(count, sizeof(uint), storage);
+    const Buffer<uint> destination{output};
     Kernel kernel = [&accel](BufferVar<uint> out) {
         Uint i = dispatch_id();
         Float x = cast<float>(i % 128u) / 512.f - 0.125f + cast<float>(i % 2u) * 4.f;
@@ -341,30 +363,35 @@ void benchmark_rays(Device &device, Stream &stream, const Options &options,
         $if(hit->is_miss()) { out.write(i, 0u); }
         $else { out.write(i, 1u); }
     };
-    kernel.function()->configure(make_uint3(count / block_size, 1u, 1u), make_uint3(block_size, 1u, 1u));
-    auto shader = device.compile(kernel, "backend-performance-rays");
-    auto samples = measure(stream, options, options.iterations(4u, 16u), 1u, count, [&] {
-        stream << shader(output).dispatch(count);
-    });
-    std::vector<uint> host(count);
-    stream << output.download(host.data());
-    finish(stream);
-    for (uint i = 0; i < count; ++i)
-        require(host[i] == (i % 2u == 0u ? 1u : 0u), "ray hit/miss output");
-    report(backend, codegen, "trace_closest_1triangle_half_hit", "us_per_dispatch", samples);
-    report(backend, codegen, "trace_closest_1triangle_half_hit", "Mray_per_s", samples, double(count));
+    configure(kernel, count);
+    const auto shader = compile_kernel(kernel, caps, "backend-performance-rays");
+    const auto &variant = shader.variant();
+    auto run = [&](const auto &pipeline) {
+        const auto ray_args = [&](uint) { return shader.encode(count, destination); };
+        auto samples = measure(gpu, options, options.iterations(4u, 16u), 1u, count, pipeline, ray_args);
+        std::vector<uint> host(count);
+        gpu << output.copyTo(readback);
+        gpu.commit().wait();
+        require(readback.copyToData(host), "ray result readback");
+        for (uint i = 0; i < count; ++i)
+            require(host[i] == (i % 2u == 0u ? 1u : 0u), "ray hit/miss output");
+        report(backend, codegen, "trace_closest_1triangle_half_hit", "us_per_dispatch", samples);
+        report(backend, codegen, "trace_closest_1triangle_half_hit", "Mray_per_s", samples, double(count));
 
-    auto batch = measure_phases(stream, options, options.iterations(2u, 4u),
-                                batch_size, count, [&] {
-        for (uint i = 0; i < batch_size; ++i)
-            stream << shader(output).dispatch(count);
-    });
-    stream << output.download(host.data());
-    finish(stream);
-    for (uint i = 0; i < count; ++i)
-        require(host[i] == (i % 2u == 0u ? 1u : 0u), "batched ray hit/miss output");
-    report_phases(backend, codegen, "trace_closest_1triangle_half_hit_batch64", batch);
-    report(backend, codegen, "trace_closest_1triangle_half_hit_batch64", "Mray_per_s", batch.total, double(count));
+        auto batch = measure_phases(gpu, options, options.iterations(2u, 4u),
+                                    batch_size, count, pipeline, ray_args);
+        gpu << output.copyTo(readback);
+        gpu.commit().wait();
+        require(readback.copyToData(host), "ray result readback");
+        for (uint i = 0; i < count; ++i)
+            require(host[i] == (i % 2u == 0u ? 1u : 0u), "batched ray hit/miss output");
+        report_phases(backend, codegen, "trace_closest_1triangle_half_hit_batch64", batch);
+        report(backend, codegen, "trace_closest_1triangle_half_hit_batch64", "Mray_per_s", batch.total, double(count));
+    };
+    if (shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline)
+        run(RayTracePipeline<>(variant.rays));
+    else
+        run(ComputePipeline<>(variant.compute));
 }
 
 }// namespace
@@ -387,16 +414,14 @@ int main(int argc, char *argv[]) {
     require(!raytracing_only || options.raytracing, "--no-raytracing and --raytracing-only are mutually exclusive");
     const char *backend = test_backend_name();
     constexpr const char *codegen = "ast";
-    auto &context = RHIContext::instance();
-    auto device = context.create_device();
-    if (options.raytracing && !device.supports_raytracing()) {
+    const auto trace = trace_capabilities(ComputePipeline<>::capabilities());
+    if (options.raytracing && !trace.ray_query && !trace.ray_tracing_pipeline && !trace.software) {
         require(!options.ci || raytracing_only, "--ci requires ray tracing unless --no-raytracing was explicitly selected");
         std::cerr << "SKIPPED raytracing benchmark: device does not support ray tracing" << std::endl;
         if (raytracing_only) return 77;
         options.raytracing = false;
     }
-    if (options.raytracing) device.init_rtx();
-    auto stream = device.create_stream();
+    HardwareExecutor gpu;
     log_flush();
     std::ostringstream metadata;
     metadata << "PERF_METADATA,timer=steady_clock,boundary=enqueue_submit_completion,compile_and_upload=excluded"
@@ -407,10 +432,10 @@ int main(int argc, char *argv[]) {
     write_record(metadata.str());
     write_record("PERF_HEADER,backend,codegen,workload,unit,median,p95,rounds,iterations,batch,elements\n");
     if (!raytracing_only) {
-        benchmark_launch(device, stream, options, backend, codegen);
-        benchmark_buffers(device, stream, options, backend, codegen);
+        benchmark_launch(gpu, options, backend, codegen);
+        benchmark_buffers(gpu, options, backend, codegen);
     }
-    if (options.raytracing) benchmark_rays(device, stream, options, backend, codegen);
+    if (options.raytracing) benchmark_rays(gpu, options, backend, codegen);
     std::ostringstream verified;
     verified << "PERF_VERIFIED," << backend << ',' << codegen << '\n';
     write_record(verified.str());

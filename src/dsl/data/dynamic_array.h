@@ -372,7 +372,7 @@ DynamicArray<float> EnableTextureSample<T, Dim>::sample(uint channel_num, const 
                                                               OC_EXPR(u),
                                                               OC_EXPR(v)},
                                                              {channel_num});
-    texture->expression()->mark(Usage::READ);
+    texture->expression()->mark(Usage::SAMPLED);
     return eval_dynamic_array(DynamicArray<float>(channel_num, expr));
 }
 
@@ -390,7 +390,7 @@ DynamicArray<float> EnableTextureSample<T, Dim>::sample(uint channel_num, const 
                                                               OC_EXPR(v),
                                                               OC_EXPR(w)},
                                                              {channel_num});
-    texture->expression()->mark(Usage::READ);
+    texture->expression()->mark(Usage::SAMPLED);
     return eval_dynamic_array(DynamicArray<float>(channel_num, expr));
 }
 

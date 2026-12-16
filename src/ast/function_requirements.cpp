@@ -37,10 +37,18 @@ private:
                 default: break;
             }
         }
-        f.for_each_header([&](string_view header) {
-            record(result_.has_native_source, ocarina::format("custom header '{}'", header));
-        });
         f.body()->accept(*this);
+        // Function::call propagates headers to its callers for linking. Attribute
+        // restrictions to the reachable functions that introduced the headers.
+        f.for_each_header([&](string_view header) {
+            bool inherited = false;
+            f.for_each_custom_func([&](const Function *callee) {
+                if (inherited || !result_.reachable_functions.contains(callee)) return;
+                callee->for_each_header([&](string_view included) { inherited |= included == header; });
+            });
+            if (!inherited)
+                record(result_.has_native_source, ocarina::format("custom header '{}'", header));
+        });
         current_ = caller;
     }
 

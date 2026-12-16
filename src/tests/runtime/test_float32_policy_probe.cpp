@@ -1,6 +1,4 @@
 #include "tests/backend_test.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
 
 #include <bit>
 #include <cmath>
@@ -26,13 +24,13 @@ float half_reference(float value) {
     return std::copysign(float(rounded * quantum), value);
 }
 
-bool float32_subnormal(Device &device) {
+bool float32_subnormal() {
     const array<uint, 10> patterns{0x00000001u, 0x80000001u, 0x007fffffu, 0x807fffffu,
                                   0x00800000u, 0x80800000u, 0u, 0x80000000u, 0x3f800000u, 0xbf800000u};
     vector<float4> input;
     for (uint bits : patterns) input.push_back(make_float4(std::bit_cast<float>(bits), 2.f, 0.5f, 0.f));
-    auto source = device.create_buffer<float4>(input.size());
-    auto output = device.create_buffer<uint4>(input.size() * 2u);
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(static_cast<uint32_t>(input.size() * 2u), sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> in, BufferVar<uint4> out) {
         Uint i = dispatch_id();
         Float4 v = in.read(i);
@@ -40,11 +38,16 @@ bool float32_subnormal(Device &device) {
         out.write(i * 2u + 1u, make_uint4(cast<uint>(v.x < v.w), cast<uint>(v.x == v.w),
                                              as<uint>(v.x), cast<uint>(ocarina::isinf(v.x))));
     };
-    auto shader = device.compile(kernel, "policy-float32-subnormal");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "policy-float32-subnormal");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<uint4> actual(input.size() * 2u);
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, output).dispatch(uint(input.size()))
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     constexpr const char *operations[]{"mul2", "mul_half", "add_zero", "div2"};
     for (uint i = 0u; i < input.size(); ++i) {
         const double x = input[i].x;
@@ -78,7 +81,7 @@ bool check_double_reference(float actual, double expected, const char *operation
     return passed;
 }
 
-bool hyperbolic_stability(Device &device) {
+bool hyperbolic_stability() {
     vector<float2> input{
         make_float2(1e-8f, 1e-8f), make_float2(-1e-8f, -1e-8f),
         make_float2(1e-4f, 1e-4f), make_float2(-1e-4f, -1e-4f),
@@ -92,9 +95,9 @@ bool hyperbolic_stability(Device &device) {
         make_float2(1e19f, 1.f), make_float2(-1e19f, -1.f),
         make_float2(std::numeric_limits<float>::max(), 0x1.fffffep-1f),
         make_float2(-std::numeric_limits<float>::max(), -0x1.fffffep-1f)};
-    auto source = device.create_buffer<float2>(input.size());
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
     static constexpr uint rows = 9u;
-    auto output = device.create_buffer<float4>(input.size() * rows);
+    HardwareBuffer output(static_cast<uint32_t>(input.size() * rows), sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float2> in, BufferVar<float4> out) {
         Uint i = dispatch_id();
         Float2 v = in.read(i);
@@ -118,11 +121,16 @@ bool hyperbolic_stability(Device &device) {
         out.write(i * rows + 7u, make_float4(matrix_tanh[0u], matrix_tanh[1u]));
         out.write(i * rows + 8u, make_float4(matrix_atanh[0u], matrix_atanh[1u]));
     };
-    auto shader = device.compile(kernel, "policy-hyperbolic-stability");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "policy-hyperbolic-stability");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<float4> actual(input.size() * rows);
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, output).dispatch(uint(input.size()))
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     bool passed = true;
     for (uint i = 0u; i < input.size(); ++i) {
         // The argument expression is evaluated in float on the GPU too; round
@@ -149,13 +157,13 @@ bool hyperbolic_stability(Device &device) {
     return passed;
 }
 
-bool half_intermediate(Device &device) {
+bool half_intermediate() {
     vector<float4> input{
         make_float4(-6.6796875f, -0.024627685546875f, 207.375f, 0.f),
         make_float4(6.6796875f, 0.024627685546875f, -207.375f, 0.f),
         make_float4(3.f, 1.f, 5.f, 0.f)};
-    auto source = device.create_buffer<float4>(input.size());
-    auto output = device.create_buffer<float4>(input.size());
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(static_cast<uint32_t>(input.size()), sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> in, BufferVar<float4> out) {
         Uint i = dispatch_id();
         Float4 v = in.read(i);
@@ -165,11 +173,16 @@ bool half_intermediate(Device &device) {
         Half final_rounding = cast<half>((cast<float>(x) - cast<float>(a)) / (cast<float>(b) - cast<float>(a)));
         out.write(i, make_float4(cast<float>(builtin_result), cast<float>(explicit_result), cast<float>(final_rounding), 0.f));
     };
-    auto shader = device.compile(kernel, "policy-half-intermediate");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "policy-half-intermediate");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<float4> actual(input.size());
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, output).dispatch(uint(input.size()))
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     bool passed = true;
     constexpr const char *operations[]{"inverse_lerp_half", "explicit_half_steps", "float_steps_final_half"};
     for (uint i = 0u; i < input.size(); ++i) {
@@ -190,7 +203,7 @@ bool half_intermediate(Device &device) {
 }
 
 template<uint Dimension>
-bool half_inverse_dimension(Device &device) {
+bool half_inverse_dimension() {
     // Diagonally dominant matrices, uploaded as columns. CPU reference
     // starts from the same rounded binary16 inputs, then uses double elimination.
     vector<float4> input;
@@ -232,8 +245,8 @@ bool half_inverse_dimension(Device &device) {
         }
     }
     constexpr uint matrix_count = Dimension == 3u ? 27u : Dimension == 2u ? 25u : 24u;
-    auto source = device.create_buffer<float4>(input.size());
-    auto output = device.create_buffer<float4>(input.size());
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(static_cast<uint32_t>(input.size()), sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> in, BufferVar<float4> out) {
         Uint base = dispatch_id() * Dimension;
         Float4 c0 = in.read(base), c1 = in.read(base + 1u);
@@ -253,11 +266,16 @@ bool half_inverse_dimension(Device &device) {
             for (uint c = 0u; c < Dimension; ++c) out.write(base + c, make_float4(result[c]));
         }
     };
-    auto shader = device.compile(kernel, "policy-half-inverse");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "policy-half-inverse");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<float4> actual(input.size());
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, output).dispatch(matrix_count)
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(matrix_count, source, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     bool passed = true;
     for (uint matrix_index = 0u; matrix_index < matrix_count; ++matrix_index) {
         double augmented[Dimension][Dimension * 2u]{};
@@ -297,10 +315,10 @@ bool half_inverse_dimension(Device &device) {
     return passed;
 }
 
-bool half_inverse(Device &device) {
-    bool passed = half_inverse_dimension<2u>(device);
-    passed &= half_inverse_dimension<3u>(device);
-    passed &= half_inverse_dimension<4u>(device);
+bool half_inverse() {
+    bool passed = half_inverse_dimension<2u>();
+    passed &= half_inverse_dimension<3u>();
+    passed &= half_inverse_dimension<4u>();
     return passed;
 }
 
@@ -313,7 +331,7 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
     const std::string_view name = argv[2];
-    bool (*probe)(Device &) = name == "float32-subnormal" ? float32_subnormal
+    bool (*probe)() = name == "float32-subnormal" ? float32_subnormal
         : name == "hyperbolic-stability" ? hyperbolic_stability : name == "half-intermediate" ? half_intermediate
         : name == "half-inverse" ? half_inverse : nullptr;
     if (!probe) {
@@ -322,8 +340,7 @@ int main(int argc, char **argv) {
     }
     const char *backend = test_backend_name();
     std::cout << "case=" << name << " backend=" << backend << std::endl;
-    auto device = RHIContext::instance().create_device();
-    const bool passed = probe(device);
+    const bool passed = probe();
     if (name != "float32-subnormal") std::cout << "case=" << name << " result=" << (passed ? "PASS" : "FAIL") << std::endl;
     return passed ? EXIT_SUCCESS : EXIT_FAILURE;
 }

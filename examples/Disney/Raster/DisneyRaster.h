@@ -3,11 +3,9 @@
 #include "../../ExampleBase.h"
 #include "../../RasterExamples/RasterExampleSupport.h"
 
-#include "rhi/resources/buffer.h"
-#include "rhi/resources/texture.h"
-
 #include <ktm/ktm.h>
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -30,12 +28,13 @@ private:
     static constexpr uint32_t indices_per_instance = 2u * slices * stacks * 3u;
 
     raster_example::Host host_;
-    ocarina::RasterPipeline pipeline_;
-    ocarina::Buffer<ocarina::float4> vertex_buffer_;
-    ocarina::Buffer<uint32_t> index_buffer_;
-    ocarina::Buffer<ocarina::float4> material_buffer_;
-    ocarina::Texture2D radiance_atlas_;
-    ocarina::Texture2D irradiance_atlas_;
+    ocarina::RasterProgram program_;
+    std::array<::RasterPipeline<>, 2> pipelines_;
+    HardwareBuffer vertex_buffer_;
+    HardwareBuffer index_buffer_;
+    HardwareBuffer material_buffer_;
+    HardwareImage radiance_atlas_;
+    HardwareImage irradiance_atlas_;
     // Host-known material feature for the clearcoat branch-pruning `$if`.
     std::vector<uint8_t> material_clearcoat_;
 
@@ -46,9 +45,6 @@ private:
     ocarina::float4x4 view_projection_value_{};
     ocarina::float4 cam_pos_value_{};
     ocarina::float4 light_dir_value_{};
-    // Updated before each draw; the fragment kernel's branch-pruning detector
-    // reads it to select the clearcoat variant.
+    // Evaluate this host condition once for each pipeline during setup.
     bool host_clearcoat_{false};
-
-    uint32_t index_count_{0};
 };

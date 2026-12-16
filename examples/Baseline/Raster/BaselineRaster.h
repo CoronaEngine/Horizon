@@ -3,9 +3,6 @@
 #include "../../ExampleBase.h"
 #include "../../RasterExamples/RasterExampleSupport.h"
 
-#include "rhi/resources/buffer.h"
-#include "rhi/resources/texture.h"
-
 #include <ktm/ktm.h>
 
 #include <cstdint>
@@ -21,14 +18,13 @@ public:
 
 private:
     raster_example::Host host_;
-    ocarina::RasterPipeline pipeline_;
-    ocarina::Buffer<ocarina::float4> position_buffer_;
-    ocarina::Buffer<uint32_t> index_buffer_;
-    ocarina::Texture2D albedo_texture_;
-    ocarina::Float4 tint_;
+    ocarina::RasterProgram program_;
+    ::RasterPipeline<> pipeline_;
+    HardwareBuffer position_buffer_;
+    HardwareBuffer index_buffer_;
+    HardwareImage albedo_texture_;
 
     std::vector<ktm::fvec3> positions_;
-    std::vector<ktm::fvec3> normals_;
     std::vector<ktm::fvec2> texcoords_;
     std::vector<uint32_t> indices_;
     std::vector<ocarina::float4> frame_vertices_;

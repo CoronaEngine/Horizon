@@ -1,6 +1,4 @@
 #include "tests/backend_test.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
 
 #include <bit>
 #include <cmath>
@@ -54,7 +52,7 @@ void check_float(float actual, float expected, const char *operation, uint row, 
                   << " expected_bits=" << std::bit_cast<uint>(expected) << std::endl;
 }
 
-void test_float_special_values(Device &device) {
+void test_float_special_values() {
     const float nan = std::bit_cast<float>(0x7fc12345u);
     const float infinity = std::numeric_limits<float>::infinity();
     vector<float4> input{
@@ -67,8 +65,8 @@ void test_float_special_values(Device &device) {
         make_float4(-infinity, 2.f, -2.f, nan),
         make_float4(-1.75f, 0.625f, 1.75f, -0.625f)};
     static constexpr uint rows = 14u;
-    auto source = device.create_buffer<float4>(input.size());
-    auto destination = device.create_buffer<float4>(input.size() * rows);
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer destination(static_cast<uint32_t>(input.size() * rows), sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> in, BufferVar<float4> out) {
         Uint i = dispatch_id();
         Float4 v = in.read(i);
@@ -96,11 +94,16 @@ void test_float_special_values(Device &device) {
         out.write(i * rows + 12u, make_float4(max(half_values, make_half4(0.25f))));
         out.write(i * rows + 13u, make_float4(clamp(half_values, make_half4(0.f), make_half4(1.f))));
     };
-    auto shader = device.compile(kernel, "compute-math-special-values");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-math-special-values");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<float4> actual(input.size() * rows);
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, destination).dispatch(uint(input.size()))
-           << destination.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, destination); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!destination.copyToData(actual)) throw std::runtime_error("Failed to read destination");
     for (uint i = 0u; i < input.size(); ++i) {
         const float4 v = input[i];
         float x = v.x, y = v.y;
@@ -138,7 +141,7 @@ void test_float_special_values(Device &device) {
     }
 }
 
-void test_finite_math_and_conversions(Device &device) {
+void test_finite_math_and_conversions() {
     vector<float4> input{
         make_float4(-7.875f, 0.125f, 4097.f, 4097.f),
         make_float4(7.875f, 0.75f, 1.0009765625f, 1.0009765625f),
@@ -147,9 +150,9 @@ void test_finite_math_and_conversions(Device &device) {
         make_float4(-0.f, 4.f, 0.000000059604644775390625f, 1.f),
         make_float4(0.f, 8.f, 65504.f, 0.5f)};
     static constexpr uint rows = 5u;
-    auto source = device.create_buffer<float4>(input.size());
-    auto destination = device.create_buffer<float4>(input.size() * rows);
-    auto integers = device.create_buffer<uint4>(input.size());
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer destination(static_cast<uint32_t>(input.size() * rows), sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer integers(static_cast<uint32_t>(input.size()), sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> in, BufferVar<float4> out, BufferVar<uint4> bits) {
         Uint i = dispatch_id();
         Float4 v = in.read(i);
@@ -166,12 +169,18 @@ void test_finite_math_and_conversions(Device &device) {
         bits.write(i, make_uint4(as<uint>(cast<int>(x)), cast<uint>(positive * 1024.f),
                                  as<uint>(cast<float>(cast<int>(x))), as<uint>(v.x)));
     };
-    auto shader = device.compile(kernel, "compute-math-finite-conversions");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-math-finite-conversions");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<float4> actual(input.size() * rows);
     vector<uint4> converted(input.size());
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, destination, integers).dispatch(uint(input.size()))
-           << destination.download(actual.data()) << integers.download(converted.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, destination, integers); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!destination.copyToData(actual)) throw std::runtime_error("Failed to read destination");
+    if (!integers.copyToData(converted)) throw std::runtime_error("Failed to read integers");
     for (uint i = 0u; i < input.size(); ++i) {
         const auto v = input[i];
         const float x = v.x, p = v.y;
@@ -202,7 +211,7 @@ void test_finite_math_and_conversions(Device &device) {
 }
 
 template<typename T>
-void test_integer_float_casts(Device &device, const char *name) {
+void test_integer_float_casts(const char *name) {
     // Exercise zero from negative fractions and both signs of floating zero.
     // Native FP32 casts may preserve the sign in an optimized round trip.
     vector<float4> input{make_float4(-0.75f, -0.5f, -0.25f, -0.f),
@@ -211,8 +220,8 @@ void test_integer_float_casts(Device &device, const char *name) {
     if constexpr (!std::is_signed_v<T>) input[0] = make_float4(0.f, -0.f, 0.25f, 0.75f);
     static constexpr bool scalar_half_cast = concepts::static_convertible<half, T>;
     static constexpr uint rows = scalar_half_cast ? 4u : 3u;
-    auto source = device.create_buffer<float4>(input.size());
-    auto destination = device.create_buffer<uint4>(input.size() * rows);
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer destination(static_cast<uint32_t>(input.size() * rows), sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> in, BufferVar<uint4> out) {
         Uint i = dispatch_id();
         Float4 value = in.read(i);
@@ -229,11 +238,16 @@ void test_integer_float_casts(Device &device, const char *name) {
             out.write(i * rows + 3u, as<uint4>(half_scalar));
         }
     };
-    auto shader = device.compile(kernel, string("integer-float-casts-") + name);
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), string("integer-float-casts-") + name);
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<uint4> actual(input.size() * rows);
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, destination).dispatch(uint(input.size()))
-           << destination.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, destination); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!destination.copyToData(actual)) throw std::runtime_error("Failed to read destination");
     for (uint i = 0u; i < input.size(); ++i)
         for (uint row = 0u; row < rows; ++row)
             for (uint component = 0u; component < 4u; ++component) {
@@ -244,15 +258,15 @@ void test_integer_float_casts(Device &device, const char *name) {
             }
 }
 
-void test_integer_bits(Device &device) {
+void test_integer_bits() {
     vector<uint4> input{
         make_uint4(0xffffffffu, 0x80000001u, 0u, std::bit_cast<uint>(-17)),
         make_uint4(0x80000000u, 0x7fffffffu, 1u, std::bit_cast<uint>(17)),
         make_uint4(0x12345678u, 0x9abcdef0u, 7u, std::bit_cast<uint>(-12345)),
         make_uint4(1u, 0xffffffffu, 31u, std::bit_cast<uint>(12345))};
     static constexpr uint rows = 10u;
-    auto source = device.create_buffer<uint4>(input.size());
-    auto destination = device.create_buffer<uint4>(input.size() * rows);
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer destination(static_cast<uint32_t>(input.size() * rows), sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<uint4> in, BufferVar<uint4> out) {
         Uint i = dispatch_id();
         Uint4 v = in.read(i);
@@ -287,11 +301,16 @@ void test_integer_bits(Device &device) {
         auto vector_remainders = vector_numerators % -7;
         out.write(i * rows + 9u, as<uint4>(vector_remainders[1u]));
     };
-    auto shader = device.compile(kernel, "compute-math-integer-bits");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-math-integer-bits");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<uint4> actual(input.size() * rows);
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, destination).dispatch(uint(input.size()))
-           << destination.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, destination); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!destination.copyToData(actual)) throw std::runtime_error("Failed to read destination");
     for (uint i = 0u; i < input.size(); ++i) {
         auto v = input[i];
         const uint a = v.x, b = v.y, shift = v.z;
@@ -319,7 +338,7 @@ void test_integer_bits(Device &device) {
     }
 }
 
-void test_half_conversion_boundaries(Device &device) {
+void test_half_conversion_boundaries() {
     const float infinity = std::numeric_limits<float>::infinity();
     const float nan = std::bit_cast<float>(0x7fc12345u);
     vector<float4> input{
@@ -330,8 +349,8 @@ void test_half_conversion_boundaries(Device &device) {
         make_float4(0x1p-24f, -0x1p-24f, 0x1p-25f, -0x1p-25f),
         make_float4(0x1.8p-24f, -0x1.8p-24f, 0x1.ffcp-15f, -0x1.ffcp-15f)};
     static constexpr uint rows = 6u;
-    auto source = device.create_buffer<float4>(input.size());
-    auto destination = device.create_buffer<float4>(input.size() * rows);
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer destination(static_cast<uint32_t>(input.size() * rows), sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> in, BufferVar<float4> out) {
         Uint i = dispatch_id();
         Float4 v = in.read(i);
@@ -351,11 +370,16 @@ void test_half_conversion_boundaries(Device &device) {
         auto matrix_value = make_half2x2(v.x, v.y, v.z, v.w);
         out.write(i * rows + 5u, make_float4(make_float2(matrix_value[0u]), make_float2(matrix_value[1u])));
     };
-    auto shader = device.compile(kernel, "compute-math-half-boundaries");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-math-half-boundaries");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<float4> actual(input.size() * rows);
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, destination).dispatch(uint(input.size()))
-           << destination.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, destination); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!destination.copyToData(actual)) throw std::runtime_error("Failed to read destination");
     for (uint i = 0u; i < input.size(); ++i) {
         for (uint row = 0u; row < rows; ++row) {
             for (uint c = 0u; c < 4u; ++c) {
@@ -371,9 +395,9 @@ void test_half_conversion_boundaries(Device &device) {
     }
 }
 
-void test_half_conversion_exhaustive(Device &device) {
+void test_half_conversion_exhaustive() {
     static constexpr uint count = 65536u, rows = 4u;
-    auto output = device.create_buffer<uint4>(count * rows);
+    HardwareBuffer output(count * rows, sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<uint4> out) {
         Uint i = dispatch_id();
         Half2 pair = as<half2>(i | ((i ^ 0x8000u) << 16u));
@@ -395,10 +419,16 @@ void test_half_conversion_exhaustive(Device &device) {
         out.write(i * rows + 3u, make_uint4(as<uint>(encoded_pair), as<uint>(make_half2(encoded_triple.y, encoded_triple.z)),
                                             as<uint>(encoded_low), as<uint>(encoded_high)));
     };
-    auto shader = device.compile(kernel, "compute-math-half-exhaustive");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-math-half-exhaustive");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<uint4> actual(count * rows);
-    auto stream = device.create_stream();
-    stream << shader(output).dispatch(count) << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(count, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     auto decoded_bits = [](uint bits) {
         const uint exponent = (bits >> 10u) & 31u, mantissa = bits & 1023u;
         if (exponent == 31u) return ((bits & 0x8000u) << 16u) | 0x7f800000u | (mantissa << 13u);
@@ -426,7 +456,7 @@ void test_half_conversion_exhaustive(Device &device) {
     }
 }
 
-void test_half_conversion_midpoints(Device &device) {
+void test_half_conversion_midpoints() {
     constexpr uint count = 0x7bffu;
     vector<float4> input(count);
     vector<uint2> expected(count);
@@ -442,32 +472,37 @@ void test_half_conversion_midpoints(Device &device) {
         const uint tie = i + (i & 1u);
         expected[i] = make_uint2(tie | (i << 16u), (i + 1u) | ((tie | 0x8000u) << 16u));
     }
-    auto source = device.create_buffer<float4>(count);
-    auto output = device.create_buffer<uint2>(count);
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(count, sizeof(uint2), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> in, BufferVar<uint2> out) {
         Half4 converted = make_half4(in.read(dispatch_id()));
         Half2 low = make_half2(converted.x, converted.y);
         Half2 high = make_half2(converted.z, converted.w);
         out.write(dispatch_id(), make_uint2(as<uint>(low), as<uint>(high)));
     };
-    auto shader = device.compile(kernel, "compute-math-half-midpoints");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-math-half-midpoints");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<uint2> actual(count);
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, output).dispatch(count)
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(count, source, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     for (uint i = 0u; i < count; ++i)
         for (uint c = 0u; c < 2u; ++c)
             check_uint(actual[i][c], expected[i][c], "half midpoint rounding", i, c);
 }
 
-void test_half_array_arithmetic(Device &device) {
+void test_half_array_arithmetic() {
     vector<float4> input{
         make_float4(1.f, 0x1p-11f, -1.f, -0x1p-11f),
         make_float4(4096.f, 1.f, 4096.f, 3.f),
         make_float4(0x1p-14f, -0x1p-24f, -0x1p-14f, 0x1p-24f),
         make_float4(65504.f, 16.f, -65504.f, -16.f)};
-    auto source = device.create_buffer<float4>(input.size());
-    auto output = device.create_buffer<float2>(input.size());
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(static_cast<uint32_t>(input.size()), sizeof(float2), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> in, BufferVar<float2> out) {
         Uint i = dispatch_id();
         Float4 v = in.read(i);
@@ -477,11 +512,16 @@ void test_half_array_arithmetic(Device &device) {
         auto sum = lhs + rhs;
         out.write(i, make_float2(cast<float>(sum[0u]), cast<float>(sum[1u])));
     };
-    auto shader = device.compile(kernel, "compute-math-half-array-arithmetic");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-math-half-array-arithmetic");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<float2> actual(input.size());
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, output).dispatch(uint(input.size()))
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     for (uint i = 0u; i < input.size(); ++i) {
         for (uint c = 0u; c < 2u; ++c) {
             const float expected = half_roundtrip_reference(half_roundtrip_reference(input[i][2u * c]) +
@@ -491,14 +531,14 @@ void test_half_array_arithmetic(Device &device) {
     }
 }
 
-void test_half_bit_copies(Device &device) {
+void test_half_bit_copies() {
     // Pair the 16-bit patterns to exercise the public half2/uint bit-cast API,
     // including signaling/quiet NaNs whose payload must survive plain copies.
     vector<uint> input{0x7c017e55u, 0xfc01fe55u, 0x80000000u, 0x00018001u, 0x7c00fc00u, 0x3c00bc00u};
-    auto source = device.create_buffer<uint>(input.size());
-    auto halves = device.create_buffer<half2>(input.size());
-    auto output = device.create_buffer<uint4>(input.size());
-    auto matrix_output = device.create_buffer<uint>(input.size());
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer halves(static_cast<uint32_t>(input.size()), sizeof(half2), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(static_cast<uint32_t>(input.size()), sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer matrix_output(static_cast<uint32_t>(input.size()), sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<uint> in, BufferVar<half2> stored, BufferVar<uint4> out, BufferVar<uint> matrix_out) {
         Callable identity = [](Half2 value) { return value; };
         Uint i = dispatch_id();
@@ -513,12 +553,18 @@ void test_half_bit_copies(Device &device) {
         auto matrix_copy = make_half2x2(matrix_value);
         matrix_out.write(i, as<uint>(matrix_copy[1u]));
     };
-    auto shader = device.compile(kernel, "compute-math-half-bit-copies");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-math-half-bit-copies");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<uint4> actual(input.size());
     vector<uint> actual_matrix(input.size());
-    auto stream = device.create_stream();
-    stream << source.upload(input.data()) << shader(source, halves, output, matrix_output).dispatch(uint(input.size()))
-           << output.download(actual.data()) << matrix_output.download(actual_matrix.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(uint(input.size()), source, halves, output, matrix_output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
+    if (!matrix_output.copyToData(actual_matrix)) throw std::runtime_error("Failed to read matrix_output");
     for (uint i = 0u; i < input.size(); ++i) {
         for (uint c = 0u; c < 4u; ++c) check_uint(actual[i][c], input[i], "half bit copies", i, c);
         check_uint(actual_matrix[i], input[i], "half matrix bit copy", i, 0u);
@@ -530,9 +576,9 @@ int callable_reference(int value) {
     return value * 3 + 5;
 }
 
-void test_control_flow(Device &device) {
+void test_control_flow() {
     constexpr uint count = 67u;
-    auto output = device.create_buffer<uint4>(count);
+    HardwareBuffer output(count, sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<uint4> out) {
         Callable transform = [](Int value) {
             $if(value < 0) { $return(-value + 11); }
@@ -570,10 +616,16 @@ void test_control_flow(Device &device) {
         $for (Uint j = 0u; j < 5u; ++j) { checksum += local[(j + id) % 5u]; }
         out.write(id, make_uint4(as<uint>(first + 2 * second), as<uint>(total), as<uint>(selected + while_sum), as<uint>(checksum)));
     };
-    auto shader = device.compile(kernel, "compute-math-control-flow");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-math-control-flow");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     vector<uint4> actual(count);
-    auto stream = device.create_stream();
-    stream << shader(output).dispatch(count) << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(count, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     for (uint id = 0u; id < count; ++id) {
         const int value = int(id) - 33;
         int total = 0;
@@ -594,19 +646,18 @@ void test_control_flow(Device &device) {
 }// namespace
 
 int main() {
-    auto device = create_test_device();
-    test_integer_bits(device);
-    test_control_flow(device);
-    test_finite_math_and_conversions(device);
-    test_integer_float_casts<int>(device, "int-float");
-    test_integer_float_casts<uint>(device, "uint-float");
-    test_integer_float_casts<ulong>(device, "ulong-float");
-    test_half_conversion_boundaries(device);
-    test_half_conversion_exhaustive(device);
-    test_half_conversion_midpoints(device);
-    test_half_array_arithmetic(device);
-    test_half_bit_copies(device);
-    test_float_special_values(device);
+    test_integer_bits();
+    test_control_flow();
+    test_finite_math_and_conversions();
+    test_integer_float_casts<int>("int-float");
+    test_integer_float_casts<uint>("uint-float");
+    test_integer_float_casts<ulong>("ulong-float");
+    test_half_conversion_boundaries();
+    test_half_conversion_exhaustive();
+    test_half_conversion_midpoints();
+    test_half_array_arithmetic();
+    test_half_bit_copies();
+    test_float_special_values();
     if (failures != 0u) {
         std::cerr << "compute math parity: " << failures << " mismatches" << std::endl;
         return EXIT_FAILURE;

@@ -52,7 +52,7 @@ DrawStressRaster::DrawStressRaster(void *native_window)
     index_count_ = static_cast<uint32_t>(indices.size());
 
     // Left-handed camera at (0, 0, -35) looking at the origin, as in the Slang
-    // and EDSL versions, including their Vulkan Y flip.
+    // and EDSL versions, including their clip-space Y flip.
     const ktm::fmat4x4 view = ktm::look_at_lh(ktm::fvec3(0.f, 0.f, -35.f), ktm::fvec3(0.f), ktm::fvec3(0.f, 1.f, 0.f));
     const ktm::fmat4x4 projection = raster_example::perspective_lh(
         60.f, static_cast<float>(raster_example::width) / static_cast<float>(raster_example::height), 0.1f, 100.f);
@@ -65,21 +65,23 @@ DrawStressRaster::DrawStressRaster(void *native_window)
 
     matrices_.resize(static_cast<size_t>(draw_count), ocarina::make_float4x4(1.f));
 
-    vertex_buffer_ = host_.device.create_buffer<ocarina::float4>(vertices.size(), "drawstress_vertices");
-    index_buffer_ = host_.device.create_buffer<uint32_t>(indices.size(), "drawstress_indices");
-    matrix_buffer_ = host_.device.create_buffer<ocarina::float4x4>(matrices_.size(), "drawstress_matrices");
-    host_.stream << vertex_buffer_.upload(vertices.data())
-                 << index_buffer_.upload(indices.data()) << ocarina::commit();
+    matrix_buffer_ = HardwareBuffer::deviceLocal(draw_count, sizeof(ocarina::float4x4), HardwareBuffer::Usage::StorageBuffer);
+    host_.gpu << vertex_buffer_.createDeviceLocal(HardwareBuffer::Usage::VertexBuffer, vertices.data(),
+                                                  vertices.size(), sizeof(ocarina::float4))
+              << index_buffer_.createDeviceLocal(HardwareBuffer::Usage::IndexBuffer, indices.data(),
+                                                 indices.size(), sizeof(uint32_t));
+    host_.gpu.commit().wait();
 
     ocarina::Kernel vertex = [&](ocarina::Float3 corner, ocarina::Uint cube) -> ocarina::Float3 {
-        const ocarina::Float4x4 mvp = matrix_buffer_.read(cube, false);
+        const ocarina::Float4x4 mvp = ocarina::Buffer<ocarina::float4x4>{matrix_buffer_}.read(cube, false);
         ocarina::position() = mvp * ocarina::make_float4(corner, 1.f);
         return ocarina::make_float3((corner.x + 1.f) * 0.5f, (1.f - corner.y) * 0.5f, (1.f - corner.z) * 0.5f);
     };
     ocarina::Kernel fragment = [](ocarina::Float3 color) {
         ocarina::target() = ocarina::make_float4(color, 1.f);
     };
-    pipeline_ = host_.device.compile_raster(vertex, fragment, {}, "drawstress_raster");
+    program_ = ocarina::compile_raster(vertex, fragment, ComputePipeline<>::capabilities(), "drawstress_raster");
+    pipeline_ = ::RasterPipeline<>(program_.variant(), {.blend = ::RasterPipeline<>::Blend::Opaque});
 }
 
 void DrawStressRaster::run(float seconds) {
@@ -117,10 +119,10 @@ void DrawStressRaster::run(float seconds) {
         }
     }
 
-    const ocarina::Texture2D &target = host_.swapchain.begin_frame(host_.stream);
-    host_.stream << matrix_buffer_.upload(matrices_.data())
-                 << pipeline_.draw(target, host_.depth, vertex_buffer_, index_buffer_, index_count_,
-                                   true, true, ocarina::make_float4(0.19f, 0.19f, 0.19f, 1.f))
-                 << ocarina::commit();
+    const auto args = program_.parameters();
+    host_.gpu << HardwareBuffer(matrices_, HardwareBuffer::Usage::StorageBuffer).copyTo(matrix_buffer_)
+              << pipeline_.drawIndexed({host_.color, host_.depth, vertex_buffer_, index_buffer_, index_count_,
+                                        true, true, {0.19f, 0.19f, 0.19f, 1.f}},
+                                       args.push, args.bindings, args.uniform);
     raster_example::finish_frame(host_);
 }

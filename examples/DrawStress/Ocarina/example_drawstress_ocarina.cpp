@@ -2,22 +2,21 @@
 
 #include "dsl/dsl.h"
 #include "math/ktm_bridge.h"
-#include "rhi/context.h"
+#include "dsl/arguments/software_scene.h"
 
 #include <ktm/ktm.h>
 #include <array>
 #include <cstdint>
 
 DrawStressOcarina::DrawStressOcarina(void* native_window)
-    : ExampleBase(native_window), display(native_window),
-      device(ocarina::RHIContext::instance().create_device()), stream(device.create_stream())
+    : ExampleBase(native_window), display(native_window)
 {
-    device.init_rtx();
-
+    const auto caps = ComputePipeline<>::capabilities();
+    constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
     using ocarina::Float3, ocarina::make_float3;
-    using ocarina::cast, ocarina::commit, ocarina::synchronize;
+    using ocarina::cast;
 
-    const std::array<ocarina::uint3, 12> triangles = {{
+    const std::array<ocarina::Triangle, 12> triangles = {{
         {0, 1, 2}, {1, 3, 2},
         {4, 6, 5}, {5, 6, 7},
         {0, 2, 4}, {4, 2, 6},
@@ -28,18 +27,30 @@ DrawStressOcarina::DrawStressOcarina(void* native_window)
     std::array<ocarina::float3, 8> corners;
     for (uint32_t i = 0; i < corners.size(); ++i)
         corners[i] = make_float3((i & 1) ? 1.f : -1.f, (i & 2) ? -1.f : 1.f, (i & 4) ? -1.f : 1.f);
-    vertices = device.create_buffer<ocarina::float3>(corners.size());
-    indices = device.create_buffer<ocarina::uint3>(triangles.size());
-    stream << vertices.upload(corners.data()) << indices.upload(triangles.data()) << synchronize() << commit();
+    HardwareBuffer vertex_buffer, index_buffer;
+    gpu << vertex_buffer.createDeviceLocal(storage, corners.data(), corners.size(), sizeof(ocarina::float3))
+        << index_buffer.createDeviceLocal(storage, triangles.data(), triangles.size(), sizeof(ocarina::Triangle));
+    const ocarina::Buffer<ocarina::float3> vertices{vertex_buffer};
+    const ocarina::Buffer<ocarina::Triangle> indices{index_buffer};
+    if (ocarina::trace_capabilities(caps).software) {
+        software_mesh[0] = ocarina::build_software_mesh(corners, triangles);
+        const auto &bytes = software_mesh[0].bytes;
+        gpu << mesh_buffer[0].createDeviceLocal(storage, bytes.data(), bytes.size(), 1);
+        software_instances.resize(dim * dim * dim);
+    } else {
+        using Trace = RayTracePipeline<>;
+        Trace::AccelerationStructure mesh;
+        const Trace::AccelerationStructure::TriangleRange range{0, 0, sizeof(ocarina::float3),
+            uint32_t(corners.size()), uint32_t(triangles.size() * 3)};
+        gpu << mesh.build(vertex_buffer, index_buffer, range);
+        instances.resize(dim * dim * dim);
+        for (uint32_t i = 0; i < instances.size(); ++i) {
+            instances[i].geometry = mesh;
+            instances[i].id = i;
+        }
+    }
 
-    auto cube = device.create_mesh(vertices, indices);
-    stream << cube.build_bvh() << synchronize() << commit();
-    grid = device.create_accel(ocarina::FAST_UPDATE);
-    grid.add_instance(ocarina::move(cube), ocarina::make_float4x4(1.f));
-    for (int i = 1; i < dim * dim * dim; ++i)
-        grid.add_instance(0u, ocarina::make_float4x4(1.f));
-
-    ocarina::Kernel trace = [&](ocarina::BufferVar<uint32_t> output) {
+    ocarina::Kernel trace = [&](ocarina::Var<ocarina::Accel> grid, ocarina::BufferVar<uint32_t> output) {
         ocarina::Uint2 xy = ocarina::dispatch_idx().xy();
         ocarina::Uint2 extent = ocarina::dispatch_dim().xy();
         auto pixel = xy.y * extent.x + xy.x;
@@ -52,17 +63,21 @@ DrawStressOcarina::DrawStressOcarina(void* native_window)
         auto hit = grid.trace_closest(ray);
         Float3 color = make_float3(.19f);
         $if (hit->is_hit()) {
-            ocarina::Uint3 tri = indices.read(hit->prim_id);
-            Float3 local = hit->triangle_lerp(vertices.read(tri.x), vertices.read(tri.y), vertices.read(tri.z));
+            auto tri = indices.read(hit->prim_id);
+            Float3 local = hit->triangle_lerp(vertices.read(tri.i), vertices.read(tri.j), vertices.read(tri.k));
             color = local * make_float3(.5f, -.5f, -.5f) + .5f;
         };
         Float3 bytes = ocarina::clamp(color, 0.f, 1.f) * 255.f + .5f;
         output.write(pixel, cast<uint32_t>(bytes.x) | (cast<uint32_t>(bytes.y) << 8u) |
                             (cast<uint32_t>(bytes.z) << 16u) | 0xff000000u);
     };
-    shader = device.compile(trace, "drawstress_ocarina");
-    pixels.resize(width * height);
-    output_buffer = device.create_buffer<uint32_t>(pixels.size());
+    shader = ocarina::compile_kernel(trace, caps, "drawstress_ocarina");
+    const auto &variant = shader.variant();
+    if (shader.execution_mode() == ocarina::ShaderExecutionMode::RayTracingPipeline)
+        pipeline.emplace<RayTracePipeline<>>(variant.rays);
+    else
+        pipeline.emplace<ComputePipeline<>>(variant.compute);
+    gpu.commit();
 }
 
 void DrawStressOcarina::run(float seconds)
@@ -77,15 +92,31 @@ void DrawStressOcarina::run(float seconds)
                 const ktm::fvec3 centre{.6f * (x - .5f * dim), .6f * (y - .5f * dim), -15.f + .6f * z};
                 const auto transform = ktm::translate3d(centre) * rotate_z * rotate_y
                                      * ktm::rotate3d_x(seconds + x * .21f) * scale;
-                grid.set_transform(instance, ocarina::bridge::from_ktm(transform));
+                if (instances.empty()) software_instances[instance].transform = ocarina::bridge::from_ktm(transform);
+                else instances[instance].transform = transform;
             }
         }
     }
-    stream << grid.update_bvh();
+    ocarina::Accel grid;
+    if (instances.empty()) {
+        const auto data = ocarina::build_software_scene(software_mesh, software_instances);
+        HardwareBuffer scene_buffer;
+        gpu << scene_buffer.createDeviceLocal(HardwareBuffer::Usage::StorageBuffer, data.bytes.data(), data.bytes.size(), 1);
+        grid = ocarina::Accel{data, scene_buffer, mesh_buffer};
+    } else {
+        if (built) gpu << tlas.update(instances, tlas);
+        else gpu << tlas.build(instances, true);
+        built = true;
+        grid = ocarina::Accel{tlas};
+    }
     const auto eye = ocarina::make_float3(0.f, 0.f, -35.f);
     shader.set(eye_uniform, eye);
-    stream << shader(output_buffer).dispatch(width, height)
-           << output_buffer.download_sync(pixels.data()) << ocarina::commit();
-    executor << frame.copyFrom(pixels.data()) << display(frame);
-    executor.commit();
+    const auto args = shader.encode(ocarina::make_uint2(width, height), grid, output_buffer);
+    std::visit([&](const auto &active) {
+        for (const auto &part : args.parts)
+            gpu << active.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                   args.arguments, args.address_offset, args.pointers);
+    }, pipeline);
+    gpu << output_buffer.copyTo(frame) << display(frame);
+    gpu.commit();
 }

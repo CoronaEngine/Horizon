@@ -3,10 +3,7 @@
 #include <iostream>
 
 #include "core/type_system/precision_policy.h"
-#include "dsl/dsl.h"
 #include "math/real.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
 
 using namespace ocarina;
 
@@ -82,13 +79,10 @@ namespace {
                        param.extra);
 }
 
-template<bool Raytracing, PrecisionPolicy precision>
-[[nodiscard]] bool test_shader_parameter_policy_impl(Device &device) {
+[[nodiscard]] bool test_shader_parameter_policy(PrecisionPolicy precision) {
     StoragePrecisionPolicy policy = make_policy(precision);
-    string mode = Raytracing ? "raygen" : "compute";
     string suffix = precision_suffix(precision);
-    Buffer<float4> output = device.create_buffer<float4>(1u,
-                                                         "test_shader_parameter_policy_output_" + mode + "_" + suffix);
+    HardwareBuffer output(1u, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     vector<float4> host_output(1u, make_float4(0.f));
     real bias{3.28125f};
     ShaderParamRecord param = make_param_record(7.125f);
@@ -110,45 +104,33 @@ template<bool Raytracing, PrecisionPolicy precision>
             output_buffer.write(0u, value);
         };
     };
-    kernel.function()->set_raytracing(Raytracing);
-    auto shader = device.compile(kernel, "test_shader_parameter_policy_" + mode + "_" + suffix);
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_shader_parameter_policy_" + suffix);
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
 
     set_global_storage_policy(previous_policy);
+    // The compiled ABI must survive subsequent edits to the source function.
+    kernel.function()->set_storage_policy(make_policy(precision == PrecisionPolicy::force_f16
+                                                         ? PrecisionPolicy::force_f32
+                                                         : PrecisionPolicy::force_f16));
 
-    Stream stream = device.create_stream();
-    stream << shader(bias, param, output).dispatch(1u)
-           << output.download(host_output.data())
-           << synchronize()
-           << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, bias, param, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(host_output)) throw std::runtime_error("Failed to read output");
 
     CHECK(equal_float4(host_output[0], expected_output(bias, param), precision_epsilon(precision)));
     return true;
 }
 
-template<bool Raytracing>
-[[nodiscard]] bool test_shader_parameter_policy(Device &device, PrecisionPolicy precision) {
-    switch (precision) {
-        case PrecisionPolicy::force_f16:
-            return test_shader_parameter_policy_impl<Raytracing, PrecisionPolicy::force_f16>(device);
-        case PrecisionPolicy::force_f32:
-            return test_shader_parameter_policy_impl<Raytracing, PrecisionPolicy::force_f32>(device);
-    }
-    return false;
-}
-
 }// namespace
 
-int main(int argc, char *argv[]) {
-    fs::path path(argv[0]);
-    RHIContext &context = RHIContext::instance();
-    Device device = create_test_device();
-    device.init_rtx();
-
+int main() {
     bool passed = true;
-    passed = test_shader_parameter_policy<false>(device, PrecisionPolicy::force_f16) && passed;
-    passed = test_shader_parameter_policy<false>(device, PrecisionPolicy::force_f32) && passed;
-    passed = test_shader_parameter_policy<true>(device, PrecisionPolicy::force_f16) && passed;
-    passed = test_shader_parameter_policy<true>(device, PrecisionPolicy::force_f32) && passed;
+    passed = test_shader_parameter_policy(PrecisionPolicy::force_f16) && passed;
+    passed = test_shader_parameter_policy(PrecisionPolicy::force_f32) && passed;
     if (!passed) {
         return 1;
     }

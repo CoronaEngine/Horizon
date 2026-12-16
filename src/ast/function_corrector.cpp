@@ -186,12 +186,12 @@ void correct_usage(const CallExpr *expr) noexcept {
         Usage act_arg_usage = act_arg->usage();
 
         Usage combined = bit_or(formal_arg_usage, act_arg_usage);
-        if (act_arg->type()->is_resource()) {
+        // A texture formal describes the views the callable itself requires.
+        // A write elsewhere in the caller must not affect other calls to the same reader.
+        if (act_arg->type()->is_resource() && !act_arg->type()->is_texture()) {
             formal_arg_usage = combined;
-            act_arg->mark(combined);
-        } else {
-            act_arg->mark(combined);
         }
+        act_arg->mark(combined);
     }
 }
 

@@ -1,15 +1,18 @@
-#include "tests/backend_test.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
+#include <Horizon.h>
+#include "dsl/compiler/compute.h"
+#include "texture_formats.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <type_traits>
 
 using namespace ocarina;
 
 namespace {
+
+constexpr auto storage_buffer = HardwareBuffer::Usage::StorageBuffer;
 
 void require(bool condition, const char *message) {
     if (!condition) {
@@ -31,15 +34,10 @@ auto component(const Pixel &pixel, uint channel) {
 }
 
 template<uint Dimension>
-auto make_texture(Device &device, uint3 extent, PixelStorage storage) {
-    if constexpr (Dimension == 2u)
-        return device.create_texture2d(make_uint2(extent.x, extent.y), storage);
-    else
-        return device.create_texture3d(extent, storage);
-}
+using TextureArg = std::conditional_t<Dimension == 2u, Texture2D, Texture3D>;
 
 template<typename Pixel, uint Dimension>
-void test_surface_read_write(Device &device) {
+void test_surface_read_write() {
     std::cout << "surface read/write " << Dimension << "D format=" << uint(PixelStorageImpl<Pixel>::storage) << std::endl;
     constexpr uint channels = type_dimension_v<Pixel>;
     constexpr bool normalized = std::is_same_v<type_element_t<Pixel>, uchar>;
@@ -58,13 +56,15 @@ void test_surface_read_write(Device &device) {
                 for (uint channel = 0; channel < channels; ++channel)
                     component(pixels[index], channel) = type_element_t<Pixel>(11u + index * 7u + channel);
             }
-    auto source = make_texture<Dimension>(device, extent, PixelStorageImpl<Pixel>::storage);
-    auto target = make_texture<Dimension>(device, extent, PixelStorageImpl<Pixel>::storage);
-    auto positions = device.create_buffer<uint3>(coordinates.size());
-    auto result = device.create_buffer<Value>(coordinates.size());
+    constexpr auto storage = PixelStorageImpl<Pixel>::storage;
+    const auto info = test::texture_info(extent, Dimension, storage);
+    HardwareImage source(info), target(info);
+    TextureArg<Dimension> input{source, storage}, output{target, storage};
+    HardwareBuffer positions(coordinates, storage_buffer);
+    HardwareBuffer result(count, sizeof(Value), storage_buffer);
     // The final row includes the maximum valid coordinate in every dimension.
     constexpr uint boundary_count = extent.x;
-    auto boundary_result = device.create_buffer<Value>(boundary_count);
+    HardwareBuffer boundary_result(boundary_count, sizeof(Value), storage_buffer);
     using TextureVar = std::conditional_t<Dimension == 2u, Texture2DVar, Texture3DVar>;
     Kernel kernel = [](TextureVar input, TextureVar output, BufferVar<uint3> positions, BufferVar<Value> values) {
         Uint i = dispatch_id();
@@ -79,17 +79,28 @@ void test_surface_read_write(Device &device) {
             output.write(value, p.x, p.y, p.z);
         }
     };
-    auto shader = device.compile(kernel, "texture-parity-surface-read-write");
-    auto stream = device.create_stream();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "texture-parity-surface-read-write");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    HardwareExecutor gpu;
     vector<Value> actual(coordinates.size());
     vector<Value> boundary_actual(boundary_count);
-    stream << source.upload(pixels.data()) << target.upload(cleared.data())
-           << positions.upload(coordinates.data())
-           << shader(source, target, positions, result).dispatch(uint(coordinates.size()))
-           << result.download(actual.data())
-           << shader(source, target, positions.view(count - boundary_count, boundary_count), boundary_result).dispatch(boundary_count)
-           << boundary_result.download(boundary_actual.data()) << target.download(downloaded.data())
-           << synchronize() << commit();
+    gpu << source.copyFrom(pixels.data()) << target.copyFrom(cleared.data());
+    const auto args = shader.encode(count, input, output, positions, result);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    const auto boundary_args = shader.encode(boundary_count, input, output,
+                                             Buffer<uint3>{positions, count - boundary_count, boundary_count}, boundary_result);
+    for (const auto &part : boundary_args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, boundary_args.bindings, boundary_args.uniform,
+                                 boundary_args.arguments, boundary_args.address_offset, boundary_args.pointers);
+    HardwareBuffer readback(target.transferByteSize(), storage_buffer);
+    gpu << target.copyTo(readback);
+    gpu.commit().wait();
+    if (!result.copyToData(actual) ||
+        !boundary_result.copyToData(boundary_actual) ||
+        !readback.copyToData(downloaded))
+        throw std::runtime_error("Texture test readback failed");
     for (uint i = 0; i < coordinates.size(); ++i)
         for (uint channel = 0; channel < channels; ++channel) {
             double expected = double(component(pixels[i], channel));
@@ -138,7 +149,7 @@ float reference_sample(const vector<Pixel> &pixels, uint3 extent, float3 uv, uin
 }
 
 template<typename Pixel, uint Dimension>
-void test_sampling_and_bindless_updates(Device &device) {
+void test_sampling_and_bindless_updates() {
     std::cout << "mirror sampling " << Dimension << "D format=" << uint(PixelStorageImpl<Pixel>::storage) << std::endl;
     constexpr uint channels = type_dimension_v<Pixel>;
     constexpr uint3 extent = make_uint3(4u, 2u, Dimension == 2u ? 1u : 2u);
@@ -162,13 +173,15 @@ void test_sampling_and_bindless_updates(Device &device) {
     for (uint i = 0; i < axes.size(); ++i)
         coordinates.push_back(make_float3(axes[i], axes[(i * 3u + 2u) % axes.size()],
                                           Dimension == 2u ? 0.5f : axes[(i * 5u + 1u) % axes.size()]));
-    auto first = make_texture<Dimension>(device, extent, PixelStorageImpl<Pixel>::storage);
-    auto second = make_texture<Dimension>(device, extent, PixelStorageImpl<Pixel>::storage);
-    auto bindless = device.create_bindless_array();
+    constexpr auto storage = PixelStorageImpl<Pixel>::storage;
+    const auto info = test::texture_info(extent, Dimension, storage);
+    HardwareImage first_image(info), second_image(info);
+    TextureArg<Dimension> first{first_image, storage}, second{second_image, storage};
+    BindlessArray bindless;
     require(bindless.emplace(first) == 0u && bindless.emplace(second) == 1u,
             "texture slots must append in order");
-    auto positions = device.create_buffer<float3>(coordinates.size());
-    auto result = device.create_buffer<float4>(coordinates.size() * 2u);
+    HardwareBuffer positions(coordinates, storage_buffer);
+    HardwareBuffer result(uint(coordinates.size()) * 2u, sizeof(float4), storage_buffer);
     using TextureVar = std::conditional_t<Dimension == 2u, Texture2DVar, Texture3DVar>;
     Kernel kernel = [&bindless](TextureVar direct, BufferVar<float3> positions, BufferVar<float4> out) {
         Uint i = dispatch_id();
@@ -193,21 +206,27 @@ void test_sampling_and_bindless_updates(Device &device) {
         out.write(i * 2u, direct_value);
         out.write(i * 2u + 1u, bindless_value);
     };
-    auto shader = device.compile(kernel, "texture-parity-mirror-linear-bindless");
-    auto stream = device.create_stream();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "texture-parity-mirror-linear-bindless");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    HardwareExecutor gpu;
     vector<float4> actual(coordinates.size() * 2u);
-    stream << first.upload(a.data()) << second.upload(b.data()) << positions.upload(coordinates.data());
+    gpu << first_image.copyFrom(a.data()) << second_image.copyFrom(b.data());
     for (uint phase = 0; phase < 3u; ++phase) {
         if (phase == 1u) {
             if constexpr (Dimension == 2u) bindless.set_texture2d(0u, second);
             else bindless.set_texture3d(0u, second);
         } else if (phase == 2u) {
-            if constexpr (Dimension == 2u) bindless->remove_texture2d(0u);
-            else bindless->remove_texture3d(0u);
+            if constexpr (Dimension == 2u) bindless.remove_texture2d(0u);
+            else bindless.remove_texture3d(0u);
             require(bindless.emplace(first) == 1u, "removed texture slots must compact before append");
         }
-        stream << bindless.upload_handles() << shader(first, positions, result).dispatch(uint(coordinates.size()))
-               << result.download(actual.data()) << synchronize() << commit();
+        const auto args = shader.encode(uint(coordinates.size()), first, positions, result);
+        for (const auto &part : args.parts)
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
+        gpu.commit().wait();
+        if (!result.copyToData(actual))
+            throw std::runtime_error("Texture test readback failed");
         for (uint i = 0; i < coordinates.size(); ++i)
             for (uint channel = 0; channel < channels; ++channel) {
                 bool use_a = phase == 0u ? i % 2u == 0u : phase == 2u && i % 2u != 0u;
@@ -222,29 +241,28 @@ void test_sampling_and_bindless_updates(Device &device) {
 }
 
 template<uint Dimension>
-void test_dimension(Device &device) {
-    test_surface_read_write<uchar, Dimension>(device);
-    test_surface_read_write<uchar2, Dimension>(device);
-    test_surface_read_write<uchar4, Dimension>(device);
-    test_surface_read_write<float, Dimension>(device);
-    test_surface_read_write<float2, Dimension>(device);
-    test_surface_read_write<float4, Dimension>(device);
-    test_surface_read_write<uint, Dimension>(device);
-    test_surface_read_write<uint2, Dimension>(device);
-    test_surface_read_write<uint4, Dimension>(device);
-    test_sampling_and_bindless_updates<uchar, Dimension>(device);
-    test_sampling_and_bindless_updates<uchar2, Dimension>(device);
-    test_sampling_and_bindless_updates<uchar4, Dimension>(device);
-    test_sampling_and_bindless_updates<float, Dimension>(device);
-    test_sampling_and_bindless_updates<float2, Dimension>(device);
-    test_sampling_and_bindless_updates<float4, Dimension>(device);
+void test_dimension() {
+    test_surface_read_write<uchar, Dimension>();
+    test_surface_read_write<uchar2, Dimension>();
+    test_surface_read_write<uchar4, Dimension>();
+    test_surface_read_write<float, Dimension>();
+    test_surface_read_write<float2, Dimension>();
+    test_surface_read_write<float4, Dimension>();
+    test_surface_read_write<uint, Dimension>();
+    test_surface_read_write<uint2, Dimension>();
+    test_surface_read_write<uint4, Dimension>();
+    test_sampling_and_bindless_updates<uchar, Dimension>();
+    test_sampling_and_bindless_updates<uchar2, Dimension>();
+    test_sampling_and_bindless_updates<uchar4, Dimension>();
+    test_sampling_and_bindless_updates<float, Dimension>();
+    test_sampling_and_bindless_updates<float2, Dimension>();
+    test_sampling_and_bindless_updates<float4, Dimension>();
 }
 
 }
 
 int main() {
-    auto device = create_test_device();
-    test_dimension<2u>(device);
-    test_dimension<3u>(device);
+    test_dimension<2u>();
+    test_dimension<3u>();
     std::cout << "extended texture parity checks passed" << std::endl;
 }

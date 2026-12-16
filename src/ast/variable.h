@@ -16,7 +16,12 @@ enum struct Usage : uint32_t {
     NONE = 0u,
     READ = 1 << 0,
     WRITE = 1 << 1,
-    READ_WRITE = READ | WRITE
+    READ_WRITE = READ | WRITE,
+    // Keep the read/write bits when combining texture operations across calls.
+    SAMPLED = READ | (1 << 2),
+    READ_TEXEL = READ | (1 << 3),
+    WRITE_UINT = WRITE | (1 << 4),
+    WRITE_UINT2 = WRITE | (1 << 5)
 };
 
 // The storage/role of a variable in the shader interface.  Tag describes the
@@ -31,8 +36,12 @@ enum struct VarClass : uint8_t {
     OUTPUT,
 };
 
+[[nodiscard]] inline bool has_usage(Usage usage, Usage required) {
+    return (to_underlying(usage) & to_underlying(required)) == to_underlying(required);
+}
+
 [[nodiscard]] inline bool is_write(Usage usage) {
-    return (to_underlying(usage) & to_underlying(Usage::WRITE)) == to_underlying(Usage::WRITE);
+    return has_usage(usage, Usage::WRITE);
 }
 
 class Function;

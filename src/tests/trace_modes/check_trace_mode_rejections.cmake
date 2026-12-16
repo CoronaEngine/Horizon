@@ -1,4 +1,4 @@
-set(incompatible "RayTracingPipeline incompatible with Vulkan shader 'trace-local-rejection': callable 'trace-local-restriction': ")
+set(incompatible "RayTracingPipeline incompatible with shader 'trace-local-rejection': callable 'trace-local-restriction': ")
 if(REASON STREQUAL "workgroup")
     set(diagnostic "${incompatible}synchronize_block")
 elseif(REASON STREQUAL "warp")
@@ -10,9 +10,9 @@ elseif(REASON STREQUAL "limit-axis")
 elseif(REASON STREQUAL "limit-product")
     set(diagnostic "Ray dispatch [0-9]+ x [0-9]+ x [0-9]+ exceeds maxRayDispatchInvocationCount [0-9]+")
 elseif(REASON STREQUAL "unavailable-query")
-    set(diagnostic "RayQuery unavailable for Vulkan shader 'trace-local-rejection'")
+    set(diagnostic "RayQuery unavailable for shader 'trace-local-rejection'")
 elseif(REASON STREQUAL "unavailable-pipeline")
-    set(diagnostic "RayTracingPipeline unavailable for Vulkan shader 'trace-local-rejection'")
+    set(diagnostic "RayTracingPipeline unavailable for shader 'trace-local-rejection'")
 else()
     message(FATAL_ERROR "Unexpected rejection case ${REASON}")
 endif()
@@ -37,7 +37,7 @@ if(attempt GREATER_EQUAL 0)
 endif()
 # Accept the raw diagnostic or an error-logger prefix on the same line.
 set(line "(^|\n)([^\n]*\\[ERROR\\][^\n]*\\] )?${diagnostic}(\n|$)")
-# OC_ERROR exits nonzero in Release. Its flushed diagnostic precedes the assertion abort in Debug.
+# Require the exception diagnostic and a nonzero exit, even for debug assertions.
 if((NOT "${result}" MATCHES "^-?[1-9][0-9]*$" AND NOT "${result}" STREQUAL "Subprocess aborted") OR
    attempt LESS 0 OR NOT after_banner MATCHES "${line}")
     message(FATAL_ERROR "${REASON} expected diagnostic ${diagnostic}, exit=${result}\n${log}")

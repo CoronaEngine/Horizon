@@ -1,6 +1,4 @@
-//
-// Created by GitHub Copilot on 2026/4/14.
-//
+#include "dsl/compiler/compute.h"
 
 #include <cstring>
 #include <iostream>
@@ -8,11 +6,18 @@
 
 #include "ast/function.h"
 #include "generator/ast_to_cpp_source.h"
-#include "rhi/resources/shader.h"
 
 using namespace ocarina;
 
 namespace {
+
+static_assert(!std::is_constructible_v<KernelProgram<void(uint64_t)>, std::shared_ptr<Function>,
+                                       const TargetCapabilities &, const string &, ShaderCompileOptions>);
+template<class T>
+concept ExposesEncoderState = requires(T &args) { args.push; } ||
+                              requires(T &args) { args.texture_locks; } ||
+                              requires(T &args) { args.allocate(1u, 4u); };
+static_assert(!ExposesEncoderState<DispatchArguments>);
 
 [[nodiscard]] bool check_impl(bool condition, const char *expr) {
     if (!condition) {
@@ -39,13 +44,8 @@ template<typename T>
     return lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z && lhs.w == rhs.w;
 }
 
-[[nodiscard]] bool equal_uint2(uint2 lhs, uint2 rhs) {
-    return lhs.x == rhs.x && lhs.y == rhs.y;
-}
-
 [[nodiscard]] bool test_exact_boundary() {
-    Function function(Function::Tag::KERNEL);
-    ShaderArgumentPack pack(&function);
+    ShaderArgumentPack pack(PrecisionPolicy::force_f32);
 
     for (uint index = 0u; index < 16u; ++index) {
         pack << make_float4(static_cast<float>(index),
@@ -54,23 +54,16 @@ template<typename T>
                             static_cast<float>(index) + 3.f);
     }
 
-    CHECK(pack.blocks().size() == 16u);
-    pack.move_argument_data();
-
     auto bytes = pack.argument_data();
-    size_t payload_size = structure_size(pack.blocks());
-    size_t expected_size = mem_offset(payload_size, alignof(uint3)) + sizeof(uint3);
-    CHECK(bytes.size() == expected_size);
+    CHECK(bytes.size() == 16u * sizeof(float4));
     CHECK(equal_float4(load_value<float4>(bytes, 0u), make_float4(0.f, 1.f, 2.f, 3.f)));
     CHECK(equal_float4(load_value<float4>(bytes, 15u * sizeof(float4)),
                        make_float4(15.f, 16.f, 17.f, 18.f)));
-    CHECK(pack.ptr().size() == pack.blocks().size());
     return true;
 }
 
 [[nodiscard]] bool test_dynamic_overflow_storage() {
-    Function function(Function::Tag::KERNEL);
-    ShaderArgumentPack pack(&function);
+    ShaderArgumentPack pack(PrecisionPolicy::force_f32);
 
     for (uint index = 0u; index < 17u; ++index) {
         pack << make_float4(static_cast<float>(index) + 0.25f,
@@ -79,17 +72,11 @@ template<typename T>
                             static_cast<float>(index) + 3.25f);
     }
 
-    CHECK(pack.blocks().size() == 17u);
-    pack.move_argument_data();
-
     auto bytes = pack.argument_data();
-    size_t payload_size = structure_size(pack.blocks());
-    size_t expected_size = mem_offset(payload_size, alignof(uint3)) + sizeof(uint3);
-    CHECK(bytes.size() == expected_size);
+    CHECK(bytes.size() == 17u * sizeof(float4));
     CHECK(equal_float4(load_value<float4>(bytes, 0u), make_float4(0.25f, 1.25f, 2.25f, 3.25f)));
     CHECK(equal_float4(load_value<float4>(bytes, 16u * sizeof(float4)),
                        make_float4(16.25f, 17.25f, 18.25f, 19.25f)));
-    CHECK(pack.ptr().size() == pack.blocks().size());
     return true;
 }
 

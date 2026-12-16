@@ -8,15 +8,15 @@ import tempfile
 
 
 WRAPPER = Path(__file__).with_name("check_trace_mode_rejections.cmake")
-INCOMPATIBLE = "RayTracingPipeline incompatible with Vulkan shader 'trace-local-rejection': callable 'trace-local-restriction': "
+INCOMPATIBLE = "RayTracingPipeline incompatible with shader 'trace-local-rejection': callable 'trace-local-restriction': "
 DIAGNOSTICS = {
     "workgroup": INCOMPATIBLE + "synchronize_block",
     "warp": INCOMPATIBLE + "warp operation",
     "unknown": INCOMPATIBLE + "custom header 'trace-mode-unknown.slang'",
     "limit-axis": "Ray dispatch dimension 129 exceeds axis 2 limit 128",
     "limit-product": "Ray dispatch 1024 x 1024 x 2 exceeds maxRayDispatchInvocationCount 1048576",
-    "unavailable-query": "RayQuery unavailable for Vulkan shader 'trace-local-rejection'",
-    "unavailable-pipeline": "RayTracingPipeline unavailable for Vulkan shader 'trace-local-rejection'",
+    "unavailable-query": "RayQuery unavailable for shader 'trace-local-rejection'",
+    "unavailable-pipeline": "RayTracingPipeline unavailable for shader 'trace-local-rejection'",
 }
 
 
@@ -51,7 +51,7 @@ def main(cmake):
             check(cmake, probe, reason, reason + " deliberate rejection", [banner(reason), message], True)
             check(cmake, probe, reason, reason + " startup stderr", [message, banner(reason)], False)
         check(cmake, probe, "unavailable-query", "diagnostic split across lines", [
-            banner("unavailable-query"), (2, "RayQuery"), (2, "unavailable for Vulkan shader 'trace-local-rejection'")], False)
+            banner("unavailable-query"), (2, "RayQuery"), (2, "unavailable for shader 'trace-local-rejection'")], False)
         check(cmake, probe, "warp", "unrelated diagnostic", [banner("warp"), (2, "shader contains warp operation")], False)
         check(cmake, probe, "limit-product", "success is not rejection", [
             banner("limit-product"), (1, DIAGNOSTICS["limit-product"])], False, exit_code=0)

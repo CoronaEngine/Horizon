@@ -463,13 +463,11 @@ void AstToCppSource::_emit_arguments(const Function &f) noexcept {
     for (const auto &var : f.captured_resources()) {
         _emit_argument(var.expression()->variable());
     }
-    if (f.is_kernel() && !f.is_raytracing()) {
+    if (f.is_kernel()) {
         Variable dispatch_dim = (const_cast<Function &>(f)).create_variable(Type::of<uint3>(), Variable::Tag::LOCAL, "d_dim");
         _emit_variable_define(dispatch_dim);
-    } else {
-        if (f.arguments().size() + f.captured_resources().size() > 0) {
-            current_scratch().pop_back();
-        }
+    } else if (!f.arguments().empty() || !f.captured_resources().empty()) {
+        current_scratch().pop_back();
     }
     current_scratch() << ")";
 }
@@ -501,9 +499,6 @@ void AstToCppSource::emit(const Function &func, const string &description) noexc
     func.for_each_custom_func([&](const Function *f) {
         emit(*f);
     });
-    if (func.is_raytracing_kernel()) {
-        _emit_raytracing_param(func);
-    }
     if (!has_generated(&func) && !description.empty()) {
         _emit_comment(description);
         _emit_newline();

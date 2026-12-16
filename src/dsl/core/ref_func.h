@@ -117,13 +117,12 @@ struct EnableSubscriptAccess {
     }
 };
 
-template<typename T>
+template<typename T, typename element_type>
 struct EnableReadAndWrite {
 
     [[nodiscard]] T *self() noexcept { return static_cast<T *>(this); }
     [[nodiscard]] const T *self() const noexcept { return static_cast<const T *>(this); }
 
-    using element_type = std::remove_cvref_t<decltype(std::declval<expr_value_t<T>>()[0])>;
     template<typename... Index>
     requires concepts::all_integral<expr_value_t<Index>...>
     auto read_multi(Index &&...index) const noexcept {
@@ -253,24 +252,6 @@ struct EnableByteLoadAndStore {
         return *ret;
     }
 
-    template<typename Elm = uint, typename Offset>
-    requires is_integral_expr_v<Offset>
-    [[nodiscard]] auto load2(Offset &&offset, bool check_boundary = true) const noexcept {
-        return load<2, Elm>(OC_FORWARD(offset), check_boundary);
-    }
-
-    template<typename Elm = uint, typename Offset>
-    requires is_integral_expr_v<Offset>
-    [[nodiscard]] auto load3(Offset &&offset, bool check_boundary = true) const noexcept {
-        return load<3, Elm>(OC_FORWARD(offset), check_boundary);
-    }
-
-    template<typename Elm = uint, typename Offset>
-    requires is_integral_expr_v<Offset>
-    [[nodiscard]] auto load4(Offset &&offset, bool check_boundary = true) const noexcept {
-        return load<4, Elm>(OC_FORWARD(offset), check_boundary);
-    }
-
     template<typename Elm, typename Offset>
     requires is_integral_expr_v<Offset>
     void store(Offset &&offset, const Elm &val, bool check_boundary = true) noexcept {
@@ -326,7 +307,7 @@ struct EnableTextureReadAndWrite {
         const CallExpr *expr = Function::current()->call_builtin(Type::of<Output>(), Read,
                                                                  {self()->expression(), OC_EXPR(x), OC_EXPR(y)},
                                                                  {Type::of<Output>()});
-        self()->expression()->mark(Usage::READ);
+        self()->expression()->mark(Usage::READ_TEXEL);
         return eval<Output>(expr);
     }
 
@@ -337,7 +318,7 @@ struct EnableTextureReadAndWrite {
         const CallExpr *expr = Function::current()->call_builtin(Type::of<Output>(), Read,
                                                                  {self()->expression(), OC_EXPR(x), OC_EXPR(y), OC_EXPR(z)},
                                                                  {Type::of<Output>()});
-        self()->expression()->mark(Usage::READ);
+        self()->expression()->mark(Usage::READ_TEXEL);
         return eval<Output>(expr);
     }
 
@@ -359,16 +340,27 @@ struct EnableTextureReadAndWrite {
         }(decay_swizzle(xyz));
     }
 
+private:
+    // Only unsigned one- and two-word stores can update part of a texel.
+    template<class Val>
+    static constexpr Usage write_usage() noexcept {
+        if constexpr (is_uint_element_expr_v<Val>) {
+            if constexpr (type_dimension_v<expr_value_t<Val>> == 1) return Usage::WRITE_UINT;
+            if constexpr (type_dimension_v<expr_value_t<Val>> == 2) return Usage::WRITE_UINT2;
+        }
+        return Usage::WRITE;
+    }
+
+public:
     template<typename X, typename Y, typename Val>
     requires(is_all_integral_expr_v<X, Y> &&
              (is_uchar_element_expr_v<Val> ||
               is_float_element_expr_v<Val> || is_uint_element_expr_v<Val>))
     void write(const Val &elm, const X &x, const Y &y) noexcept {
-        const T *texture = static_cast<const T *>(this);
         const CallExpr *expr = Function::current()->call_builtin(nullptr, Write,
                                                                  {self()->expression(),
                                                                   OC_EXPR(elm), OC_EXPR(x), OC_EXPR(y)});
-        self()->expression()->mark(Usage::WRITE);
+        self()->expression()->mark(write_usage<Val>());
         Function::current()->expr_statement(expr);
     }
 
@@ -381,7 +373,7 @@ struct EnableTextureReadAndWrite {
         const CallExpr *expr = Function::current()->call_builtin(nullptr, Write,
                                                                  {self()->expression(),
                                                                   OC_EXPR(elm), OC_EXPR(x), OC_EXPR(y), OC_EXPR(z)});
-        self()->expression()->mark(Usage::WRITE);
+        self()->expression()->mark(write_usage<Val>());
         Function::current()->expr_statement(expr);
     }
 
@@ -399,6 +391,34 @@ struct EnableTextureReadAndWrite {
         [&]<typename Arg>(const Arg &arg) {
             write(elm, arg.x, arg.y);
         }(decay_swizzle(xy));
+    }
+
+    // Native typed access. The texture descriptor must be uniform and
+    // callers must supply in-bounds coordinates and the matching numeric type.
+    template<typename Output, typename XY>
+    requires(Dim == 2 && is_general_integer_vector2_v<remove_device_t<XY>> &&
+             (is_float_element_expr_v<Output> || is_uint_element_expr_v<Output>))
+    [[nodiscard]] Var<Output> read_native(const XY &pixel) const noexcept {
+        const Expression *texture = self()->expression();
+        texture->mark(Usage::SAMPLED);
+        static_assert(std::is_same_v<Output, float> || std::is_same_v<Output, float2> ||
+                      std::is_same_v<Output, float4> || std::is_same_v<Output, uint> ||
+                      std::is_same_v<Output, uint2> || std::is_same_v<Output, uint4>,
+                      "Unsupported native texture access type");
+        return eval<Output>(Function::current()->call_builtin(
+            Type::of<Output>(), CallOp::TEX2D_READ_NATIVE, {texture, OC_EXPR(pixel)}));
+    }
+
+    // Store the entire texel through the actual float/uint image view.
+    template<typename XY, typename Value>
+    requires(Dim == 2 && is_general_integer_vector2_v<remove_device_t<XY>> &&
+             (is_float_element_expr_v<Value> || is_uint_element_expr_v<Value>))
+    void write_native(const XY &pixel, const Value &value) const noexcept {
+        const Expression *texture = self()->expression();
+        texture->mark(Usage::WRITE);
+        auto *function = Function::current();
+        function->expr_statement(function->call_builtin(nullptr, CallOp::TEX2D_WRITE_NATIVE,
+                                                         {texture, OC_EXPR(pixel), OC_EXPR(value)}));
     }
 };
 

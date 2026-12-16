@@ -201,6 +201,8 @@ void DeviceManager::createDevices(const CreateCallback &initInfo, const VkInstan
     deviceFeaturesUtils.rayTracingPipelineProperties.pNext = &deviceFeaturesUtils.accelerationStructureProperties;
     deviceFeaturesUtils.supportedProperties.pNext = &deviceFeaturesUtils.rayTracingPipelineProperties;
     deviceFeaturesUtils.accelerationStructureProperties.pNext = &deviceFeaturesUtils.multiviewProperties;
+    deviceFeaturesUtils.multiviewProperties.pNext = &deviceFeaturesUtils.subgroup;
+    deviceFeaturesUtils.subgroup.pNext = &deviceFeaturesUtils.floatControls;
 
     vkGetPhysicalDeviceProperties2(physicalDevice, &deviceFeaturesUtils.supportedProperties);
     printDeviceInfo(deviceFeaturesUtils.supportedProperties.properties);
@@ -263,23 +265,56 @@ void DeviceManager::createDevices(const CreateCallback &initInfo, const VkInstan
     createInfo.pEnabledFeatures = nullptr;
     void* enabledFeatures = deviceFeaturesUtils.featuresChain.getChainHead();
 
-    constexpr std::array rayExtensions{VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
-        VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
+#ifdef VK_KHR_shader_fma
+    VkPhysicalDeviceShaderFmaFeaturesKHR fmaFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR};
+    if (std::ranges::any_of(availableExtensions, [](const auto& extension) {
+            return strcmp(extension.extensionName, VK_KHR_SHADER_FMA_EXTENSION_NAME) == 0;
+        })) {
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fmaFeatures};
+        vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+        if (fmaFeatures.shaderFmaFloat32 && deviceFeaturesUtils.floatControls.shaderRoundingModeRTEFloat32) {
+            requiredExtensions.push_back(VK_KHR_SHADER_FMA_EXTENSION_NAME);
+            fmaFeatures.shaderFmaFloat16 = fmaFeatures.shaderFmaFloat64 = VK_FALSE;
+            fmaFeatures.pNext = enabledFeatures;
+            enabledFeatures = &fmaFeatures;
+            deviceFeaturesUtils.shaderFmaFloat32 = true;
+        }
+    }
+#endif
+
+    const auto supports = [&](const char* name) {
+        return std::ranges::any_of(availableExtensions, [&](const auto& ext) { return strcmp(name, ext.extensionName) == 0; });
+    };
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR ray{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     if (deviceFeaturesUtils.featuresChain.supportsBufferAddress() &&
-        std::ranges::all_of(rayExtensions, [&](const char* name) {
-            return std::ranges::any_of(availableExtensions, [&](const auto& ext) { return strcmp(name, ext.extensionName) == 0; });
-        })) {
-        accel.pNext = &ray;
+        supports(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && supports(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)) {
+        if (supports(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) accel.pNext = &ray;
+        if (supports(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+            rayQuery.pNext = accel.pNext;
+            accel.pNext = &rayQuery;
+        }
         VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &accel};
         vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
-        if (accel.accelerationStructure && ray.rayTracingPipeline) {
-            requiredExtensions.insert(requiredExtensions.end(), rayExtensions.begin(), rayExtensions.end());
-            ray = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, enabledFeatures, VK_TRUE};
-            accel = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &ray, VK_TRUE};
+        if (accel.accelerationStructure && (ray.rayTracingPipeline || rayQuery.rayQuery)) {
+            requiredExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+            requiredExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+            accel = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, enabledFeatures, VK_TRUE};
             enabledFeatures = &accel;
-            deviceFeaturesUtils.rayTrace = true;
+            deviceFeaturesUtils.accelerationStructure = true;
+            if (ray.rayTracingPipeline) {
+                requiredExtensions.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+                ray = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, enabledFeatures, VK_TRUE};
+                enabledFeatures = &ray;
+                deviceFeaturesUtils.rayTrace = true;
+            }
+            if (rayQuery.rayQuery) {
+                requiredExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+                rayQuery.pNext = enabledFeatures;
+                enabledFeatures = &rayQuery;
+                deviceFeaturesUtils.rayQuery = true;
+            }
         }
     }
 
@@ -325,12 +360,14 @@ void DeviceManager::createDevices(const CreateCallback &initInfo, const VkInstan
     createInfo.pNext = enabledFeatures;
 
     coronaHardwareCheck(vkCreateDevice(physicalDevice, &createInfo, nullptr, &logicalDevice));
-    if (deviceFeaturesUtils.rayTrace) {
+    if (deviceFeaturesUtils.accelerationStructure) {
         deviceFeaturesUtils.createAS = reinterpret_cast<PFN_vkCreateAccelerationStructureKHR>(vkGetDeviceProcAddr(logicalDevice, "vkCreateAccelerationStructureKHR"));
         deviceFeaturesUtils.destroyAS = reinterpret_cast<PFN_vkDestroyAccelerationStructureKHR>(vkGetDeviceProcAddr(logicalDevice, "vkDestroyAccelerationStructureKHR"));
         deviceFeaturesUtils.buildSizes = reinterpret_cast<PFN_vkGetAccelerationStructureBuildSizesKHR>(vkGetDeviceProcAddr(logicalDevice, "vkGetAccelerationStructureBuildSizesKHR"));
         deviceFeaturesUtils.addressAS = reinterpret_cast<PFN_vkGetAccelerationStructureDeviceAddressKHR>(vkGetDeviceProcAddr(logicalDevice, "vkGetAccelerationStructureDeviceAddressKHR"));
         deviceFeaturesUtils.buildAS = reinterpret_cast<PFN_vkCmdBuildAccelerationStructuresKHR>(vkGetDeviceProcAddr(logicalDevice, "vkCmdBuildAccelerationStructuresKHR"));
+    }
+    if (deviceFeaturesUtils.rayTrace) {
         deviceFeaturesUtils.createRayPipelines = reinterpret_cast<PFN_vkCreateRayTracingPipelinesKHR>(vkGetDeviceProcAddr(logicalDevice, "vkCreateRayTracingPipelinesKHR"));
         deviceFeaturesUtils.rayGroupHandles = reinterpret_cast<PFN_vkGetRayTracingShaderGroupHandlesKHR>(vkGetDeviceProcAddr(logicalDevice, "vkGetRayTracingShaderGroupHandlesKHR"));
         deviceFeaturesUtils.traceRays = reinterpret_cast<PFN_vkCmdTraceRaysKHR>(vkGetDeviceProcAddr(logicalDevice, "vkCmdTraceRaysKHR"));

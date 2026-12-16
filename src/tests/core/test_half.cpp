@@ -10,10 +10,7 @@
 #include <type_traits>
 
 #include "core/stl.h"
-#include "dsl/dsl.h"
 #include "math/basic_traits.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
 
 using namespace ocarina;
 
@@ -117,12 +114,9 @@ static_assert(std::is_same_v<decltype(float{} + half{}), float>);
 }
 
 [[nodiscard]] bool test_device_half() {
-        RHIContext &context = RHIContext::instance();
-        Device device = create_test_device();
-        device.init_rtx();
-        Stream stream = device.create_stream();
+        HardwareExecutor stream;
 
-        Buffer<float4> output = device.create_buffer<float4>(3u, "test_half_results");
+        HardwareBuffer output(3u, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
         vector<float4> host(3u, make_float4(0.f));
 
         Kernel kernel = [&](BufferVar<float4> result) {
@@ -144,11 +138,14 @@ static_assert(std::is_same_v<decltype(float{} + half{}), float>);
                                              half2float(float2half(Float(65504.f)))));
         };
 
-        auto shader = device.compile(kernel, "test_half_device");
-        stream << shader(output).dispatch(1u)
-                   << output.download(host.data())
-                   << synchronize()
-                   << commit();
+        auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_half_device");
+        const ComputePipeline<> shader_pipeline(shader.variant().compute);
+        for (const auto args = shader.encode(1u, output); const auto &part : args.parts) {
+            stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                               args.arguments, args.address_offset, args.pointers);
+        }
+        stream.commit().wait();
+        if (!output.copyToData(host)) throw std::runtime_error("Failed to read output");
 
         CHECK(close_enough(host[0].x, 2.f));
         CHECK(close_enough(host[0].y, 6.f));
@@ -176,10 +173,10 @@ static_assert(std::is_same_v<decltype(float{} + half{}), float>);
         static constexpr uint rows = 5u;
         vector<float4> inputs;
         for (float x : boundary_values) inputs.push_back(make_float4(x, 0x1p-24f, .5f, 0.f));
-        auto input = device.create_buffer<float4>(inputs.size(), "half_dynamic_input");
-        auto bits = device.create_buffer<uint4>(inputs.size() * rows, "half_dynamic_bits");
-        auto half_storage = device.create_byte_buffer(inputs.size() * sizeof(half), "half_dynamic_storage");
-        auto storage_bits = device.create_buffer<uint>(inputs.size(), "half_storage_bits");
+        HardwareBuffer input(inputs, HardwareBuffer::Usage::StorageBuffer);
+        HardwareBuffer bits(static_cast<uint32_t>(inputs.size() * rows), sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
+        HardwareBuffer half_storage(static_cast<uint32_t>(inputs.size() * sizeof(half)), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+        HardwareBuffer storage_bits(static_cast<uint32_t>(inputs.size()), sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
         Kernel convert = [](BufferVar<float4> in, BufferVar<uint4> out, ByteBufferVar stored) {
                 Uint i = dispatch_id();
                 Float4 values = in.read(i);
@@ -219,15 +216,23 @@ static_assert(std::is_same_v<decltype(float{} + half{}), float>);
                 Uint i = dispatch_id();
                 out.write(i, as<uint>(cast<float>(stored.load_as<half>(i * uint(sizeof(half))))));
         };
-        auto convert_shader = device.compile(convert, "test_half_dynamic_convert");
-        auto decode_shader = device.compile(decode, "test_half_dynamic_decode");
+        auto convert_shader = compile_kernel(convert, ComputePipeline<>::capabilities(), "test_half_dynamic_convert");
+        const ComputePipeline<> convert_shader_pipeline(convert_shader.variant().compute);
+        auto decode_shader = compile_kernel(decode, ComputePipeline<>::capabilities(), "test_half_dynamic_decode");
+        const ComputePipeline<> decode_shader_pipeline(decode_shader.variant().compute);
         vector<uint4> actual(inputs.size() * rows);
         vector<uint> stored_actual(inputs.size());
-        stream << input.upload(inputs.data())
-               << convert_shader(input, bits, half_storage).dispatch(uint(inputs.size()))
-               << decode_shader(half_storage, storage_bits).dispatch(uint(inputs.size()))
-               << bits.download(actual.data()) << storage_bits.download(stored_actual.data())
-               << synchronize() << commit();
+        for (const auto args = convert_shader.encode(uint(inputs.size()), input, bits, half_storage); const auto &part : args.parts) {
+            stream << convert_shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                                       args.arguments, args.address_offset, args.pointers);
+        }
+        for (const auto args = decode_shader.encode(uint(inputs.size()), half_storage, storage_bits); const auto &part : args.parts) {
+            stream << decode_shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                                      args.arguments, args.address_offset, args.pointers);
+        }
+        stream.commit().wait();
+        if (!bits.copyToData(actual)) throw std::runtime_error("Failed to read bits");
+        if (!storage_bits.copyToData(stored_actual)) throw std::runtime_error("Failed to read storage_bits");
         auto rounded = [](float value) { return half_to_float(float_to_half(value)); };
         auto check_bits = [](uint actual_bits, float expected, uint input_index, uint row, uint component) {
                 const bool passed = std::isnan(expected) ? std::isnan(bit_cast<float>(actual_bits))

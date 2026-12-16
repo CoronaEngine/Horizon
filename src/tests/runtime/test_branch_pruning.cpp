@@ -1,9 +1,9 @@
-#include "tests/backend_test.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
+#include "dsl/compiler/compute.h"
 
 #include <cstdlib>
 #include <iostream>
+#include <map>
+#include <utility>
 #include <vector>
 
 using namespace ocarina;
@@ -24,14 +24,18 @@ void check_value(uint actual, uint expected, const char *mode, uint id) {
 }// namespace
 
 int main() {
-    Device device = create_test_device();
+    HardwareExecutor gpu;
     constexpr uint count = 64u;
-    Buffer<uint> output = device.create_buffer<uint>(count, "branch_pruning_output");
-    Buffer<uint> output2 = device.create_buffer<uint>(count, "branch_pruning_output2");
-    // Captured resource read inside a host branch.
-    Buffer<uint> lookup = device.create_buffer<uint>(count, "branch_lookup");
+    constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
+    auto output = HardwareBuffer::deviceLocal(count, sizeof(uint), storage);
+    auto output2 = HardwareBuffer::deviceLocal(count, sizeof(uint), storage);
+    HardwareBuffer first_readback(count, sizeof(uint), storage);
+    HardwareBuffer second_readback(count, sizeof(uint), storage);
     vector<uint> lookup_values(count);
     for (uint id = 0u; id < count; ++id) lookup_values[id] = id * 3u + 1u;
+
+    HardwareBuffer lookup_buffer(lookup_values, storage);
+    const Buffer<uint> lookup{lookup_buffer};
 
     // Host (CPU) conditions. None of these is a DSL value: each `$if` below
     // becomes a branch-pruning candidate whose true/false bodies are compiled as
@@ -162,12 +166,10 @@ int main() {
     };
 
     kernel.function()->set_block_dim(64u);
-    auto shader = device.compile(kernel, "branch-pruning-test");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "branch-pruning-test");
     shader.set(scale, 4u);
     vector<uint> actual(count);
-    Stream stream = device.create_stream();
-    stream << lookup.upload(lookup_values.data()) << commit();
-
+    std::map<string, ComputePipeline<>> pipelines;
     auto expected = [&](uint id) -> uint {
         uint value = id;
         if (host_boost) {
@@ -188,20 +190,32 @@ int main() {
         return value;
     };
 
-    for (uint combination = 0u; combination < 64u; ++combination) {
+    // After all combinations, check that a bare return skips the final write.
+    for (uint combination = 0u; combination <= 64u; ++combination) {
+        host_early = combination == 64u;
+        if (host_early) gpu << HardwareBuffer(vector<uint>(count, 0u), storage).copyTo(output);
         host_boost = (combination & 1u) != 0u;
         host_nested = (combination & 2u) != 0u;
         host_extra = (combination & 4u) != 0u;
         host_mode = (combination & 8u) != 0u ? 1 : 0;
         host_callable = (combination & 16u) != 0u;
         host_resource = (combination & 32u) != 0u;
-        stream << shader(output).dispatch(count) << output.download(actual.data())
-               << synchronize() << commit();
+        const auto &variant = shader.variant();
+        const auto &pipeline = pipelines.try_emplace(variant.key, variant.compute).first->second;
+        const auto args = shader.encode(count, output);
+        for (const auto &part : args.parts)
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
+        gpu << output.copyTo(first_readback);
+        gpu.commit().wait();
+        if (!first_readback.copyToData(actual)) throw std::runtime_error("Output readback failed");
         for (uint id = 0u; id < count; ++id) {
-            check_value(actual[id], expected(id), "loop", id);
+            if (host_early) check_value(actual[id], 0u, "early-return", id);
+            else check_value(actual[id], expected(id), "loop", id);
         }
     }
 
+    host_early = false;
     // Record two dispatches with different host conditions before committing;
     // each invocation must keep the variant selected when it was recorded.
     vector<uint> actual2(count);
@@ -212,7 +226,7 @@ int main() {
     host_callable = true;
     host_resource = true;
     host_shared = true;
-    auto first = shader(output);
+    const auto &first = shader.variant();
     host_boost = false;
     host_extra = true;
     host_nested = true;
@@ -220,10 +234,22 @@ int main() {
     host_callable = false;
     host_resource = false;
     host_shared = false;
-    auto second = shader(output2);
-    stream << first.dispatch(count) << second.dispatch(count)
-           << output.download(actual.data()) << output2.download(actual2.data())
-           << synchronize() << commit();
+    const auto &second = shader.variant();
+    // Record only after both selections. Changing a host condition must not
+    // retroactively change the first variant or cause encode() to reselect it.
+    for (const auto [variant, destination] : {std::pair{&first, &output}, std::pair{&second, &output2}}) {
+        const auto &pipeline = pipelines.try_emplace(variant->key, variant->compute).first->second;
+        const auto args = shader.encode(count, *destination);
+        for (const auto &part : args.parts)
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
+    }
+    gpu << output.copyTo(first_readback) << output2.copyTo(second_readback);
+    gpu.commit().wait();
+    if (first.key == second.key || !first_readback.copyToData(actual) || !second_readback.copyToData(actual2)) {
+        std::cerr << "branch pruning failed to preserve two independently selected variants" << std::endl;
+        return EXIT_FAILURE;
+    }
     host_boost = true;
     host_extra = false;
     host_nested = false;
@@ -243,18 +269,6 @@ int main() {
     host_shared = false;
     for (uint id = 0u; id < count; ++id) {
         check_value(actual2[id], expected(id), "recorded-second", id);
-    }
-
-    // Bare return propagation: zero the output, then take the early-return
-    // branch; no thread may reach the final write.
-    vector<uint> zeros(count, 0u);
-    stream << output.upload(zeros.data()) << commit();
-    host_early = true;
-    stream << shader(output).dispatch(count) << output.download(actual.data())
-           << synchronize() << commit();
-    host_early = false;
-    for (uint id = 0u; id < count; ++id) {
-        check_value(actual[id], 0u, "early-return", id);
     }
 
     std::cout << (failures ? "branch pruning failed" : "branch pruning checks passed") << std::endl;

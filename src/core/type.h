@@ -648,57 +648,20 @@ struct BindlessArrayDesc {
 };
 
 struct TextureDesc {
+    // Masked texel writes hash into a power-of-two table shared by all dispatches.
+    static constexpr uint32_t write_lock_count = 1u << 16;
     handle_ty texture{};
     handle_ty surface{};
     PixelStorage pixel_storage{};
+    uint32_t write_lock_index{}; // Patched with the lock buffer descriptor at dispatch.
 };
 
 template<typename T = std::byte>
 struct BufferDesc {
-    T *handle{};
+    handle_ty handle{};
     uint offset{};
     uint64_t size{};
-
-    [[nodiscard]] size_t data_alignment() const noexcept {
-        return alignof(decltype(*this));
-    }
-
-    [[nodiscard]] size_t data_size() const noexcept {
-        return sizeof(*this);
-    }
-
-    [[nodiscard]] MemoryBlock memory_block() const noexcept {
-        return {this, data_size(), data_alignment(), sizeof(handle_ty)};
-    }
-
-    [[nodiscard]] handle_ty head() const noexcept {
-        return reinterpret_cast<handle_ty>(handle);
-    }
-
-    [[nodiscard]] uint64_t size_in_byte() const noexcept {
-        return size * sizeof(T);
-    }
-
-    [[nodiscard]] uint offset_in_byte() const noexcept {
-        return offset * sizeof(T);
-    }
 };
-
-namespace detail {
-template<typename T>
-struct is_buffer_proxy_impl {
-    static constexpr bool value = false;
-};
-
-template<typename T>
-struct is_buffer_proxy_impl<BufferDesc<T>> {
-    static constexpr bool value = true;
-};
-}// namespace detail
-
-template<typename T>
-struct is_buffer_proxy : public detail::is_buffer_proxy_impl<std::remove_cvref_t<T>> {};
-OC_DEFINE_TEMPLATE_VALUE(is_buffer_proxy);
 
 using ByteBufferDesc = BufferDesc<>;
 

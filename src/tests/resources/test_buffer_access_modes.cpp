@@ -1,4 +1,3 @@
-#include "tests/backend_test.h"
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -6,8 +5,7 @@
 #include "core/stl.h"
 #include "dsl/dsl.h"
 #include "math/base.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
+#include "dsl/compiler/compute.h"
 
 using namespace ocarina;
 
@@ -52,17 +50,18 @@ int verify_output(const char *label, const vector<float4> &actual, const vector<
     return failures;
 }
 
-int test_buffer_param(Device &device, Stream &stream) {
+int test_buffer_param(HardwareExecutor &gpu) {
     std::cout << "=== test_buffer_param ===" << std::endl;
     constexpr uint count = 32u;
-    auto src = device.create_buffer<float4>(count, "test_buffer_param_src");
-    auto dst = device.create_buffer<float4>(count, "test_buffer_param_dst");
+    HardwareBuffer src(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer dst(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_input(index);
     }
-    src.upload_immediately(host_src.data());
+    if (!src.copyFromData(host_src.data(), std::span{host_src}.size_bytes()))
+        throw std::runtime_error("Failed to initialize src");
 
     Kernel kernel = [&](BufferVar<float4> input, BufferVar<float4> output, Uint n) {
         Uint index = dispatch_id();
@@ -72,11 +71,14 @@ int test_buffer_param(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_buffer_param");
-    stream << shader(src, dst, count).dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_buffer_param");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, src, dst, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst)) throw std::runtime_error("Failed to read dst");
 
     int failures = verify_output("buffer_param", host_dst, host_src);
     if (failures == 0) {
@@ -85,31 +87,36 @@ int test_buffer_param(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_buffer_capture(Device &device, Stream &stream) {
+int test_buffer_capture(HardwareExecutor &gpu) {
     std::cout << "=== test_buffer_capture ===" << std::endl;
     constexpr uint count = 32u;
-    auto src = device.create_buffer<float4>(count, "test_buffer_capture_src");
-    auto dst = device.create_buffer<float4>(count, "test_buffer_capture_dst");
+    HardwareBuffer src(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer dst(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_input(index + 100u);
     }
-    src.upload_immediately(host_src.data());
+    if (!src.copyFromData(host_src.data(), std::span{host_src}.size_bytes()))
+        throw std::runtime_error("Failed to initialize src");
 
+    Buffer<float4> input{src}, output{dst};
     Kernel kernel = [&]() {
         Uint index = dispatch_id();
         $if(index < count) {
-            Float4 value = src.read(index);
-            dst.write(index, value + make_float4(10.f, 20.f, 30.f, 40.f));
+            Float4 value = input.read(index);
+            output.write(index, value + make_float4(10.f, 20.f, 30.f, 40.f));
         };
     };
 
-    auto shader = device.compile(kernel, "test_buffer_capture");
-    stream << shader().dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_buffer_capture");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst)) throw std::runtime_error("Failed to read dst");
 
     int failures = verify_output("buffer_capture", host_dst, host_src);
     if (failures == 0) {
@@ -118,19 +125,20 @@ int test_buffer_capture(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_bindless_buffer_capture(Device &device, Stream &stream) {
+int test_bindless_buffer_capture(HardwareExecutor &gpu) {
     std::cout << "=== test_bindless_buffer_capture ===" << std::endl;
     constexpr uint count = 32u;
-    auto src = device.create_buffer<float4>(count, "test_bindless_buffer_capture_src");
-    auto dst = device.create_buffer<float4>(count, "test_bindless_buffer_capture_dst");
+    HardwareBuffer src(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer dst(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_input(index + 200u);
     }
-    src.upload_immediately(host_src.data());
+    if (!src.copyFromData(host_src.data(), std::span{host_src}.size_bytes()))
+        throw std::runtime_error("Failed to initialize src");
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint src_slot = bindless.emplace(src);
     uint dst_slot = bindless.emplace(dst);
 
@@ -142,12 +150,14 @@ int test_bindless_buffer_capture(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_bindless_buffer_capture");
-    stream << bindless->upload_buffer_handles(false)
-           << shader(count).dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_buffer_capture");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst)) throw std::runtime_error("Failed to read dst");
 
     int failures = verify_output("bindless_buffer_capture", host_dst, host_src);
     if (failures == 0) {
@@ -156,19 +166,20 @@ int test_bindless_buffer_capture(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_bindless_buffer_param(Device &device, Stream &stream) {
+int test_bindless_buffer_param(HardwareExecutor &gpu) {
     std::cout << "=== test_bindless_buffer_param ===" << std::endl;
     constexpr uint count = 32u;
-    auto src = device.create_buffer<float4>(count, "test_bindless_buffer_param_src");
-    auto dst = device.create_buffer<float4>(count, "test_bindless_buffer_param_dst");
+    HardwareBuffer src(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer dst(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_input(index + 300u);
     }
-    src.upload_immediately(host_src.data());
+    if (!src.copyFromData(host_src.data(), std::span{host_src}.size_bytes()))
+        throw std::runtime_error("Failed to initialize src");
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     (void)bindless.emplace(src);
     (void)bindless.emplace(dst);
 
@@ -180,12 +191,14 @@ int test_bindless_buffer_param(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_bindless_buffer_param");
-    stream << bindless->upload_buffer_handles(false)
-           << shader(bindless, count).dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_buffer_param");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, bindless, count); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst)) throw std::runtime_error("Failed to read dst");
 
     int failures = verify_output("bindless_buffer_param", host_dst, host_src);
     if (failures == 0) {
@@ -194,37 +207,109 @@ int test_bindless_buffer_param(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_buffer_from_subview(Device &device, Stream &stream) {
+int test_argument_bounds() {
+    // Both descriptions refer to bytes. Neither native count is the shader's uint count.
+    HardwareBuffer single(4u * sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer bytes(4u * sizeof(uint), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    int failures = 0;
+    for (const auto &storage : {single, bytes}) {
+        Buffer<uint> all{storage};
+        auto middle = all.view(1u, 2u);
+        failures += all.size() != 4u || middle.offset_in_byte() != sizeof(uint);
+        failures += middle.view(0u, 0u).size() != 0u || middle.view(2u).size() != 0u;
+        failures += ByteBuffer{middle}.size() != 2u * sizeof(uint);
+        try {
+            (void)middle.view(2u, 1u);
+            ++failures;
+        } catch (const std::out_of_range &) {}
+        try {
+            (void)Buffer<uint>{storage, SIZE_MAX, 1u};
+            ++failures;
+        } catch (const std::out_of_range &) {}
+    }
+    HardwareBuffer partial(sizeof(uint) + 1u, sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    try {
+        (void)Buffer<uint>{partial};
+        ++failures;
+    } catch (const std::invalid_argument &) {}
+    return failures;
+}
+
+int test_buffer_from_subview(HardwareExecutor &gpu) {
     const array<uint, 8> input{11u, 17u, 23u, 31u, 43u, 59u, 71u, 89u};
-    auto owner = device.create_buffer<uint>(input.size(), "subview-owner");
-    Buffer<uint> alias(owner.view(3u, 3u));
-    auto output = device.create_buffer<uint>(3u, "subview-result");
+    HardwareBuffer owner(input, HardwareBuffer::Usage::StorageBuffer);
+    Buffer<uint> alias{owner, 3u, 3u};
+    HardwareBuffer output(3u, sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<uint> in, BufferVar<uint> out) {
         Uint i = dispatch_id();
         out.write(i, in.read(i));
     };
-    auto shader = device.compile(kernel, "buffer-from-subview");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "buffer-from-subview");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     array<uint, 3> downloaded{}, actual{};
-    stream << owner.upload(input.data()) << alias.download(downloaded.data())
-           << shader(alias, output).dispatch(3u) << output.download(actual.data()) << synchronize() << commit();
+    HardwareBuffer owner_readback(alias.size_in_byte(), HardwareBuffer::Usage::StorageBuffer);
+    gpu << owner.copyTo(owner_readback, alias.offset_in_byte(), 0, alias.size_in_byte());
+    for (const auto args = shader.encode(3u, alias, output); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
+    if (!owner_readback.copyToData(downloaded)) throw std::runtime_error("Failed to read owner");
     int failures = 0;
     for (uint i = 0; i < 3u; ++i) failures += downloaded[i] != input[3u + i] || actual[i] != input[3u + i];
     return failures;
 }
 
+int test_deferred_bindless_views(HardwareExecutor &gpu) {
+    const array<uint, 4> input{7u, 13u, 19u, 23u};
+    array<uint, 2> actual{};
+    HardwareBuffer output(static_cast<uint32_t>(actual.size()), sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
+    BindlessArray bindless;
+    {
+        HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+        const auto slot = bindless.emplace(Buffer<uint>{source, 1u, 1u});
+        Kernel kernel = [&](BufferVar<uint> out, Uint index) {
+            out.write(index, bindless.buffer_var<uint>(slot).read(0u));
+        };
+        auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "bindless-buffer-view-lifetime");
+        const ComputePipeline<> shader_pipeline(shader.variant().compute);
+        for (const auto args = shader.encode(1u, output, 0u); const auto &part : args.parts) {
+            gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                            args.arguments, args.address_offset, args.pointers);
+        }
+        bindless.set_buffer(slot, Buffer<uint>{source, 3u, 1u});
+        for (const auto args = shader.encode(1u, output, 1u); const auto &part : args.parts) {
+            gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                            args.arguments, args.address_offset, args.pointers);
+        }
+        bindless.remove_buffer(slot);
+        try {
+            (void)shader.encode(1u, output, 0u);
+            return 1;
+        } catch (const std::invalid_argument &) {
+            // Already recorded commands keep their original bindings.
+        }
+    }
+    // Both slot versions and the source buffer must survive until submission completes.
+    gpu.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
+    return actual[0] != input[1] || actual[1] != input[3];
+}
+
 }// namespace
 
 int main() {
-    RHIContext &context = RHIContext::instance();
-    Device device = create_test_device();
-    Stream stream = device.create_stream();
+    HardwareExecutor gpu;
 
     int total_failures = 0;
-    total_failures += test_buffer_param(device, stream);
-    total_failures += test_buffer_capture(device, stream);
-    total_failures += test_bindless_buffer_capture(device, stream);
-    total_failures += test_bindless_buffer_param(device, stream);
-    total_failures += test_buffer_from_subview(device, stream);
+    total_failures += test_argument_bounds();
+    total_failures += test_buffer_param(gpu);
+    total_failures += test_buffer_capture(gpu);
+    total_failures += test_bindless_buffer_capture(gpu);
+    total_failures += test_bindless_buffer_param(gpu);
+    total_failures += test_buffer_from_subview(gpu);
+    total_failures += test_deferred_bindless_views(gpu);
 
     if (total_failures != 0) {
         std::cerr << "[test-buffer-access-modes] failed with " << total_failures << " mismatches" << std::endl;

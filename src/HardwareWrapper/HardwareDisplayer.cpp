@@ -5,13 +5,21 @@
 
 struct HardwareDisplayer::Impl
 {
+    Impl(void* surface, uint32_t imageCount, bool vsync)
+        : surface(surface), manager(imageCount, vsync) {}
+
     void* surface;
-    DisplayManager manager{};
+    DisplayManager manager;
     std::mutex mutex;
 };
 
 HardwareDisplayer::HardwareDisplayer(void* surface)
-    : impl_(std::make_shared<Impl>(surface))
+    : HardwareDisplayer(surface, 0, true)
+{
+}
+
+HardwareDisplayer::HardwareDisplayer(void* surface, uint32_t imageCount, bool vsync)
+    : impl_(std::make_shared<Impl>(surface, imageCount, vsync))
 {
 }
 
@@ -24,6 +32,8 @@ uint32_t HardwareDisplayer::vulkanSurfaceFormat() const
 
 HardwareExecutor::Command HardwareDisplayer::operator()(const HardwareImage& image) const
 {
+    if (image && ResourceManager::get(image)->depth)
+        throw std::invalid_argument("Cannot present a 3D image");
     return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::Display>(impl_, image));
 }
 

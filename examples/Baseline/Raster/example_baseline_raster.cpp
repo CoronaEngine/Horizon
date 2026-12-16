@@ -19,15 +19,6 @@
 #include <map>
 #include <vector>
 
-namespace {
-
-void accumulate_normal(ktm::fvec3 &normal, const ktm::fvec3 &a, const ktm::fvec3 &b, const ktm::fvec3 &c) {
-    const ktm::fvec3 face = ktm::cross(b - a, c - a);
-    if (ktm::length(face) > 0.f) normal += ktm::normalize(face);
-}
-
-}// namespace
-
 BaselineRaster::BaselineRaster(void *native_window)
     : ExampleBase(native_window), host_(native_window) {
     const auto assets = std::filesystem::path(__FILE__).parent_path().parent_path() / "assets";
@@ -59,50 +50,43 @@ BaselineRaster::BaselineRaster(void *native_window)
                     if (inserted) {
                         positions_.emplace_back(key[0], key[1], key[2]);
                         texcoords_.emplace_back(key[3], key[4]);
-                        normals_.emplace_back(0.f);
                     }
                     corners[corner] = found->second;
-                }
-                for (const uint32_t corner : corners) {
-                    accumulate_normal(normals_[corner], positions_[corners[0]], positions_[corners[1]], positions_[corners[2]]);
                 }
                 indices_.insert(indices_.end(), corners.begin(), corners.end());
             }
         }
     }
-    for (ktm::fvec3 &normal : normals_) {
-        if (ktm::length(normal) > 0.f) normal = ktm::normalize(normal);
-    }
 
-    // The albedo texture is sampled by the fragment kernel: the kernel captures
-    // the RHI texture and the draw packs its descriptor automatically.
+    // Capturing the albedo texture binds its sampled descriptor at draw time.
     int tex_width = 0, tex_height = 0, channels = 0;
     if (unsigned char *pixels = stbi_load((assets / "textures/viking_room.png").string().c_str(),
                                           &tex_width, &tex_height, &channels, 4)) {
-        albedo_texture_ = host_.device.create_texture2d(ocarina::make_uint2(tex_width, tex_height),
-                                                        ocarina::PixelStorage::BYTE4_SRGB, {}, "viking_room");
-        host_.stream << albedo_texture_.upload(pixels) << ocarina::commit();
+        albedo_texture_ = HardwareImage(HardwareImage::CreateInfo{
+            .width = static_cast<uint32_t>(tex_width), .height = static_cast<uint32_t>(tex_height),
+            .format = HardwareImage::Format::RGBA8_SRGB, .linearFiltering = true, .mirroredRepeat = true});
+        host_.gpu << albedo_texture_.copyFrom(pixels);
         stbi_image_free(pixels);
     }
 
-    // Clip-space position plus (u, v, shade, 1) in one varying: the fragment
-    // samples the captured texture and applies the per-frame tint uniform.
-    ocarina::Kernel vertex = [](ocarina::Float4 clip, ocarina::Float4 uv_shade) -> ocarina::Float4 {
+    // The vertex stage forwards the UV coordinates to the fragment shader.
+    ocarina::Kernel vertex = [](ocarina::Float4 clip, ocarina::Float4 uv) -> ocarina::Float4 {
         ocarina::position() = clip;
-        return uv_shade;
+        return uv;
     };
-    // Unlit texture sample: the Slang/EDSL baselines show the model's material
-    // unchanged, so the raster version must not shade it either.
     ocarina::Kernel fragment = [&](ocarina::Float4 uv) {
-        const ocarina::Float3 texel = albedo_texture_.sample(4, uv.xy()).as_vec4().xyz();
+        const ocarina::Float3 texel = ocarina::Texture2D{albedo_texture_}.sample(4, uv.xy()).as_vec4().xyz();
         ocarina::target() = ocarina::make_float4(texel, 1.f);
     };
 
     index_count_ = static_cast<uint32_t>(indices_.size());
-    position_buffer_ = host_.device.create_buffer<ocarina::float4>(positions_.size() * 2, "baseline_raster_vertices");
-    index_buffer_ = host_.device.create_buffer<uint32_t>(indices_.size(), "baseline_raster_indices");
-    host_.stream << index_buffer_.upload(indices_.data()) << ocarina::commit();
-    pipeline_ = host_.device.compile_raster(vertex, fragment, {}, "baseline_raster");
+    position_buffer_ = HardwareBuffer::deviceLocal(static_cast<uint32_t>(positions_.size() * 2),
+                                                   sizeof(ocarina::float4), HardwareBuffer::Usage::VertexBuffer);
+    host_.gpu << index_buffer_.createDeviceLocal(HardwareBuffer::Usage::IndexBuffer, indices_.data(),
+                                                 indices_.size(), sizeof(uint32_t));
+    host_.gpu.commit().wait();
+    program_ = ocarina::compile_raster(vertex, fragment, ComputePipeline<>::capabilities(), "baseline_raster");
+    pipeline_ = ::RasterPipeline<>(program_.variant(), {.blend = ::RasterPipeline<>::Blend::Opaque});
 }
 
 void BaselineRaster::run(float seconds) {
@@ -120,5 +104,9 @@ void BaselineRaster::run(float seconds) {
         frame_vertices_[2 * i] = raster_example::to_clip(transform, positions_[i]);
         frame_vertices_[2 * i + 1] = ocarina::make_float4(texcoords_[i].x, texcoords_[i].y, 0.f, 1.f);
     }
-    raster_example::render(host_, pipeline_, position_buffer_, frame_vertices_, index_buffer_, index_count_);
+    const auto args = program_.parameters();
+    host_.gpu << HardwareBuffer(frame_vertices_, HardwareBuffer::Usage::StorageBuffer).copyTo(position_buffer_)
+              << pipeline_.drawIndexed({host_.color, host_.depth, position_buffer_, index_buffer_, index_count_},
+                                       args.push, args.bindings, args.uniform);
+    raster_example::finish_frame(host_);
 }

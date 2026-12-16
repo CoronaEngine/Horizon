@@ -146,6 +146,11 @@ jobs:
                   "--target", "ocarina-tests", "horizon-tests", "--", "-k", "0"])
               print(f"Diagnostic build exited {result.returncode}; the original build failure is retained")
 
+      - name: Check EDSL source and compiled hardware dependencies
+        run: >-
+          python -B build_tools/tests/test_edsl_hardware_boundary.py
+          --build-dir build/ocarina-tests/relwithdebinfo --configuration RelWithDebInfo
+
       - name: Run Horizon checks that require Ocarina
         run: >-
           ctest --test-dir build/ocarina-tests/relwithdebinfo -C RelWithDebInfo

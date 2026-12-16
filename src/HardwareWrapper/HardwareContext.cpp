@@ -8,10 +8,24 @@
 
 HardwareContext &getHardwareContext()
 {
-    // 进程级 GPU 上下文：故意不析构。DLL 卸载阶段 Vulkan loader 已拆除，静态析构会在
-    // vkEnumerateInstanceLayerProperties 里访问已释放状态（实测 0xC0000005）。
-    static HardwareContext* context = new HardwareContext();
-    return *context;
+#ifdef _WIN32
+    // A DLL's static destructors run under the loader lock, where waiting on
+    // retirement threads or calling a partially unloaded Vulkan loader is unsafe.
+    static const bool inDll = [] {
+        HMODULE module{};
+        return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                  reinterpret_cast<LPCWSTR>(&getHardwareContext), &module) &&
+               module != GetModuleHandleW(nullptr);
+    }();
+    if (inDll) {
+        static auto* context = new HardwareContext();
+        return *context;
+    }
+#endif
+    // Executables tear down the device and its ray tracing resources before the
+    // loader unloads the validation layer and its own worker threads.
+    static HardwareContext context;
+    return context;
 }
 
 HardwareContext::HardwareContext()
@@ -174,18 +188,39 @@ void HardwareContext::prepareFeaturesChain()
         features.drawIndirectFirstInstance = VK_TRUE;
         features.samplerAnisotropy = VK_TRUE;
         features.shaderInt16 = VK_TRUE;
+        // DeviceManager intersects these requests with the selected GPU's features.
+        features.shaderInt64 = VK_TRUE;
+        features.shaderFloat64 = VK_TRUE;
+        features.shaderStorageImageExtendedFormats = VK_TRUE;
+        features.shaderStorageImageReadWithoutFormat = VK_TRUE;
+        features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+        features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
+        features.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
+        features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
         features.wideLines = VK_TRUE;
         features.fragmentStoresAndAtomics = VK_TRUE;
 
         VkPhysicalDeviceVulkan11Features features11{};
         features11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         features11.multiview = VK_TRUE;
+        features11.storageBuffer16BitAccess = VK_TRUE;
+        features11.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+        features11.storagePushConstant16 = VK_TRUE;
         // Slang's SV_VertexID lowering uses the DrawParameters capability.
         features11.shaderDrawParameters = VK_TRUE;
 
         VkPhysicalDeviceVulkan12Features features12{};
         features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         features12.bufferDeviceAddress = VK_TRUE;
+        features12.scalarBlockLayout = VK_TRUE;
+        features12.shaderBufferInt64Atomics = VK_TRUE;
+        features12.shaderSharedInt64Atomics = VK_TRUE;
+        features12.shaderInt8 = VK_TRUE;
+        features12.storageBuffer8BitAccess = VK_TRUE;
+        features12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+        features12.storagePushConstant8 = VK_TRUE;
+        features12.shaderSubgroupExtendedTypes = VK_TRUE;
+        features12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
         features12.shaderFloat16 = VK_TRUE;
         features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         features12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
@@ -204,6 +239,7 @@ void HardwareContext::prepareFeaturesChain()
         features13.shaderDemoteToHelperInvocation = VK_TRUE;
         features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         features13.synchronization2 = VK_TRUE;
+        features13.maintenance4 = VK_TRUE;
 
         // 移除: swapchainMaintenance1 特性 (部分 AMD 核显不支持)
         // VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT features_swapchain_maintenance1{};

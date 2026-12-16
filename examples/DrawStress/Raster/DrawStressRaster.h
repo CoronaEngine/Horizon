@@ -3,8 +3,6 @@
 #include "../../ExampleBase.h"
 #include "../../RasterExamples/RasterExampleSupport.h"
 
-#include "rhi/resources/buffer.h"
-
 #include <cstdint>
 #include <vector>
 
@@ -22,10 +20,11 @@ private:
     static constexpr int draw_count = dim * dim * dim;
 
     raster_example::Host host_;
-    ocarina::RasterPipeline pipeline_;
-    ocarina::Buffer<ocarina::float4> vertex_buffer_;
-    ocarina::Buffer<uint32_t> index_buffer_;
-    ocarina::Buffer<ocarina::float4x4> matrix_buffer_;
+    ocarina::RasterProgram program_;
+    ::RasterPipeline<> pipeline_;
+    HardwareBuffer vertex_buffer_;
+    HardwareBuffer index_buffer_;
+    HardwareBuffer matrix_buffer_;
     std::vector<ocarina::float4x4> matrices_;
     ktm::fmat4x4 view_projection_{};
     std::vector<ktm::fvec4> translations_;

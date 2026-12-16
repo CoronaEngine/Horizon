@@ -1,9 +1,6 @@
-#include "tests/backend_test.h"
+#include "dsl/compiler/compute.h"
 #include "core/stl.h"
-#include "dsl/dsl.h"
 #include "math/base.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
 
 using namespace ocarina;
 
@@ -122,7 +119,7 @@ int test_host_swizzle() {
                        i * 0.75f + 3.5f);
 }
 
-int test_device_swizzle(Device &device, Stream &stream) {
+int test_device_swizzle(HardwareExecutor &stream) {
     std::cout << "=== test_device_swizzle ===" << std::endl;
     int failures = 0;
 
@@ -136,11 +133,10 @@ int test_device_swizzle(Device &device, Stream &stream) {
         host_input[index] = make_input(index);
     }
 
-    Buffer<float4> input = device.create_buffer<float4>(count, "test_swizzle_input");
-    Buffer<float2> out2 = device.create_buffer<float2>(count, "test_swizzle_out2");
-    Buffer<float3> out3 = device.create_buffer<float3>(count, "test_swizzle_out3");
-    Buffer<float4> out4 = device.create_buffer<float4>(count, "test_swizzle_out4");
-    input.upload_immediately(host_input.data());
+    HardwareBuffer input(host_input, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer out2(count, sizeof(float2), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer out3(count, sizeof(float3), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer out4(count, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
 
     Kernel kernel = [&](BufferVar<float4> src,
                         BufferVar<float2> dst2,
@@ -166,13 +162,16 @@ int test_device_swizzle(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_swizzle_device");
-    stream << shader(input, out2, out3, out4, count).dispatch(count)
-           << out2.download(host_out2.data())
-           << out3.download(host_out3.data())
-           << out4.download(host_out4.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_swizzle_device");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    for (const auto args = shader.encode(count, input, out2, out3, out4, count); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!out2.copyToData(host_out2)) throw std::runtime_error("Failed to read out2");
+    if (!out3.copyToData(host_out3)) throw std::runtime_error("Failed to read out3");
+    if (!out4.copyToData(host_out4)) throw std::runtime_error("Failed to read out4");
 
     for (uint index = 0; index < count; ++index) {
         float4 value = host_input[index];
@@ -210,13 +209,11 @@ int test_device_swizzle(Device &device, Stream &stream) {
 }// namespace
 
 int main() {
-    RHIContext &context = RHIContext::instance();
-    Device device = create_test_device();
-    Stream stream = device.create_stream();
+    HardwareExecutor stream;
 
     int total_failures = 0;
     total_failures += test_host_swizzle();
-    total_failures += test_device_swizzle(device, stream);
+    total_failures += test_device_swizzle(stream);
 
     if (total_failures != 0) {
         std::cerr << "[test-swizzle] failed with " << total_failures << " mismatches" << std::endl;

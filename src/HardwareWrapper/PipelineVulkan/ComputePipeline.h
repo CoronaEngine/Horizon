@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <ktm/ktm.h>
 
 #include "Horizon.h"
@@ -17,6 +18,8 @@ struct ComputePipelineVulkan
 
     explicit ComputePipelineVulkan(const EmbeddedShader::ComputePipelineObject& shader);
     explicit ComputePipelineVulkan(EmbeddedShader::ShaderCodeModule module);
+    explicit ComputePipelineVulkan(ComputePipeline<>::RuntimeShader shader);
+    bool runtime{};
 
     // Direct-access methods: bypass string lookup, use pre-resolved metadata
     void setPushConstantDirect(uint64_t byteOffset, const void *data, size_t size, int32_t bindType);
@@ -26,6 +29,7 @@ struct ComputePipelineVulkan
 
 private:
     friend class ::HardwareExecutor::Command;
+    std::once_flag initialization;
     void createComputePipeline();
 
     VkPipelineLayout pipelineLayout{VK_NULL_HANDLE};
@@ -33,6 +37,7 @@ private:
 
     std::unique_ptr<uint8_t[]> pushConstant;
     EmbeddedShader::ShaderCodeModule shaderCode;
+    std::string entryPoint{"main"};
 
     // Per-pipeline UBO support
     std::unique_ptr<uint8_t[]> tempUBO;
@@ -48,6 +53,11 @@ using horizon::detail::ComputePipelineVulkan;
 struct HardwareExecutor::Command::Impl::Dispatch final : HardwareExecutor::Command::Impl, CommandRecordVulkan
 {
     Dispatch(std::shared_ptr<ComputePipelineVulkan> pipeline, ktm::uvec3 groups);
+    using Compute = ComputePipeline<>;
+    Dispatch(std::shared_ptr<ComputePipelineVulkan> pipeline, ktm::uvec3 groups,
+             std::span<const std::byte> push, std::span<const Compute::Binding> resources,
+             std::span<const std::byte> uniforms, std::span<const std::byte> arguments,
+             uint32_t argumentAddressOffset, std::span<const Compute::ArgumentPointer> pointers);
     Entry queueEntry(std::shared_ptr<Impl> owner) override { return RecordedCommand(*this, std::move(owner)); }
     ExecutorType getExecutorType() override { return ExecutorType::Compute; }
     void resolveResourceUses(ResourceAccessList& result) override;

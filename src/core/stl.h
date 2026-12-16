@@ -258,12 +258,18 @@ inline void oc_memcpy(void *dst, const void *src, size_t size) {
     std::memcpy(dst, src, size);
 }
 
+namespace detail { struct ResourceEncoder; }
+
 struct MemoryBlock {
 public:
     const void *address{};
     size_t size{};
     size_t alignment{};
     size_t max_member_size = 8;
+    // Optional owner for descriptors captured by a kernel or a nested callable.
+    std::shared_ptr<const void> owner{};
+    // Optional typed metadata, kept alive by owner. Ordinary captured values leave it null.
+    const detail::ResourceEncoder *resource{};
 
 public:
     MemoryBlock() = default;

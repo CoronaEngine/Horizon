@@ -1,6 +1,6 @@
 add_executable(test-trace-modes test_trace_modes.cpp)
-target_link_libraries(test-trace-modes PRIVATE ocarina-native horizon::vulkan_headers)
-add_dependencies(test-trace-modes ocarina-backend-vulkan-compute)
+target_link_libraries(test-trace-modes PRIVATE ocarina-native)
+helicon_install_runtime_deps(test-trace-modes)
 add_custom_target(ocarina-trace-mode-tests DEPENDS test-trace-modes
     test-runtime-backend-performance test-runtime-runtime-parity-extended test-runtime-slang-capabilities)
 set_target_properties(test-trace-modes PROPERTIES FOLDER "ocarina/test/trace_modes")
@@ -31,7 +31,7 @@ foreach(case compute auto query pipeline concurrent query-images pipeline-images
     trace_mode_test("${case}" $<TARGET_FILE:test-trace-modes> "${case}")
 endforeach()
 trace_mode_test(software $<TARGET_FILE:test-trace-modes> software)
-set_tests_properties(horizon.trace_mode.software PROPERTIES ENVIRONMENT "OC_VULKAN_SOFTWARE_TRACE=1")
+set_tests_properties(horizon.trace_mode.software PROPERTIES ENVIRONMENT "OC_SOFTWARE_TRACE=1")
 trace_mode_test(large $<TARGET_FILE:test-trace-modes> large)
 trace_mode_test(software.large $<TARGET_FILE:test-trace-modes> large)
 trace_mode_test(software.cache
@@ -39,15 +39,15 @@ trace_mode_test(software.cache
     "-DROOT=${CMAKE_CURRENT_BINARY_DIR}/cache-$<CONFIG>" "-DPYTHON=${Python_EXECUTABLE}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/check_trace_mode_cache.cmake")
 set_tests_properties(horizon.trace_mode.software.large horizon.trace_mode.software.cache
-    PROPERTIES ENVIRONMENT "OC_VULKAN_SOFTWARE_TRACE=1")
+    PROPERTIES ENVIRONMENT "OC_SOFTWARE_TRACE=1")
 foreach(case empty-accel fast-build mesh-rebuild same-batch-accel multistream-ray-params)
     trace_mode_test("software.${case}" $<TARGET_FILE:test-runtime-backend-capability-probe> --case "${case}")
-    set_tests_properties("horizon.trace_mode.software.${case}" PROPERTIES ENVIRONMENT "OC_VULKAN_SOFTWARE_TRACE=1")
+    set_tests_properties("horizon.trace_mode.software.${case}" PROPERTIES ENVIRONMENT "OC_SOFTWARE_TRACE=1")
 endforeach()
 trace_mode_test(software.accel-update $<TARGET_FILE:test-runtime-accel-update>)
 trace_mode_test(software.render-parity $<TARGET_FILE:test-runtime-render-parity>)
 set_tests_properties(horizon.trace_mode.software.accel-update horizon.trace_mode.software.render-parity
-    PROPERTIES ENVIRONMENT "OC_VULKAN_SOFTWARE_TRACE=1")
+    PROPERTIES ENVIRONMENT "OC_SOFTWARE_TRACE=1")
 foreach(mode query pipeline)
     foreach(case empty-accel fast-build mesh-rebuild same-batch-accel multistream-ray-params)
         trace_mode_test("${mode}.${case}" $<TARGET_FILE:test-runtime-backend-capability-probe> --case "${case}" "${mode}")

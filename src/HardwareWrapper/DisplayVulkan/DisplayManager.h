@@ -7,7 +7,7 @@
 class DisplayManager
 {
   public:
-    DisplayManager();
+    explicit DisplayManager(uint32_t imageCount = 0, bool vsync = true);
     ~DisplayManager();
 
     // 禁止拷贝和移动
@@ -30,6 +30,8 @@ class DisplayManager
 
     // 显示参数
     ktm::uvec2 displaySize{0, 0};
+    uint32_t requestedImageCount{};
+    bool vsync{true};
     void *displaySurface{nullptr};
     uint32_t currentFrame{0};
 

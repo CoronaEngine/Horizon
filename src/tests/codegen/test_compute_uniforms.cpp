@@ -1,5 +1,5 @@
 #include "ast/function.h"
-#include "backends/vulkan_compute/ast_to_slang_source.h"
+#include "generator/slang/ast_to_slang_source.h"
 #include "dsl/dsl.h"
 
 #include <cstdlib>
@@ -52,7 +52,9 @@ int main() {
 
     check(contains(emitted.source, "struct OcarinaUniforms"), "missing uniform struct");
     check(contains(emitted.source, "float4 uniform"), "missing generated uniform member");
-    check(contains(emitted.source, "vk::binding(0, 2)"), "the uniform block must be set 2");
+    check(contains(emitted.source, "[[vk::binding(0, 3)]] ConstantBuffer<OcarinaUniforms>"),
+          "Horizon reserves set 3 binding 0 for the uniform block");
+    check(!contains(emitted.source, "vk::binding(0, 2)"), "uniforms overlap the storage image table");
     check(contains(emitted.source, "ConstantBuffer<OcarinaUniforms> oc_uniforms"),
           "missing uniform constant buffer");
     check(contains(emitted.source, "= oc_uniforms."), "missing uniform alias load");

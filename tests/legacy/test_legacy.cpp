@@ -523,6 +523,18 @@ void test_raster_sampled_storage_image()
     HardwareImage layers(HardwareImage::CreateInfo{.width = 2, .height = 2, .format = HardwareImage::Format::RGBA32_FLOAT,
         .usage = HardwareImage::Usage::StorageImage, .arrayLayers = 2, .mipLevels = 2});
     std::array attachments{layers[0][1], layers[0][1], layers[1][1]};
+    const auto info = attachments.front().viewInfo();
+    expect(info.width == 1 && info.height == 1 && info.depth == 0 && info.arrayLayers == 1 &&
+           info.mipLevels == 1 && info.format == HardwareImage::Format::RGBA32_FLOAT &&
+           info.usage == HardwareImage::Usage::StorageImage && !info.cube &&
+           attachments.front().transferByteSize() == sizeof(Pixel) && layers.transferByteSize(1) == sizeof(Pixel),
+           "image metadata follows layer and mip selection");
+    expect(throws<std::out_of_range>([&] { (void)attachments.front().transferByteSize(1); }) &&
+           throws<std::logic_error>([] { (void)HardwareImage{}.viewInfo(); }), "invalid view query");
+    HardwareImage volume(HardwareImage::CreateInfo{.width = 4, .height = 4,
+        .format = HardwareImage::Format::R32_FLOAT, .mipLevels = 2, .depth = 4});
+    expect(volume[1].viewInfo().depth == 2 && volume.transferByteSize(1) == 8 * sizeof(float),
+           "volume readback includes mip depth");
     RasterPipeline additive(vs, fs, {.blend = Raster::Blend::Additive});
     for (auto& attachment : attachments) {
         attachment.setClearColor(0, 0, 0, 0);

@@ -99,7 +99,6 @@ DisneyRaster::DisneyRaster(void *native_window)
             }
         }
     }
-    index_count_ = static_cast<uint32_t>(indices.size());
 
     const ktm::fvec3 eye = 13.5f * ktm::fvec3(std::sin(pitch) * std::sin(yaw), std::cos(pitch),
                                             std::sin(pitch) * std::cos(yaw));
@@ -119,7 +118,7 @@ DisneyRaster::DisneyRaster(void *native_window)
     // Pack the six faces of each DDS mip into a 2D atlas, exactly like the
     // compute and ray traced Disney examples.
     const auto assets = std::filesystem::path(__FILE__).parent_path().parent_path() / "assets" / "env";
-    struct EnvironmentLoad { const char *name; unsigned face_size, levels; ocarina::Texture2D *atlas; };
+    struct EnvironmentLoad { const char *name; unsigned face_size, levels; HardwareImage *atlas; };
     for (auto [filename, face_size, levels, atlas] : {
              EnvironmentLoad{"bolonga_lod.dds", 256u, 9u, &radiance_atlas_},
              EnvironmentLoad{"bolonga_irr.dds", 128u, 1u, &irradiance_atlas_}}) {
@@ -139,23 +138,25 @@ DisneyRaster::DisneyRaster(void *native_window)
                 }
             }
         }
-        *atlas = host_.device.create_texture2d(ocarina::make_uint2(atlas_width, atlas_height),
-                                               ocarina::PixelStorage::HALF4);
-        host_.stream << atlas->upload(texels.data()) << ocarina::commit();
+        *atlas = HardwareImage(HardwareImage::CreateInfo{
+            .width = atlas_width, .height = atlas_height, .format = HardwareImage::Format::RGBA16_FLOAT,
+            .linearFiltering = true, .mirroredRepeat = true});
+        host_.gpu << atlas->copyFrom(texels.data());
     }
 
-    vertex_buffer_ = host_.device.create_buffer<ocarina::float4>(vertices.size(), "disney_vertices");
-    index_buffer_ = host_.device.create_buffer<uint32_t>(indices.size(), "disney_indices");
-    material_buffer_ = host_.device.create_buffer<ocarina::float4>(materials.size(), "disney_materials");
-    host_.stream << vertex_buffer_.upload(vertices.data())
-                 << index_buffer_.upload(indices.data())
-                 << material_buffer_.upload(materials.data()) << ocarina::commit();
+    host_.gpu << vertex_buffer_.createDeviceLocal(HardwareBuffer::Usage::VertexBuffer, vertices.data(),
+                                                  vertices.size(), sizeof(ocarina::float4))
+              << index_buffer_.createDeviceLocal(HardwareBuffer::Usage::IndexBuffer, indices.data(),
+                                                 indices.size(), sizeof(uint32_t))
+              << material_buffer_.createDeviceLocal(HardwareBuffer::Usage::StorageBuffer, materials.data(),
+                                                    materials.size(), sizeof(ocarina::float4));
+    host_.gpu.commit().wait();
+    const ocarina::Buffer<ocarina::float4> material_data{material_buffer_};
+    const ocarina::Texture2D radiance{radiance_atlas_}, irradiance{irradiance_atlas_};
 
-    // The buffer stores one float4 per vertex, so the kernel takes a Float3
-    // plus a padding Float to make the derived stride 16 bytes.
-    ocarina::Kernel vertex = [&](ocarina::Float3 world, ocarina::Float pad) -> ocarina::Float3 {
-        ocarina::position() = view_projection_ * ocarina::make_float4(world, 1.f);
-        return world;
+    ocarina::Kernel vertex = [&](ocarina::Float4 world) -> ocarina::Float3 {
+        ocarina::position() = view_projection_ * world;
+        return world.xyz();
     };
     ocarina::Kernel fragment = [&](ocarina::Float3 world) {
         const auto schlick = [](auto u) {
@@ -191,10 +192,10 @@ DisneyRaster::DisneyRaster(void *native_window)
             return (c * (6.2f * c + ocarina::make_float3(0.5f))) / (c * (6.2f * c + ocarina::make_float3(1.7f)) + ocarina::make_float3(0.06f));
         };
         const ocarina::Uint base = material_index_ * 4u;
-        const ocarina::Float4 mat0 = material_buffer_.read(base, false);
-        const ocarina::Float4 mat1 = material_buffer_.read(base + 1u, false);
-        const ocarina::Float4 mat2 = material_buffer_.read(base + 2u, false);
-        const ocarina::Float4 mat3 = material_buffer_.read(base + 3u, false);
+        const ocarina::Float4 mat0 = material_data.read(base, false);
+        const ocarina::Float4 mat1 = material_data.read(base + 1u, false);
+        const ocarina::Float4 mat2 = material_data.read(base + 2u, false);
+        const ocarina::Float4 mat3 = material_data.read(base + 3u, false);
 
         const ocarina::Float3 centre = ocarina::make_float3(mat3.x, mat3.y, 0.f);
         const ocarina::Float radius = mat3.z;
@@ -307,27 +308,31 @@ DisneyRaster::DisneyRaster(void *native_window)
             select(reflect_axis.y == reflect_major, 1.f, lookup_scale),
             select(reflect_axis.z == reflect_major, 1.f, lookup_scale));
         const ocarina::Float env_fresnel = pow(1.f - clamp(n_dot_v, 0.f, 1.f), 5.f);
-        const ocarina::Float3 indirect = cd_lin * (1.f - metallic) * sample_environment(irradiance_atlas_, 128.f, 1.f, normal, 0.f) +
-                                         c_spec0 * mix(env_fresnel, c_spec0.x, 1.f) * sample_environment(radiance_atlas_, 256.f, 9.f, lookup, env_mip);
+        const ocarina::Float3 indirect = cd_lin * (1.f - metallic) * sample_environment(irradiance, 128.f, 1.f, normal, 0.f) +
+                                         c_spec0 * mix(env_fresnel, c_spec0.x, 1.f) * sample_environment(radiance, 256.f, 9.f, lookup, env_mip);
         ocarina::target() = ocarina::make_float4(to_filmic(direct + indirect), 1.f);
     };
-    pipeline_ = host_.device.compile_raster(vertex, fragment, {}, "disney_raster");
+    program_ = ocarina::compile_raster(vertex, fragment, ComputePipeline<>::capabilities(), "disney_raster");
+    for (bool clearcoat : {false, true}) {
+        host_clearcoat_ = clearcoat;
+        pipelines_[clearcoat] = ::RasterPipeline<>(program_.variant(), {.blend = ::RasterPipeline<>::Blend::Opaque});
+    }
 }
 
 void DisneyRaster::run(float) {
-    const ocarina::Texture2D &target = host_.swapchain.begin_frame(host_.stream);
-    pipeline_.set(view_projection_, view_projection_value_);
-    pipeline_.set(cam_pos_, cam_pos_value_);
-    pipeline_.set(light_dir_, light_dir_value_);
+    program_.set(view_projection_, view_projection_value_);
+    program_.set(cam_pos_, cam_pos_value_);
+    program_.set(light_dir_, light_dir_value_);
     for (int instance = 0; instance < instance_count; ++instance) {
-        host_clearcoat_ = material_clearcoat_[static_cast<size_t>(instance)] != 0u;
-        pipeline_.set(material_index_, static_cast<uint32_t>(instance));
-        host_.stream << pipeline_.draw(target, host_.depth, vertex_buffer_, index_buffer_, indices_per_instance,
-                                       true, instance == 0,
-                                       ocarina::make_float4(0.5f, 0.5f, 0.5f, 1.f), 1.f,
-                                       static_cast<uint32_t>(instance) * indices_per_instance,
-                                       static_cast<int32_t>(instance) * static_cast<int32_t>(vertices_per_instance));
+        const auto &pipeline = pipelines_[material_clearcoat_[instance] != 0u];
+        program_.set(material_index_, static_cast<uint32_t>(instance));
+        const auto args = program_.parameters();
+        const ::RasterPipeline<>::DrawInfo draw{
+            host_.color, host_.depth, vertex_buffer_, index_buffer_, indices_per_instance,
+            true, instance == 0, {0.5f, 0.5f, 0.5f, 1.f}, 1.f,
+            static_cast<uint32_t>(instance) * indices_per_instance,
+            static_cast<int32_t>(instance * vertices_per_instance)};
+        host_.gpu << pipeline.drawIndexed(draw, args.push, args.bindings, args.uniform);
     }
-    host_.stream << ocarina::commit();
     raster_example::finish_frame(host_);
 }

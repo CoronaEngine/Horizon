@@ -1,17 +1,18 @@
-#include "tests/backend_test.h"
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 
 #include "core/stl.h"
-#include "dsl/dsl.h"
 #include "math/base.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
+#include <Horizon.h>
+#include "dsl/compiler/compute.h"
 
 using namespace ocarina;
 
 namespace {
+
+constexpr auto storage_buffer = HardwareBuffer::Usage::StorageBuffer;
 
 [[nodiscard]] size_t pixel_index(uint2 res, uint x, uint y) {
     return static_cast<size_t>(y) * res.x + x;
@@ -81,7 +82,7 @@ void log_sample_mismatch(uint index, float2 uv, float4 actual, float4 expected) 
                        (gy + 0.4f) / 4.7f);
 }
 
-int test_texture_read_write(Device &device, Stream &stream) {
+int test_texture_read_write(HardwareExecutor &gpu) {
     std::cout << "=== test_texture_read_write ===" << std::endl;
     int failures = 0;
 
@@ -95,9 +96,9 @@ int test_texture_read_write(Device &device, Stream &stream) {
         }
     }
 
-    auto src = device.create_texture2d(res, PixelStorage::FLOAT4, "test_texture_read_write_src");
-    auto dst = device.create_texture2d(res, PixelStorage::FLOAT4, "test_texture_read_write_dst");
-    src.upload_immediately(host_src.data());
+    HardwareImage src(res.x, res.y, HardwareImage::Format::RGBA32_FLOAT, HardwareImage::Usage::SampledStorageImage);
+    HardwareImage dst(res.x, res.y, HardwareImage::Format::RGBA32_FLOAT, HardwareImage::Usage::SampledStorageImage);
+    gpu << src.copyFrom(host_src.data());
 
     Kernel kernel = [&](Texture2DVar input, Texture2DVar output) {
         Uint2 xy = dispatch_idx().xy();
@@ -110,11 +111,17 @@ int test_texture_read_write(Device &device, Stream &stream) {
         output.write(transformed, xy);
     };
 
-    auto shader = device.compile(kernel, "test_texture_read_write");
-    stream << shader(src, dst).dispatch(res)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_texture_read_write");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(res, src, dst);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    HardwareBuffer readback(dst.transferByteSize(), storage_buffer);
+    gpu << dst.copyTo(readback);
+    gpu.commit().wait();
+    if (!readback.copyToData(host_dst))
+        throw std::runtime_error("Texture test readback failed");
 
     for (uint y = 0; y < res.y; ++y) {
         for (uint x = 0; x < res.x; ++x) {
@@ -133,7 +140,7 @@ int test_texture_read_write(Device &device, Stream &stream) {
     return failures;
 }
 
-int test_texture_sample(Device &device, Stream &stream) {
+int test_texture_sample(HardwareExecutor &gpu) {
     std::cout << "=== test_texture_sample ===" << std::endl;
     int failures = 0;
 
@@ -148,9 +155,11 @@ int test_texture_sample(Device &device, Stream &stream) {
         }
     }
 
-    auto tex = device.create_texture2d(res, PixelStorage::FLOAT4, "test_texture_sample_src");
-    auto out = device.create_buffer<float4>(sample_count, "test_texture_sample_out");
-    tex.upload_immediately(host_src.data());
+    HardwareImage tex(HardwareImage::CreateInfo{
+        .width = res.x, .height = res.y, .format = HardwareImage::Format::RGBA32_FLOAT,
+        .linearFiltering = true, .mirroredRepeat = true});
+    HardwareBuffer out(sample_count, sizeof(float4), storage_buffer);
+    gpu << tex.copyFrom(host_src.data());
 
     Kernel kernel = [&](Texture2DVar input, BufferVar<float4> output, Uint count) {
         Uint index = dispatch_id();
@@ -164,11 +173,15 @@ int test_texture_sample(Device &device, Stream &stream) {
         };
     };
 
-    auto shader = device.compile(kernel, "test_texture_sample");
-    stream << shader(tex, out, sample_count).dispatch(sample_count)
-           << out.download(host_samples.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_texture_sample");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(sample_count, tex, out, sample_count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!out.copyToData(host_samples))
+        throw std::runtime_error("Texture test readback failed");
 
     for (uint index = 0; index < sample_count; ++index) {
         float2 uv = sample_uv(index);
@@ -189,13 +202,11 @@ int test_texture_sample(Device &device, Stream &stream) {
 }// namespace
 
 int main() {
-    RHIContext &context = RHIContext::instance();
-    Device device = create_test_device();
-    Stream stream = device.create_stream();
+    HardwareExecutor gpu;
 
     int total_failures = 0;
-    total_failures += test_texture_read_write(device, stream);
-    total_failures += test_texture_sample(device, stream);
+    total_failures += test_texture_read_write(gpu);
+    total_failures += test_texture_sample(gpu);
 
     if (total_failures != 0) {
         std::cerr << "[test-texture-readwrite] failed with " << total_failures << " mismatches" << std::endl;

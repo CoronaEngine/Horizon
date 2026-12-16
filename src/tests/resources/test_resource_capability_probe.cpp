@@ -1,11 +1,12 @@
-#include "tests/backend_test.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
+#include <Horizon.h>
+#include "dsl/compiler/compute.h"
+#include "texture_formats.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <stdexcept>
 #include <limits>
 #include <sstream>
 #include <type_traits>
@@ -14,13 +15,10 @@ using namespace ocarina;
 
 namespace {
 
+constexpr auto storage_buffer = HardwareBuffer::Usage::StorageBuffer;
+
 template<uint Dimension>
-auto make_texture(Device &device, uint3 extent, PixelStorage storage) {
-    if constexpr (Dimension == 2u)
-        return device.create_texture2d(make_uint2(extent.x, extent.y), storage);
-    else
-        return device.create_texture3d(extent, storage);
-}
+using TextureArg = std::conditional_t<Dimension == 2u, Texture2D, Texture3D>;
 
 template<typename Pixel>
 auto &component(Pixel &pixel, uint channel) {
@@ -28,24 +26,26 @@ auto &component(Pixel &pixel, uint channel) {
     else return pixel[channel];
 }
 
-// A view-relative offset must compose with its base view offset, exactly as it
-// does for BufferView::copy_from/upload. This is a shared RHI capability probe:
-// a failure in both backends is still a failure against the CPU oracle.
+// Compose the typed argument view base and the relative transfer offset.
 template<uint Dimension>
-int probe_texture_buffer_view(Device &device, std::ostream &diagnostics) {
+int probe_texture_buffer_view(std::ostream &diagnostics) {
     constexpr uint3 extent = make_uint3(3u, 2u, Dimension == 2u ? 1u : 2u);
     constexpr uint count = extent.x * extent.y * extent.z;
     constexpr uint prefix = 5u;
     constexpr uint relative_offset = 2u;
     vector<uint> source(prefix + relative_offset + count + 3u);
     for (uint i = 0; i < source.size(); ++i) source[i] = 1009u + i * 73u;
-    auto buffer = device.create_buffer<uint>(source.size());
-    auto texture = make_texture<Dimension>(device, extent, PixelStorage::UINT1);
-    auto view = buffer.view(prefix, relative_offset + count);
+    HardwareBuffer buffer(source, storage_buffer);
+    HardwareImage texture(test::texture_info(extent, Dimension, PixelStorage::UINT1));
+    const Buffer<uint> view{buffer, prefix, relative_offset + count};
     vector<uint> actual(count);
-    auto stream = device.create_stream();
-    stream << buffer.upload(source.data()) << texture.copy_from_buffer(view, relative_offset)
-           << texture.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    gpu << buffer.copyTo(texture, view.view(relative_offset, count).offset_in_byte());
+    HardwareBuffer readback(texture.transferByteSize(), storage_buffer);
+    gpu << texture.copyTo(readback);
+    gpu.commit().wait();
+    if (!readback.copyToData(actual))
+        throw std::runtime_error("Texture test readback failed");
     int failures = 0;
     for (uint i = 0; i < count; ++i) {
         const uint expected = source[prefix + relative_offset + i];
@@ -59,7 +59,7 @@ int probe_texture_buffer_view(Device &device, std::ostream &diagnostics) {
 // DSL returns zero for every absent channel, including alpha. Preserve that
 // observed backend contract for both direct and bindless sample(4).
 template<typename Pixel, uint Dimension>
-int probe_narrow_channels(Device &device, std::ostream &diagnostics) {
+int probe_narrow_channels(std::ostream &diagnostics) {
     constexpr uint channels = type_dimension_v<Pixel>;
     constexpr bool normalized = std::is_same_v<type_element_t<Pixel>, uchar>;
     constexpr uint3 extent = make_uint3(2u, 2u, Dimension == 2u ? 1u : 2u);
@@ -75,11 +75,13 @@ int probe_narrow_channels(Device &device, std::ostream &diagnostics) {
                                     (float((i / 2u) % 2u) + 0.5f) / 2.f,
                                     Dimension == 2u ? 0.5f : (float(i / 4u) + 0.5f) / 2.f);
     }
-    auto texture = make_texture<Dimension>(device, extent, PixelStorageImpl<Pixel>::storage);
-    auto bindless = device.create_bindless_array();
+    constexpr auto storage = PixelStorageImpl<Pixel>::storage;
+    HardwareImage image(test::texture_info(extent, Dimension, storage));
+    TextureArg<Dimension> texture{image, storage};
+    BindlessArray bindless;
     bindless.emplace(texture);
-    auto coordinates = device.create_buffer<float3>(count);
-    auto output = device.create_buffer<float4>(count * 2u);
+    HardwareBuffer coordinates(positions, storage_buffer);
+    HardwareBuffer output(count * 2u, sizeof(float4), storage_buffer);
     using TextureVar = std::conditional_t<Dimension == 2u, Texture2DVar, Texture3DVar>;
     Kernel kernel = [&bindless](TextureVar texture, BufferVar<float3> coordinates, BufferVar<float4> out) {
         Uint i = dispatch_id();
@@ -98,12 +100,18 @@ int probe_narrow_channels(Device &device, std::ostream &diagnostics) {
         out.write(i * 2u, direct);
         out.write(i * 2u + 1u, indexed);
     };
-    auto shader = device.compile(kernel, "resource-probe-narrow-texture");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "resource-probe-narrow-texture");
+    const ComputePipeline<> pipeline{shader.variant().compute};
     vector<float4> actual(count * 2u);
-    auto stream = device.create_stream();
-    stream << texture.upload(pixels.data()) << bindless.upload_handles()
-           << coordinates.upload(positions.data()) << shader(texture, coordinates, output).dispatch(count)
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    gpu << image.copyFrom(pixels.data());
+    const auto args = shader.encode(count, texture, coordinates, output);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!output.copyToData(actual))
+        throw std::runtime_error("Texture test readback failed");
     int failures = 0;
     for (uint i = 0; i < count; ++i)
         for (uint c = 0; c < 4u; ++c) {
@@ -124,7 +132,7 @@ int probe_narrow_channels(Device &device, std::ostream &diagnostics) {
 // image's storage channels. Use raw words (including NaN payloads and signed
 // zero) so a float conversion or an incorrect texel coordinate cannot pass.
 template<typename Word, uint Dimension>
-int probe_uint_reinterpret(Device &device, PixelStorage storage, std::ostream &diagnostics) {
+int probe_uint_reinterpret(PixelStorage storage, std::ostream &diagnostics) {
     constexpr uint word_channels = type_dimension_v<Word>;
     constexpr uint3 extent = make_uint3(16u, 3u, Dimension == 2u ? 1u : 2u);
     const uint storage_channels = 1u << (uint(storage) % 3u);
@@ -146,11 +154,12 @@ int probe_uint_reinterpret(Device &device, PixelStorage storage, std::ostream &d
                     component(values[i], c) = patterns[(i * word_channels + c + 5u) % 12u];
                 }
             }
-    auto input = make_texture<Dimension>(device, extent, storage);
-    auto target = make_texture<Dimension>(device, extent, storage);
-    auto positions = device.create_buffer<uint3>(count);
-    auto replacement = device.create_buffer<Word>(count);
-    auto output = device.create_buffer<Word>(count * 2u);
+    const auto info = test::texture_info(extent, Dimension, storage);
+    HardwareImage input_image(info), target_image(info);
+    TextureArg<Dimension> input{input_image, storage}, target{target_image, storage};
+    HardwareBuffer positions(coordinates, storage_buffer);
+    HardwareBuffer replacement(values, storage_buffer);
+    HardwareBuffer output(count * 2u, sizeof(Word), storage_buffer);
     using TextureVar = std::conditional_t<Dimension == 2u, Texture2DVar, Texture3DVar>;
     // BindlessArrayTexture exposes sampling only; raw surface reads use the
     // public typed texture argument API. Bindless sampling is covered above.
@@ -178,23 +187,36 @@ int probe_uint_reinterpret(Device &device, PixelStorage storage, std::ostream &d
         else
             out.write(count + i, target.template read<Word>(p.x, p.y, p.z));
     };
-    auto write_shader = device.compile(writer, "resource-probe-uint-surface-write");
-    auto read_shader = device.compile(reader, "resource-probe-uint-surface-read");
+    auto write_shader = compile_kernel(writer, ComputePipeline<>::capabilities(), "resource-probe-uint-surface-write");
+    if (component_bytes == sizeof(uint) && word_channels < storage_channels)
+        write_shader.texture_locks = HardwareBuffer(std::vector<uint>(TextureDesc::write_lock_count), storage_buffer);
+    const ComputePipeline<> write_pipeline{write_shader.variant().compute};
+    auto read_shader = compile_kernel(reader, ComputePipeline<>::capabilities(), "resource-probe-uint-surface-read");
+    const ComputePipeline<> read_pipeline{read_shader.variant().compute};
     vector<Word> actual(count * 2u);
-    auto stream = device.create_stream();
-    stream << input.upload(source.data()) << positions.upload(coordinates.data())
-           << replacement.upload(values.data());
+    HardwareExecutor gpu;
+    gpu << input_image.copyFrom(source.data());
     int failures = 0;
     // Permuted invocations write independent components of a wider texel,
     // including components reached by different 32-thread workgroups.
     // Repeat after clearing to catch lost read/modify/write updates and locks
     // left held by an earlier dispatch. No accesses overlap at byte granularity.
+    HardwareBuffer readback(target_image.transferByteSize(), storage_buffer);
     for (uint iteration = 0; iteration < 3u; ++iteration) {
-        stream << target.upload(cleared.data())
-               << write_shader(input, target, positions, replacement, output, count).dispatch(count)
-               << read_shader(target, positions, output, count).dispatch(count)
-               << output.download(actual.data()) << target.download(downloaded.data())
-               << synchronize() << commit();
+        gpu << target_image.copyFrom(cleared.data());
+        const auto write_args = write_shader.encode(count, input, target, positions, replacement, output, count);
+        for (const auto &part : write_args.parts)
+            gpu << write_pipeline.dispatch(part.groups, part.push, write_args.bindings, write_args.uniform,
+                                           write_args.arguments, write_args.address_offset, write_args.pointers);
+        const auto read_args = read_shader.encode(count, target, positions, output, count);
+        for (const auto &part : read_args.parts)
+            gpu << read_pipeline.dispatch(part.groups, part.push, read_args.bindings, read_args.uniform,
+                                          read_args.arguments, read_args.address_offset, read_args.pointers);
+        gpu << target_image.copyTo(readback);
+        gpu.commit().wait();
+        if (!output.copyToData(actual) ||
+            !readback.copyToData(downloaded))
+            throw std::runtime_error("Texture test readback failed");
         auto compare = [&](uint actual_value, uint expected, uint index, uint channel, uint path) {
             if (actual_value == expected) return;
             if (failures < 12)
@@ -220,14 +242,14 @@ int probe_uint_reinterpret(Device &device, PixelStorage storage, std::ostream &d
 }
 
 template<uint Dimension>
-int probe_uint_reinterpret_formats(Device &device, std::ostream &diagnostics) {
+int probe_uint_reinterpret_formats(std::ostream &diagnostics) {
     int failures = 0;
     for (PixelStorage storage : {PixelStorage::BYTE1, PixelStorage::BYTE2, PixelStorage::BYTE4,
                                  PixelStorage::FLOAT1, PixelStorage::FLOAT2, PixelStorage::FLOAT4,
                                  PixelStorage::UINT1, PixelStorage::UINT2, PixelStorage::UINT4}) {
-        failures += probe_uint_reinterpret<uint, Dimension>(device, storage, diagnostics);
-        failures += probe_uint_reinterpret<uint2, Dimension>(device, storage, diagnostics);
-        failures += probe_uint_reinterpret<uint4, Dimension>(device, storage, diagnostics);
+        failures += probe_uint_reinterpret<uint, Dimension>(storage, diagnostics);
+        failures += probe_uint_reinterpret<uint2, Dimension>(storage, diagnostics);
+        failures += probe_uint_reinterpret<uint4, Dimension>(storage, diagnostics);
     }
     return failures;
 }
@@ -265,7 +287,7 @@ double linear_reference(const vector<float4> &pixels, uint3 extent, float3 uv,
 }
 
 template<uint Dimension>
-int probe_linear_fraction(Device &device, std::ostream &diagnostics) {
+int probe_linear_fraction(std::ostream &diagnostics) {
     constexpr uint3 extent = make_uint3(4u, 3u, Dimension == 2u ? 1u : 3u);
     vector<float4> pixels(extent.x * extent.y * extent.z);
     float low[4], high[4];
@@ -284,11 +306,13 @@ int probe_linear_fraction(Device &device, std::ostream &diagnostics) {
     for (uint i = 0; i < count; ++i)
         positions[i] = make_float3(axes[i], axes[(i * 3u + 1u) % count],
                                     Dimension == 2u ? 0.5f : axes[(i * 7u + 2u) % count]);
-    auto texture = make_texture<Dimension>(device, extent, PixelStorage::FLOAT4);
-    auto bindless = device.create_bindless_array();
+    constexpr auto storage = PixelStorage::FLOAT4;
+    HardwareImage image(test::texture_info(extent, Dimension, storage));
+    TextureArg<Dimension> texture{image, storage};
+    BindlessArray bindless;
     bindless.emplace(texture);
-    auto coordinates = device.create_buffer<float3>(count);
-    auto output = device.create_buffer<float4>(count * 2u);
+    HardwareBuffer coordinates(positions, storage_buffer);
+    HardwareBuffer output(count * 2u, sizeof(float4), storage_buffer);
     using TextureVar = std::conditional_t<Dimension == 2u, Texture2DVar, Texture3DVar>;
     Kernel kernel = [&bindless](TextureVar texture, BufferVar<float3> coordinates, BufferVar<float4> out) {
         Uint i = dispatch_id();
@@ -307,12 +331,18 @@ int probe_linear_fraction(Device &device, std::ostream &diagnostics) {
         out.write(i * 2u, direct);
         out.write(i * 2u + 1u, indexed);
     };
-    auto shader = device.compile(kernel, "resource-probe-fractional-texture-filter");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "resource-probe-fractional-texture-filter");
+    const ComputePipeline<> pipeline{shader.variant().compute};
     vector<float4> actual(count * 2u);
-    auto stream = device.create_stream();
-    stream << texture.upload(pixels.data()) << bindless.upload_handles()
-           << coordinates.upload(positions.data()) << shader(texture, coordinates, output).dispatch(count)
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor gpu;
+    gpu << image.copyFrom(pixels.data());
+    const auto args = shader.encode(count, texture, coordinates, output);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!output.copyToData(actual))
+        throw std::runtime_error("Texture test readback failed");
     int failures = 0;
     for (uint i = 0; i < count; ++i)
         for (uint c = 0; c < 4u; ++c) {
@@ -355,25 +385,24 @@ int main(int argc, char **argv) {
     diagnostics << std::setprecision(17);
     int failures = 0;
     {
-        auto device = create_test_device();
         if (view) {
-            failures += probe_texture_buffer_view<2u>(device, diagnostics);
-            failures += probe_texture_buffer_view<3u>(device, diagnostics);
+            failures += probe_texture_buffer_view<2u>(diagnostics);
+            failures += probe_texture_buffer_view<3u>(diagnostics);
         } else if (narrow) {
-            failures += probe_narrow_channels<float, 2u>(device, diagnostics);
-            failures += probe_narrow_channels<float2, 2u>(device, diagnostics);
-            failures += probe_narrow_channels<uchar, 2u>(device, diagnostics);
-            failures += probe_narrow_channels<uchar2, 2u>(device, diagnostics);
-            failures += probe_narrow_channels<float, 3u>(device, diagnostics);
-            failures += probe_narrow_channels<float2, 3u>(device, diagnostics);
-            failures += probe_narrow_channels<uchar, 3u>(device, diagnostics);
-            failures += probe_narrow_channels<uchar2, 3u>(device, diagnostics);
+            failures += probe_narrow_channels<float, 2u>(diagnostics);
+            failures += probe_narrow_channels<float2, 2u>(diagnostics);
+            failures += probe_narrow_channels<uchar, 2u>(diagnostics);
+            failures += probe_narrow_channels<uchar2, 2u>(diagnostics);
+            failures += probe_narrow_channels<float, 3u>(diagnostics);
+            failures += probe_narrow_channels<float2, 3u>(diagnostics);
+            failures += probe_narrow_channels<uchar, 3u>(diagnostics);
+            failures += probe_narrow_channels<uchar2, 3u>(diagnostics);
         } else if (reinterpret) {
-            failures += probe_uint_reinterpret_formats<2u>(device, diagnostics);
-            failures += probe_uint_reinterpret_formats<3u>(device, diagnostics);
+            failures += probe_uint_reinterpret_formats<2u>(diagnostics);
+            failures += probe_uint_reinterpret_formats<3u>(diagnostics);
         } else {
-            failures += probe_linear_fraction<2u>(device, diagnostics);
-            failures += probe_linear_fraction<3u>(device, diagnostics);
+            failures += probe_linear_fraction<2u>(diagnostics);
+            failures += probe_linear_fraction<3u>(diagnostics);
         }
     }
     // Finish all resource/device destruction before emitting the diagnostics in

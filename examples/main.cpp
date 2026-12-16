@@ -95,6 +95,7 @@ int main(int argc, char** argv)
                         running = false;
                     }
                 }
+                if (!running) break;
                 example->run(static_cast<float>(seconds));
                 const auto now = std::chrono::steady_clock::now();
                 const double dt = std::chrono::duration<double>(now - previous).count();

@@ -1,0 +1,96 @@
+#pragma once
+
+#include "ast/function.h"
+#include "shader_program.h"
+#include <array>
+#include <functional>
+#include <memory>
+#include <mutex>
+
+namespace slang { struct IGlobalSession; struct ISession; }
+
+namespace ocarina {
+
+// Resolved once from the public hardware capabilities. Compilation and cache
+// lookup never need a graphics context, a queue, or a native device handle.
+struct SlangCompilerConfig {
+    fs::path builtin_directory;
+    fs::path cache_directory;
+    bool supports_warp32{};
+    bool supports_native_float32_fma{};
+    bool has_ray_query{};
+    bool has_ray_tracing_pipeline{};
+    bool preserve_float32{};
+    bool preserve_float16{};
+    uint32_t rte_widths{}; // Bits 0, 1 and 2 select 16-, 32- and 64-bit floats.
+    bool independent_float32_rounding{};
+    bool code_obfuscation{};
+    bool operator==(const SlangCompilerConfig &) const = default;
+};
+
+struct ShaderCompilationContext {
+    ShaderCompileOptions options{};
+    ShaderExecutionMode execution_mode{ShaderExecutionMode::Compute};
+    string description;
+};
+
+// One stage of a branch-pruned shader: the shared type header module, the core
+// module, and for each host-value `$if` a true and a false branch module
+// compiled once. link() selects one module per branch, links the combination in
+// the stage's Slang session and returns its SPIR-V; combinations are cached in
+// memory and on disk.
+class OC_GENERATOR_API SlangPrunedStage {
+public:
+    struct State;
+    explicit SlangPrunedStage(std::shared_ptr<State> state) noexcept;
+    ~SlangPrunedStage() noexcept;
+    SlangPrunedStage(const SlangPrunedStage &) = delete;
+    SlangPrunedStage &operator=(const SlangPrunedStage &) = delete;
+
+    [[nodiscard]] ShaderProgram link(const vector<bool> &conditions) const noexcept;
+    [[nodiscard]] const vector<std::function<bool()>> &conditions() const noexcept;
+
+private:
+    std::shared_ptr<State> state_;
+};
+
+class OC_GENERATOR_API SlangShaderCompiler {
+private:
+    const SlangCompilerConfig config_;
+    // Shared with compiled pruned stages so runtime variant linking and new
+    // compilations serialize access to the Slang global session.
+    mutable std::shared_ptr<std::mutex> compile_mutex_{std::make_shared<std::mutex>()};
+    mutable slang::IGlobalSession *global_session_{};
+    mutable std::array<slang::ISession *, 4> sessions_{};
+
+    slang::ISession *session_for(ShaderExecutionMode mode) const noexcept;
+    slang::ISession *create_session(ShaderExecutionMode mode, const Function *first = nullptr,
+                                    const Function *second = nullptr) const noexcept;
+    [[nodiscard]] std::shared_ptr<SlangPrunedStage> compile_pruned_impl(
+        const Function &vertex, const Function &fragment, bool raster, bool vertex_stage,
+        uint3 workgroup_size, const ShaderCompilationContext &context) const noexcept;
+
+public:
+    explicit SlangShaderCompiler(SlangCompilerConfig config) noexcept;
+    SlangShaderCompiler(const SlangShaderCompiler &) = delete;
+    SlangShaderCompiler &operator=(const SlangShaderCompiler &) = delete;
+    ~SlangShaderCompiler() noexcept;
+
+    [[nodiscard]] ShaderProgram compile_program(const Function &function, uint3 workgroup_size,
+                                                  const ShaderCompilationContext &context) const noexcept;
+
+    // Compile the vertex/fragment pair the Ocarina raster code generator emits.
+    // The returned program holds one module per stage in that order.
+    [[nodiscard]] ShaderProgram compile_raster_program(const Function &vertex, const Function &fragment,
+                                                         const ShaderCompilationContext &context) const noexcept;
+
+    // Branch pruning: compile the shared header/core and all branch modules once
+    // and return a stage that can link a condition combination on demand.
+    [[nodiscard]] std::shared_ptr<SlangPrunedStage> compile_pruned_stage(
+        const Function &function, uint3 workgroup_size, const ShaderCompilationContext &context) const noexcept;
+    [[nodiscard]] std::shared_ptr<SlangPrunedStage> compile_pruned_raster_stage(
+        const Function &vertex, const Function &fragment, bool vertex_stage,
+        const ShaderCompilationContext &context) const noexcept;
+};
+
+}// namespace ocarina

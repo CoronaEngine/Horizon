@@ -1,7 +1,5 @@
 #include "tests/backend_test.h"
 #include "tests/codegen/slang_diagnostic_source.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -21,10 +19,9 @@ void require(bool condition, const char *message) {
 
 int main() {
     test::SlangDiagnosticSource diagnostic{"shared-array"};
-    auto device = create_test_device();
     static constexpr uint width = 32u, height = 8u, lanes = 128u;
-    auto values = device.create_buffer<float4>(width * height);
-    auto identities = device.create_buffer<uint4>(width * height);
+    HardwareBuffer values(width * height, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer identities(width * height, sizeof(uint4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> out_values, BufferVar<uint4> out_identities) {
         SharedArray<float4, lanes> shared_values;
         SharedArray<uint4, lanes> shared_identities;
@@ -43,7 +40,8 @@ int main() {
     for (const auto &var : kernel.function()->shared_vars()) {
         require(var.tag() == Variable::Tag::SHARED, "allocation has per-thread storage class");
     }
-    auto shader = device.compile(kernel, "shared-array-neighbor-exchange");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "shared-array-neighbor-exchange");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     const auto source = diagnostic.compute_main();
     const auto main = source.find("void main");
     require(main != string::npos, "generated entry point missing");
@@ -58,10 +56,14 @@ int main() {
     }
     vector<float4> actual_values(width * height);
     vector<uint4> actual_identities(width * height);
-    auto stream = device.create_stream();
-    stream << shader(values, identities).dispatch(width, height)
-           << values.download(actual_values.data()) << identities.download(actual_identities.data())
-           << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(make_uint2(width, height), values, identities); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!values.copyToData(actual_values)) throw std::runtime_error("Failed to read values");
+    if (!identities.copyToData(actual_identities)) throw std::runtime_error("Failed to read identities");
     for (uint y = 0u; y < height; ++y) {
         for (uint x = 0u; x < width; ++x) {
             uint lane = y * 16u + x % 16u;

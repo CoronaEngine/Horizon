@@ -1,8 +1,7 @@
 #include "tests/backend_test.h"
 #include "dsl/dsl.h"
 #include "math/transform.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
+#include "tests/runtime/trace_fixture.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -101,7 +100,7 @@ vector<float3> world_triangles(const vector<float4x4> &transforms) {
     return world;
 }
 
-void render(Device &device, Stream &stream, const Accel &accel,
+void render(HardwareExecutor &gpu, const Accel &accel,
             const vector<float4x4> &transforms, const char *name) {
     const auto world = world_triangles(transforms);
     const vector<float3> colors{make_float3(.72f, .68f, .6f), make_float3(.8f, .15f, .1f), make_float3(.1f, .35f, .8f)};
@@ -115,12 +114,9 @@ void render(Device &device, Stream &stream, const Accel &accel,
         const float v = (1.f - (y + .613f) / height * 2.f) * .48f;
         rays.emplace_back(camera, normalize(forward + right * u + up * v));
     }
-    auto ray_buffer = device.create_buffer<Ray>(pixel_count, "render-primary-rays");
-    auto world_buffer = device.create_buffer<float3>(world.size(), "render-world-triangles");
-    auto color_buffer = device.create_buffer<float3>(colors.size(), "render-materials");
-    auto hit_buffer = device.create_buffer<TriangleHit>(pixel_count, "render-primary-hits");
-    auto output = device.create_buffer<float4>(pixel_count, "render-color");
-    stream << ray_buffer.upload(rays.data()) << world_buffer.upload(world.data()) << color_buffer.upload(colors.data());
+    HardwareBuffer ray_buffer(rays, test::storage), world_buffer(world, test::storage), color_buffer(colors, test::storage);
+    HardwareBuffer hit_buffer(pixel_count, sizeof(TriangleHit), test::storage);
+    HardwareBuffer output(pixel_count, sizeof(float4), test::storage);
     Kernel kernel = [&accel](BufferVar<Ray> ray_data, BufferVar<float3> world_data,
                              BufferVar<float3> materials, BufferVar<TriangleHit> hits, BufferVar<float4> image) {
         Uint i = dispatch_id();
@@ -150,11 +146,21 @@ void render(Device &device, Stream &stream, const Accel &accel,
         };
         image.write(i, make_float4(color, 1.f));
     };
-    auto shader = device.compile(kernel, "box-render-parity");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "box-render-parity");
     vector<float4> pixels(pixel_count);
     vector<TriangleHit> hits(pixel_count);
-    stream << shader(ray_buffer, world_buffer, color_buffer, hit_buffer, output).dispatch(pixel_count)
-           << output.download(pixels.data()) << hit_buffer.download(hits.data()) << synchronize() << commit();
+    auto run = [&](const auto &pipeline) {
+        const auto args = shader.encode(pixel_count, ray_buffer, world_buffer, color_buffer, hit_buffer, output);
+        for (const auto &part : args.parts)
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
+    };
+    const auto &variant = shader.variant();
+    if (shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline) run(RayTracePipeline<>(variant.rays));
+    else run(ComputePipeline<>(variant.compute));
+    gpu.commit().wait();
+    require(output.copyToData(pixels), "failed to read output");
+    require(hit_buffer.copyToData(hits), "failed to read hit_buffer");
     save_image(name, pixels);
     uint hit_count = 0, mismatches = 0;
     float max_error = 0.f;
@@ -184,34 +190,45 @@ void render(Device &device, Stream &stream, const Accel &accel,
     require(mismatches == 0, "render RGB differs from independent CPU reference");
 }
 
-void scene(Device &device, vector<float4x4> transforms, bool update) {
-    auto stream = device.create_stream();
-    auto vb = device.create_buffer<float3>(vertices.size(), "box-vertices");
-    auto ib = device.create_buffer<uint3>(triangles.size(), "box-triangles");
-    stream << vb.upload(vertices.data()) << ib.upload(triangles.data()) << synchronize() << commit();
-    auto accel = device.create_accel(FAST_UPDATE);
-    for (auto transform : transforms) {
-        auto mesh = device.create_mesh(vb.view(), ib.view(), FAST_TRACE, DISABLE_ANYHIT);
-        stream << mesh.build_bvh() << synchronize() << commit();
-        accel.add_instance(ocarina::move(mesh), transform);
+void scene(bool software, vector<float4x4> transforms, bool update) {
+    HardwareExecutor gpu;
+    std::vector<Triangle> packed;
+    for (auto t : triangles) packed.emplace_back(t.x, t.y, t.z);
+    Accel accel;
+    test::NativeAS mesh, tlas;
+    if (software) {
+        const auto geometry = build_software_mesh(vertices, packed);
+        const auto layout = test::software_scene(geometry, transforms);
+        accel = Accel{layout, HardwareBuffer(layout.bytes, test::storage),
+                      std::array{HardwareBuffer(geometry.bytes, test::storage)}};
+    } else {
+        gpu << mesh.build(HardwareBuffer(vertices, test::storage), HardwareBuffer(packed, test::storage),
+                          test::triangle_range(vertices.size(), packed.size()));
+        gpu << tlas.build(test::instances(mesh, transforms), update);
+        accel = Accel{tlas};
     }
-    stream << accel.build_bvh() << synchronize() << commit();
-    render(device, stream, accel, transforms, update ? "boxes" : "single-box");
+    render(gpu, accel, transforms, update ? "boxes" : "single-box");
     if (update) {
         transforms[1] = translation<H>(-.5f, .25f, .55f) * rotation_y<H>(-31.f) * scale<H>(.8f, 1.5f, .7f);
-        accel.set_transform(1u, transforms[1]);
-        stream << accel.update_bvh() << synchronize() << commit();
-        render(device, stream, accel, transforms, "boxes-refit");
+        if (software) {
+            const auto geometry = build_software_mesh(vertices, packed);
+            const auto layout = test::software_scene(geometry, transforms);
+            accel = Accel{layout, HardwareBuffer(layout.bytes, test::storage),
+                          std::array{HardwareBuffer(geometry.bytes, test::storage)}};
+        } else {
+            gpu << tlas.update(test::instances(mesh, transforms), tlas);
+            accel = Accel{tlas};
+        }
+        render(gpu, accel, transforms, "boxes-refit");
     }
 }
 } // namespace
 
 int main() {
-    auto device = create_test_device();
-    if (skip_without_feature(device.supports_raytracing(), "ray tracing")) return 77;
-    device.init_rtx();
-    scene(device, {make_float4x4(1.f)}, false);
-    scene(device, {translation<H>(0.f, -.65f, 0.f) * scale<H>(5.f, .2f, 4.f),
+    const auto caps = trace_capabilities(::ComputePipeline<>::capabilities());
+    if (skip_without_feature(test::has_tracing(caps), "ray tracing")) return 77;
+    scene(caps.software, {make_float4x4(1.f)}, false);
+    scene(caps.software, {translation<H>(0.f, -.65f, 0.f) * scale<H>(5.f, .2f, 4.f),
                    translation<H>(-.65f, -.05f, .15f) * rotation_y<H>(23.f) * scale<H>(.9f, 1.f, .7f),
                    translation<H>(.65f, .1f, -.35f) * rotation_y<H>(-17.f) * scale<H>(.75f, 1.3f, .85f)}, true);
 }

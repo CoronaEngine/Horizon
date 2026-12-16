@@ -3,6 +3,7 @@
 #include "horizon/core/logging.h"
 #include "ResourceAccess.h"
 #include <algorithm>
+#include <mutex>
 
 namespace {
 VkSemaphoreSubmitInfo timelineSubmitInfo(VkSemaphore semaphore, uint64_t value)
@@ -43,10 +44,11 @@ HardwareExecutorVulkan::~HardwareExecutorVulkan()
 {
     if (!deferredReleaseQueue.empty())
     {
-        const auto result = waitTimeline(hardwareContext->deviceManager.getLogicalDevice(),
-                                         lastSubmission.queue->timelineSemaphore, lastSubmission.value);
-        if (result != VK_SUCCESS)
-            CFW_LOG_ERROR("Executor teardown wait failed with {}", static_cast<int>(result));
+        try {
+            waitForAllDeferredResources();
+        } catch (const std::exception& error) {
+            CFW_LOG_ERROR("Executor teardown failed: {}", error.what());
+        }
     }
 }
 

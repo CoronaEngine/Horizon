@@ -3,10 +3,33 @@
 //
 
 #include "../dsl.h"
+#include <cstdlib>
 
 namespace ocarina {
 
 OC_MAKE_INSTANCE_FUNC_DEF(Env, s_env)
+
+namespace {
+void register_diagnostic_cleanup() {
+    // Env can be created by a CPU-only AST before the hardware context exists.
+    // Register only after the first allocation so the device outlives the buffers.
+    static const int registered = std::atexit(&Env::destroy_instance);
+    (void)registered;
+}
+}// namespace
+
+void Printer::init(const HardwareBuffer &buffer) {
+    Buffer<uint> words{buffer};
+    if (words.size() == 0 || words.size() > UINT32_MAX)
+        throw std::invalid_argument("Printer requires a valid word capacity including a counter");
+    buffer_ = std::move(words);
+    register_diagnostic_cleanup();
+}
+
+void Debugger::init(const HardwareBuffer &buffer) {
+    data_ = Buffer<DebugData>{buffer, 0, 1};
+    register_diagnostic_cleanup();
+}
 
 void clear_global_vars() noexcept {
     Env::instance().clear_global_vars();

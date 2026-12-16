@@ -35,6 +35,7 @@ struct ResourceManager
     using ImageHardwareWrap = HardwareImage::Impl;
 
     static BufferHardwareWrap* get(const HardwareBuffer& buffer) { return buffer.impl_.get(); }
+    static VkDeviceAddress addressOf(const HardwareBuffer& handle);
     static ImageHardwareWrap* get(const HardwareImage& image) { return image.impl_.get(); }
 
     struct BindlessDescriptorSet
@@ -63,7 +64,8 @@ struct ResourceManager
                                                 VkImageUsageFlags imageUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                                 uint32_t arrayLayers = 1,
                                                 uint32_t mipLevels = 1,
-                                                VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL, bool cube = false);
+                                                VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL, bool cube = false,
+                                                uint32_t depth = 0);
     [[nodiscard]] VkImageView createImageView(ImageHardwareWrap &image, uint32_t layer = -1, uint32_t mipLevel = -1);
     void destroyImage(ImageHardwareWrap &image);
 
@@ -114,7 +116,7 @@ struct ResourceManager
     [[nodiscard]] VkShaderModule createShaderModule(const std::vector<unsigned int> &code);
 
 
-    BindlessDescriptorSet bindlessDescriptors[3];
+    BindlessDescriptorSet bindlessDescriptors[RuntimeShaderLayout::tableCount];
     
   private:
     // Minimal deferred destruction: the GPU handles are captured here and freed
@@ -167,10 +169,11 @@ struct ResourceManager
     VmaPool exportBufferPool{VK_NULL_HANDLE};
     VkSampler textureSampler{VK_NULL_HANDLE};
     VkSampler linearSampler{VK_NULL_HANDLE};
+    VkSampler mirroredSampler{VK_NULL_HANDLE}, mirroredLinearSampler{VK_NULL_HANDLE};
 
-    const uint32_t textureBinding{0};
-    const uint32_t storageBufferBinding{1};
-    const uint32_t storageImageBinding{2};
+    const uint32_t textureBinding{RuntimeShaderLayout::sampledImageSet};
+    const uint32_t storageBufferBinding{RuntimeShaderLayout::storageBufferSet};
+    const uint32_t storageImageBinding{RuntimeShaderLayout::storageImageSet};
 
     uint64_t deviceMemorySize{0};
     uint64_t hostSharedMemorySize{0};
@@ -205,10 +208,19 @@ struct HardwareBuffer::Impl
 
 struct HardwareImage::Impl
 {
+    Format format{};
+    Usage usage{};
     std::shared_ptr<ResourceManager::ImageAllocation> allocationOwner;
     VkImageLayout imageLayout{VK_IMAGE_LAYOUT_UNDEFINED};
     float pixelSize{0};
     ktm::uvec2 imageSize{0, 0};
+    uint32_t depth{};
+    bool compressed{};
+
+    VkExtent3D extent(uint32_t mip = 0) const
+    {
+        return {std::max(1u, imageSize.x >> mip), std::max(1u, imageSize.y >> mip), std::max(1u, depth >> mip)};
+    }
 
     VkFormat imageFormat{VK_FORMAT_MAX_ENUM};
     VkImageUsageFlags imageUsage{VK_IMAGE_USAGE_FLAG_BITS_MAX_ENUM};
@@ -233,6 +245,7 @@ struct HardwareImage::Impl
     int32_t sampledIndex{-1};
     bool cube{};
     bool linearFiltering{};
+    bool mirroredRepeat{};
 
     DeviceManager *device{nullptr};
     ResourceManager *resourceManager{nullptr};

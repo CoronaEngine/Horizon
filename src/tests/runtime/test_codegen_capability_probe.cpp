@@ -1,6 +1,4 @@
 #include "tests/backend_test.h"
-#include "dsl/dsl.h"
-#include "rhi/context.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -31,8 +29,8 @@ bool check(float actual, float expected, std::string_view operation, uint index)
     return passed;
 }
 
-bool inverse2(Device &device) {
-    auto output = device.create_buffer<float>(4u);
+bool inverse2() {
+    HardwareBuffer output(4u, sizeof(float), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float> out, Float4 columns) {
         auto m = make_float2x2(columns.x, columns.y, columns.z, columns.w);
         auto inv = inverse(m);
@@ -41,33 +39,43 @@ bool inverse2(Device &device) {
         out.write(2u, inv[1u][0u]);
         out.write(3u, inv[1u][1u]);
     };
-    auto shader = device.compile(kernel, "capability-inverse2");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-inverse2");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     array<float, 4> actual{};
     const array<float, 4> expected{0.6f, -0.2f, -0.7f, 0.4f};
-    auto stream = device.create_stream();
-    stream << shader(output, make_float4(4.f, 2.f, 7.f, 6.f)).dispatch(1u)
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, output, make_float4(4.f, 2.f, 7.f, 6.f)); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     bool passed = true;
     for (uint i = 0u; i < 4u; ++i) passed &= check(actual[i], expected[i], "inverse2", i);
     return passed;
 }
 
-bool determinant2(Device &device) {
-    auto output = device.create_buffer<float>(1u);
+bool determinant2() {
+    HardwareBuffer output(1u, sizeof(float), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float> out, Float4 columns) {
         auto m = make_float2x2(columns.x, columns.y, columns.z, columns.w);
         out.write(0u, determinant(m));
     };
-    auto shader = device.compile(kernel, "capability-determinant2");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-determinant2");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     float actual{};
-    auto stream = device.create_stream();
-    stream << shader(output, make_float4(4.f, 2.f, 7.f, 6.f)).dispatch(1u)
-           << output.download(&actual) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, output, make_float4(4.f, 2.f, 7.f, 6.f)); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(&actual, sizeof(actual))) throw std::runtime_error("Failed to read output");
     return check(actual, 10.f, "determinant2", 0u);
 }
 
-bool callable_storage_matrix(Device &device) {
-    auto matrices = device.create_buffer<float3x3>(1u);
+bool callable_storage_matrix() {
+    HardwareBuffer matrices(1u, sizeof(float3x3), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float3x3> values) {
         Callable mutate = [](Var<float3x3> &value) {
             value[1u][2u] += 7.f;
@@ -75,31 +83,37 @@ bool callable_storage_matrix(Device &device) {
         };
         mutate(values[0u]);
     };
-    auto shader = device.compile(kernel, "capability-callable-storage");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-callable-storage");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     auto original = make_float3x3(make_float3(1.f, 2.f, 3.f), make_float3(4.f, 5.f, 6.f), make_float3(7.f, 8.f, 9.f));
     auto expected = original;
     expected[1][2] += 7.f;
     expected[2][0] = expected[0][1] * 3.f;
     float3x3 actual{};
-    auto stream = device.create_stream();
-    stream << matrices.upload(&original) << shader(matrices).dispatch(1u)
-           << matrices.download(&actual) << synchronize() << commit();
+    HardwareExecutor stream;
+    if (!matrices.copyFromData(&original, sizeof(original))) throw std::runtime_error("Failed to initialize matrices");
+    for (const auto args = shader.encode(1u, matrices); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!matrices.copyToData(&actual, sizeof(actual))) throw std::runtime_error("Failed to read matrices");
     bool passed = true;
     for (uint c = 0u; c < 3u; ++c)
         for (uint r = 0u; r < 3u; ++r) passed &= check(actual[c][r], expected[c][r], "callable-storage", c * 3u + r);
     return passed;
 }
 
-bool callable_storage_records(Device &device) {
+bool callable_storage_records() {
     array<CapabilityRecord, 3> initial{};
     for (auto &record : initial) {
         record.guard = 17u;
         record.points = {make_float3(1.f, 2.f, 3.f), make_float3(4.f, 5.f, 6.f)};
         record.matrix = make_float3x3(make_float3(1.f, 2.f, 3.f), make_float3(4.f, 5.f, 6.f), make_float3(7.f, 8.f, 9.f));
     }
-    auto typed = device.create_buffer<CapabilityRecord>(initial.size());
-    auto raw = device.create_byte_buffer(sizeof(initial));
-    auto output = device.create_buffer<float>(4u);
+    HardwareBuffer typed(static_cast<uint32_t>(initial.size()), sizeof(CapabilityRecord), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer raw(sizeof(initial), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(4u, sizeof(float), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<CapabilityRecord> values, ByteBufferVar bytes, BufferVar<float> out, Uint index) {
         Callable mutate = [](Var<CapabilityRecord> &record, Float &member) {
             Callable nested = [](Var<float3x3> &matrix, Float &component) {
@@ -127,14 +141,23 @@ bool callable_storage_records(Device &device) {
         // Also emit the original callable using local inout parameters.
         out.write(3u, mutate(local, local.points[1u].y));
     };
-    auto shader = device.compile(kernel, "capability-callable-storage-records");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-callable-storage-records");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     array<CapabilityRecord, 3> typed_actual{}, raw_actual{};
     array<float, 4> results{};
-    auto stream = device.create_stream();
-    stream << typed.upload(initial.data()) << raw.upload(initial.data())
-           << shader(typed, raw, output, 1u).dispatch(1u)
-           << typed.download(typed_actual.data()) << raw.download(raw_actual.data())
-           << output.download(results.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    if (!typed.copyFromData(initial.data(), std::span{initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize typed");
+    if (!raw.copyFromData(initial.data(), std::span{initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize raw");
+    for (const auto args = shader.encode(1u, typed, raw, output, 1u); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!typed.copyToData(typed_actual)) throw std::runtime_error("Failed to read typed");
+    if (!raw.copyToData(raw_actual)) throw std::runtime_error("Failed to read raw");
+    if (!output.copyToData(results)) throw std::runtime_error("Failed to read output");
     bool passed = true;
     const array<float, 4> expected_results{38.f, 38.f, 27.f, 92.f};
     for (uint i = 0; i < results.size(); ++i) passed &= check(results[i], expected_results[i], "callable-storage-return", i);
@@ -156,9 +179,9 @@ bool callable_storage_records(Device &device) {
     return passed;
 }
 
-bool callable_storage_bools(Device &device) {
+bool callable_storage_bools() {
     const array<bool3, 3> initial{make_bool3(false, true, false), make_bool3(true, false, true), make_bool3(false, true, true)};
-    auto bytes = device.create_byte_buffer(sizeof(initial));
+    HardwareBuffer bytes(sizeof(initial), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer, initial.data());
     Kernel kernel = [](ByteBufferVar values, Uint index) {
         Callable mutate = [](Var<bool3> &value, Bool &component) {
             value.x = !value.x;
@@ -173,11 +196,16 @@ bool callable_storage_bools(Device &device) {
         };
         scalar(values.load_as<bool>(offset + 1u), values.load_as<bool>(offset + 1u));
     };
-    auto shader = device.compile(kernel, "capability-callable-storage-bools");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-callable-storage-bools");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     array<bool3, 3> actual{};
-    auto stream = device.create_stream();
-    stream << bytes.upload(initial.data()) << shader(bytes, 1u).dispatch(1u)
-           << bytes.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, bytes, 1u); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!bytes.copyToData(actual)) throw std::runtime_error("Failed to read bytes");
     bool passed = true;
     for (uint i = 0; i < initial.size(); ++i)
         for (uint j = 0; j < 3u; ++j) {
@@ -187,15 +215,15 @@ bool callable_storage_bools(Device &device) {
     return passed;
 }
 
-bool callable_storage(Device &device) {
-    const bool matrix_passed = callable_storage_matrix(device);
-    const bool records_passed = callable_storage_records(device);
-    const bool bools_passed = callable_storage_bools(device);
+bool callable_storage() {
+    const bool matrix_passed = callable_storage_matrix();
+    const bool records_passed = callable_storage_records();
+    const bool bools_passed = callable_storage_bools();
     return matrix_passed && records_passed && bools_passed;
 }
 
-bool callable_alias(Device &device) {
-    auto output = device.create_buffer<float>(3u);
+bool callable_alias() {
+    HardwareBuffer output(3u, sizeof(float), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float> out) {
         Callable mutate = [](Float &first, Float &second) {
             first += 1.f;
@@ -209,30 +237,41 @@ bool callable_alias(Device &device) {
         out.write(1u, first);
         out.write(2u, second);
     };
-    auto shader = device.compile(kernel, "capability-callable-alias");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-callable-alias");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     array<float, 3> actual{};
     const array<float, 3> expected{6.f, 3.f, 8.f};
-    auto stream = device.create_stream();
-    stream << shader(output).dispatch(1u) << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     bool passed = true;
     for (uint i = 0u; i < 3u; ++i) passed &= check(actual[i], expected[i], "callable-alias", i);
     return passed;
 }
 
-bool fmod_mod(Device &device) {
-    auto output = device.create_buffer<float4>(1u);
+bool fmod_mod() {
+    HardwareBuffer output(1u, sizeof(float4), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float4> out, Float2 pair) {
         out.write(0u, make_float4(ocarina::fmod(pair.x, pair.y), ocarina::mod(pair.x, pair.y),
                                  ocarina::fmod(-pair.x, -pair.y), ocarina::mod(-pair.x, -pair.y)));
     };
-    auto shader = device.compile(kernel, "capability-fmod-mod");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-fmod-mod");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     array<float4, 1> actual{};
     const float a = -5.5f, b = 2.f;
     const float truncating = std::fmod(a, b), floored = a - b * std::floor(a / b);
     const array<float4, 1> expected{make_float4(truncating, floored, -truncating, -floored)};
-    auto stream = device.create_stream();
-    stream << shader(output, make_float2(a, b)).dispatch(1u)
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, output, make_float2(a, b)); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     bool passed = true;
     for (uint row = 0u; row < 1u; ++row)
         for (uint c = 0u; c < 4u; ++c) passed &= check(actual[row][c], expected[row][c], "fmod-mod", row * 4u + c);
@@ -249,8 +288,9 @@ bool fmod_mod(Device &device) {
     for (uint row = 0u; row < half_inputs.size(); ++row) {
         encoded_inputs[row] = make_half2(half(half_inputs[row].x), half(half_inputs[row].y));
     }
-    auto half_input = device.create_buffer<half2>(encoded_inputs.size());
-    auto half_output = device.create_buffer<uint2>(encoded_inputs.size());
+    HardwareBuffer half_input(encoded_inputs.size(), sizeof(half2), HardwareBuffer::Usage::StorageBuffer,
+                              encoded_inputs.data());
+    HardwareBuffer half_output(static_cast<uint32_t>(encoded_inputs.size()), sizeof(uint2), HardwareBuffer::Usage::StorageBuffer);
     Kernel half_kernel = [](BufferVar<half2> in, BufferVar<uint2> out) {
         Uint index = dispatch_id();
         Half2 pair = in.read(index);
@@ -258,11 +298,15 @@ bool fmod_mod(Device &device) {
         Half floored = ocarina::mod(pair.x, pair.y);
         out.write(index, make_uint2(as<uint>(cast<float>(truncating)), as<uint>(cast<float>(floored))));
     };
-    auto half_shader = device.compile(half_kernel, "capability-half-fmod-mod");
+    auto half_shader = compile_kernel(half_kernel, ComputePipeline<>::capabilities(), "capability-half-fmod-mod");
+    const ComputePipeline<> half_shader_pipeline(half_shader.variant().compute);
     array<uint2, 8> half_actual{};
-    stream << half_input.upload(encoded_inputs.data())
-           << half_shader(half_input, half_output).dispatch(uint(encoded_inputs.size()))
-           << half_output.download(half_actual.data()) << synchronize() << commit();
+    for (const auto args = half_shader.encode(uint(encoded_inputs.size()), half_input, half_output); const auto &part : args.parts) {
+        stream << half_shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                                args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!half_output.copyToData(half_actual)) throw std::runtime_error("Failed to read half_output");
     auto round_half = [](float value) { return half_to_float(float_to_half(value)); };
     for (uint row = 0u; row < half_inputs.size(); ++row) {
         const float lhs = half_inputs[row].x, rhs = half_inputs[row].y;
@@ -287,8 +331,8 @@ bool fmod_mod(Device &device) {
     return passed;
 }
 
-bool ulong_makers(Device &device) {
-    auto output = device.create_buffer<ulong>(9u);
+bool ulong_makers() {
+    HardwareBuffer output(9u, sizeof(ulong), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<ulong> out, Ulong value) {
         auto pair = make_ulong2(value, value + ulong(1));
         auto triple = make_ulong3(pair, value + ulong(2));
@@ -297,12 +341,18 @@ bool ulong_makers(Device &device) {
         out.write(2u, triple.x); out.write(3u, triple.y); out.write(4u, triple.z);
         out.write(5u, quad.x); out.write(6u, quad.y); out.write(7u, quad.z); out.write(8u, quad.w);
     };
-    auto shader = device.compile(kernel, "capability-ulong-makers");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-ulong-makers");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     const ulong input = (ulong(1) << 40u) + 9u;
     const array<ulong, 9> expected{input, input + 1, input, input + 1, input + 2, input, input + 1, input + 2, input + 3};
     array<ulong, 9> actual{};
-    auto stream = device.create_stream();
-    stream << shader(output, input).dispatch(1u) << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, output, input); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     bool passed = true;
     for (uint i = 0; i < actual.size(); ++i) {
         const bool equal = actual[i] == expected[i];
@@ -313,8 +363,8 @@ bool ulong_makers(Device &device) {
     return passed;
 }
 
-bool vector_narrow(Device &device) {
-    auto output = device.create_buffer<float>(12u);
+bool vector_narrow() {
+    HardwareBuffer output(12u, sizeof(float), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<float> out, Float4 value) {
         auto triple = make_float3(value);
         auto pair = make_float2(triple);
@@ -329,13 +379,18 @@ bool vector_narrow(Device &device) {
         out.write(9u, cast<float>(integers.x));
         out.write(10u, cast<float>(integers.y)); out.write(11u, cast<float>(integers.z));
     };
-    auto shader = device.compile(kernel, "capability-vector-narrow");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "capability-vector-narrow");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     array<float, 12> actual{};
     const array<float, 12> expected{1.5f, -2.25f, 3.75f, 1.5f, -2.25f,
                                   1.5f, 3.75f, 1.5f, -2.25f, 1.f, -2.f, 3.f};
-    auto stream = device.create_stream();
-    stream << shader(output, make_float4(1.5f, -2.25f, 3.75f, 99.f)).dispatch(1u)
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    for (const auto args = shader.encode(1u, output, make_float4(1.5f, -2.25f, 3.75f, 99.f)); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     bool passed = true;
     for (uint i = 0; i < actual.size(); ++i) passed &= check(actual[i], expected[i], "vector-narrow", i);
     return passed;
@@ -349,7 +404,7 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
     const std::string_view name = argv[2];
-    bool (*probe)(Device &) = name == "inverse2" ? inverse2 : name == "callable-storage" ? callable_storage
+    bool (*probe)() = name == "inverse2" ? inverse2 : name == "callable-storage" ? callable_storage
         : name == "callable-alias" ? callable_alias : name == "fmod-mod" ? fmod_mod
         : name == "determinant2" ? determinant2 : name == "ulong-makers" ? ulong_makers
         : name == "vector-narrow" ? vector_narrow : nullptr;
@@ -359,8 +414,7 @@ int main(int argc, char **argv) {
     }
     const char *backend = test_backend_name();
     std::cout << "case=" << name << " backend=" << backend << std::endl;
-    auto device = RHIContext::instance().create_device();
-    const bool passed = probe(device);
+    const bool passed = probe();
     std::cout << "case=" << name << " result=" << (passed ? "PASS" : "FAIL") << std::endl;
     return passed ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -1,142 +1,124 @@
-#include "tests/backend_test.h"
-//
-// Created by Zero on 2024/9/26.
-//
+#include "dsl/compiler/compute.h"
+#include "dsl/arguments/counted_buffer.h"
 
-#include "core/image/image.h"
-#include "core/stl.h"
-#include "dsl/dsl.h"
-#include "rhi/common.h"
-#include "math/base.h"
-#include "core/runtime/platform.h"
-#include "rhi/context.h"
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <iostream>
 
 using namespace ocarina;
 
-void test_list(Device &device, Stream& stream) {
-    using Elm = float4x4;
-    size_t size = 10;
-    auto list = device.create_list<Elm, SOA>(size);
+namespace {
 
-    RegistrableCountedBuffer<Elm, SOA> rl{};
-    vector<Elm> host;
-    rl.set_buffer(std::move(list));
+constexpr auto usage = HardwareBuffer::Usage::StorageBuffer;
+constexpr uint capacity = 257u;
+constexpr uint attempts = capacity + 31u;
+constexpr uint list_bytes = (capacity + 1u) * sizeof(uint);
+constexpr uint sentinel = 0xdeadbeefu;
 
-    host.resize(size , make_float4x4(2));
-
-    BindlessArray bindless_array = device.create_bindless_array();
-    rl.set_bindless_array(bindless_array);
-    rl.register_self();
-    stream << bindless_array->upload_buffer_handles(true) ;
-    stream << bindless_array->upload_texture3d_handles(true) ;
-
-    rl.super().clear_immediately();
-
-    float3x3 mmm(-2.f);
-    auto m22 = abs(mmm);
-
-    auto m333 = max(mmm, m22);
-
-    auto m = isnan(mmm);
-
-    Kernel kernel = [&](Uint i) {
-
-
-
-      Var m = make_float4x4(dispatch_id() + 1);
-      Var m2 = rcp(m);
-      m = max(m, m2);
-      $info("\n {} {} {} {}  \n"
-                           "{} {} {} {}  \n"
-                           "{} {} {} {}  \n"
-                           "{} {} {} {}  \n",
-                           m[0], m[1], m[2], m[3]);
-      return ;
-      DynamicArray<float> arr(3, 3);
-      arr *= arr;
-
-      auto a2 = expand_to_array(arr, 3);
-
-      Var a = rl.read(dispatch_id());
-      DynamicArray<bool> bb{1, false};
-      auto nb = detail::expand_to_array(bb, 3);
-      nb[0] = true;
-      arr = ocarina::select(0, arr, 5.f);
-      $info("{} {} {}  ", arr.as_vec3());
-      return ;
-        $info_with_traceback("\n {} {} {} {}  \n"
-              "{} {} {} {}  \n"
-              "{} {} {} {}  \n"
-              "{} {} {} {}  {}\n",
-              a[0], a[1], a[2], a[3], rl.advance_index());
-
-//        rl.write(dispatch_id(), mat);
-//        rl.at(dispatch_id()) = mat;
-
-        a = rl.read(dispatch_id());
-
-        $info("\nnew  {} {} {} {}  \n"
-              "{} {} {} {}  \n"
-              "{} {} {} {}  \n"
-              "{} {} {} {}  {}\n",
-              a[0], a[1], a[2], a[3], rl.advance_index());
-
+template<AccessMode mode, typename Argument>
+void test_counted_buffer(HardwareExecutor &gpu, HardwareBuffer &storage, Argument argument, const char *path) {
+    auto require = [path](bool condition, const char *message) {
+        if (!condition) {
+            std::cerr << path << " counted buffer " << message << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
     };
-    auto shader = device.compile(kernel, "test_list");
-    stream << rl->storage_segment().upload(host.data());
-    stream << shader(6).dispatch(3);
-    stream << rl->storage_segment().download(host.data());
-    stream << Env::printer().retrieve();
-    stream << synchronize() << commit();
+    const CountedBuffer<uint, mode> layout{ByteBuffer{storage, 0, list_bytes}};
+    require(layout.capacity() == capacity, "capacity includes the counter or misses a slot");
+    constexpr auto counter_offset = capacity * sizeof(uint);
+    HardwareBuffer zero(std::array{0u}, usage);
+    HardwareBuffer guard(std::array{sentinel}, usage);
+    HardwareBuffer slots(attempts, sizeof(uint), usage);
+    HardwareBuffer observed(capacity, sizeof(uint), usage);
+    HardwareBuffer readback(capacity + 2u, sizeof(uint), usage);
+    std::array<uint, capacity + 2u> words{};
+    gpu << guard.copyTo(storage, 0, list_bytes, sizeof(uint));
 
-    auto hs = rl.super().host_count();
+    Kernel append = [&](BufferVar<uint> indices, Uint base) {
+        Uint i = dispatch_id();
+        Uint value = base + i;
+        CountedBuffer<uint, mode, decltype(argument())> list{argument()};
+        indices.write(i, list.push_back(value));
+    };
+    Kernel read = [&](BufferVar<uint> values) {
+        Uint i = dispatch_id();
+        CountedBuffer<uint, mode, decltype(argument())> list{argument()};
+        values.write(i, list.read(i));
+    };
+    auto writer = compile_kernel(append, ComputePipeline<>::capabilities(), "counted-buffer-append");
+    const ComputePipeline<> writer_pipeline(writer.variant().compute);
+    auto reader = compile_kernel(read, ComputePipeline<>::capabilities(), "counted-buffer-read");
+    const ComputePipeline<> reader_pipeline(reader.variant().compute);
 
-    int i = 0;
+    std::array<uint, capacity> expected{};
+    auto check_append = [&](uint count, uint base) {
+        const uint accepted = count < capacity ? count : capacity;
+        std::array<uint, attempts> indices{};
+        std::array<uint, capacity> values{};
+        for (const auto args = writer.encode(count, slots, base); const auto &part : args.parts) {
+            gpu << writer_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                            args.arguments, args.address_offset, args.pointers);
+        }
+        for (const auto args = reader.encode(accepted, observed); const auto &part : args.parts) {
+            gpu << reader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                            args.arguments, args.address_offset, args.pointers);
+        }
+        gpu << storage.copyTo(readback);
+        gpu.commit().wait();
+        require(slots.copyToData(indices.data(), count * sizeof(uint)), "slot readback failed");
+        require(observed.copyToData(values.data(), accepted * sizeof(uint)), "value readback failed");
+        require(readback.copyToData(words), "payload readback failed");
+        require(words[capacity] == accepted, "incorrect count after append");
+        require(words[capacity + 1u] == sentinel, "append overwrote the trailing sentinel");
+
+        // Atomic slot allocation can occur in any order across invocations.
+        std::array<bool, capacity> seen{};
+        uint rejected = 0;
+        for (uint i = 0; i < count; ++i) {
+            uint slot = indices[i];
+            if (slot == UINT32_MAX) {
+                ++rejected;
+                continue;
+            }
+            require(slot < accepted, "append returned an out-of-range slot");
+            require(!seen[slot], "append returned a duplicate slot");
+            seen[slot] = true;
+            expected[slot] = base + i;
+            require(values[slot] == expected[slot], "GPU read disagrees with append");
+        }
+        require(rejected == count - accepted, "unexpected number of rejected appends");
+        require(std::equal(expected.begin(), expected.end(), words.begin()),
+                "payload mismatch or overwrite outside the appended range");
+    };
+
+    gpu << zero.copyTo(storage, 0, counter_offset, sizeof(uint));
+    check_append(capacity, 1000u);
+    gpu << zero.copyTo(storage, 0, counter_offset, sizeof(uint));
+    check_append(attempts, 3000u);
+    gpu << zero.copyTo(storage, 0, counter_offset, sizeof(uint));
+    gpu.commit().wait();
+    gpu << storage.copyTo(readback);
+    gpu.commit().wait();
+    require(readback.copyToData(words) && words[capacity] == 0u, "immediate clear did not reset the counter");
+    // Reuse the first slot and ensure clearing the counter preserved the tail.
+    check_append(1u, 7000u);
+    gpu << zero.copyTo(storage, 0, counter_offset, sizeof(uint));
+    gpu << storage.copyTo(readback);
+    gpu.commit().wait();
+    require(readback.copyToData(words) && words[capacity] == 0u, "queued clear did not reset the counter");
 }
 
-template <typename C, typename D>
-auto def_readwrite(D C::* pm) {
-    int i = 0;
-    cout << typeid(C).name() << endl;
-    cout << typeid(D).name() << endl;
-}
+}// namespace
 
-int main(int argc, char *argv[]) {
-    def_readwrite(&float3::x);
+int main() {
+    HardwareExecutor gpu;
+    auto storage = HardwareBuffer::deviceLocal(capacity + 2u, sizeof(uint), usage);
+    ByteBuffer direct{storage, 0, list_bytes};
+    test_counted_buffer<AOS>(gpu, storage, [&] { return direct; }, "direct AOS");
 
-
-    ocarina::TriangleHit h;
-
-    struct_member_tuple_t<TriangleHit> a;
-    traverse_tuple(a, []<typename T>(T t) {
-        cout << typeid(T).name() << endl;
-    });
-
-    cout << TypeDesc<decltype(h)>::name() << endl;
-    cout << Var<TriangleHit>::cname << endl;
-    cout << to_str(float4{}) << endl;
-    cout << to_str(1.5f) << endl;
-    h.bary = float2(1,9);
-    cout << to_str(h) << endl;
-    return 0;
-    fs::path path(argv[0]);
-    RHIContext &context = RHIContext::instance();
-
-    /**
-     * Conventional scheme
-     * create device and stream
-     * stream used for process some command,e.g buffer upload and download, dispatch shader
-     * default is asynchronous operation
-     */
-    Device device = create_test_device();
-    Stream stream = device.create_stream();
-    Env::printer().init(device);
-    Env::debugger().init(device);
-
-    //    Env::set_code_obfuscation(true);
-    Env::set_valid_check(false);
-
-    test_list(device, stream);
-
-    return 0;
+    BindlessArray table;
+    const uint slot = static_cast<uint>(table.emplace(direct));
+    test_counted_buffer<SOA>(gpu, storage, [&] { return table.byte_buffer_var(slot); }, "bindless SOA");
+    std::cout << "counted buffer checks passed" << std::endl;
 }

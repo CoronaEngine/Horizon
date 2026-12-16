@@ -41,11 +41,14 @@ if(TUTORIAL_GLSLC)
         target_sources(HorizonExamples PRIVATE "${output}")
     endforeach()
 endif()
+# Only the native tutorial includes volk. Keep its headers off the EDSL examples.
+set_property(SOURCE Baseline/Tutorial/28_model_loading.cpp APPEND PROPERTY
+    INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:horizon::volk,INTERFACE_INCLUDE_DIRECTORIES>")
 set_property(SOURCE Baseline/Tutorial/28_model_loading.cpp APPEND PROPERTY
     COMPILE_DEFINITIONS
         "TUTORIAL_ASSET_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/Baseline/assets\""
         "TUTORIAL_SHADER_DIR=\"${baseline_shader_dir}\"")
-# Run beside the shared logging provider and Ocarina backends.
+# Run beside the shared logging provider and Slang modules.
 set_target_properties(HorizonExamples PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 target_include_directories(HorizonExamples PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(HorizonExamples PRIVATE
@@ -53,17 +56,13 @@ target_link_libraries(HorizonExamples PRIVATE
 helicon_install_runtime_deps(HorizonExamples)
 
 if(HORIZON_BUILD_OCARINA)
-    # Renders through the Ocarina RHI (src/rhi) and presents the result the same
-    # way the Baseline Ocarina example does.
     add_executable(OcarinaRasterizationExample
         OcarinaRasterization/example_ocarina_rasterization.cpp)
     target_include_directories(OcarinaRasterizationExample PRIVATE "${PROJECT_SOURCE_DIR}/src")
     target_link_libraries(OcarinaRasterizationExample PRIVATE
         Horizon
         ocarina-native
-        horizon::sdl
-        horizon::vulkan_headers
-        vulkan-memory-allocator::vulkan-memory-allocator)
+        horizon::sdl)
     # Reflect the external shader files into typed C++ proxies at build time.
     ocarina_shader_library(OcarinaRasterizationExample
         OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/ocarina_shader_library"

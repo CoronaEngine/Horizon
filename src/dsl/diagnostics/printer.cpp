@@ -15,9 +15,8 @@ namespace {
  * record writes, so we start from the declared length and then conservatively
  * scan forward only while full log records are still recognizable.
  */
-[[nodiscard]] uint recover_log_length(const Managed<uint> &buffer,
+[[nodiscard]] uint recover_log_length(span<const uint> host,
                                       const vector<Printer::Item> &items) noexcept {
-    const auto &host = buffer.host_buffer();
     if (host.empty()) {
         return 0u;
     }
@@ -53,12 +52,13 @@ namespace {
 
 }// namespace
 
-void Printer::output_log(const OutputFunc &func) noexcept {
-    uint length = recover_log_length(buffer_, items_);
-    bool truncated = buffer_.host_buffer().back() > length;
+void Printer::output_log(span<const uint> words, const OutputFunc &func) const {
+    if (words.empty()) return;
+    uint length = recover_log_length(words, items_);
+    bool truncated = words.back() > length;
     uint offset = 0u;
     while (offset < length) {
-        const uint *data = buffer_.host_buffer().data() + offset;
+        const uint *data = words.data() + offset;
         uint item_index = data[0];
         if (item_index >= items_.size()) {
             truncated = true;
@@ -67,7 +67,7 @@ void Printer::output_log(const OutputFunc &func) noexcept {
                               items_.size());
             break;
         }
-        Item &item = items_[item_index];
+        const Item &item = items_[item_index];
         offset += item.size + 1;
         if (offset > length) {
             truncated = true;
@@ -80,26 +80,4 @@ void Printer::output_log(const OutputFunc &func) noexcept {
     }
 }
 
-CommandBatch Printer::retrieve(const OutputFunc &func) noexcept {
-    if (!enabled_) {
-        return {};
-    }
-    CommandBatch ret;
-    ret << buffer_.download();
-    ret << [&]() {
-        output_log(func);
-        buffer_.resize(buffer_.capacity());
-    };
-    ret << buffer_.device_buffer().reset();
-    return ret;
-}
-
-void Printer::retrieve_immediately(const OutputFunc &func) noexcept {
-    if (!enabled_) {
-        return;
-    }
-    buffer_.download_immediately();
-    output_log(func);
-    reset();
-}
 }// namespace ocarina

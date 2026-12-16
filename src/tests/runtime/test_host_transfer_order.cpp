@@ -1,21 +1,17 @@
-#include "tests/backend_test.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
+#include <Horizon.h>
 
 #include <algorithm>
-#include <atomic>
+#include <array>
 #include <chrono>
-#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
-#include <cstring>
+#include <future>
 #include <iostream>
-#include <mutex>
-#include <thread>
+#include <type_traits>
 #include <vector>
 
-using namespace ocarina;
-
 namespace {
+constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
 
 void require(bool condition, const char *message) {
     if (!condition) {
@@ -24,132 +20,100 @@ void require(bool condition, const char *message) {
     }
 }
 
-// Hold the callback while the submitting thread can enqueue later transfers.
-// DSL may stage pageable uploads synchronously, so an independent thread also
-// releases this gate. This tests data ordering, not upload submission latency.
-struct CallbackGate {
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool entered{};
-    bool released{};
-    std::atomic<bool> timed_out{};
-
-    void wait() {
-        std::unique_lock lock(mutex);
-        entered = true;
-        changed.notify_all();
-        if (!changed.wait_for(lock, std::chrono::seconds(10), [&] { return released; }))
-            timed_out = true;
-    }
-
-    void release() {
-        {
-            std::lock_guard lock(mutex);
-            released = true;
-        }
-        changed.notify_all();
-    }
-
-    std::thread independent_release() {
-        return std::thread([this] {
-            std::unique_lock lock(mutex);
-            if (!changed.wait_for(lock, std::chrono::seconds(10), [&] { return entered || released; })) {
-                timed_out = true;
-            } else if (!released) {
-                changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return released; });
-            }
-            released = true;
-            lock.unlock();
-            changed.notify_all();
-        });
-    }
-};
-
-template<typename T>
-bool identical(const std::vector<T> &actual, const std::vector<T> &expected) {
-    return actual.size() == expected.size() &&
-           std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(T)) == 0;
-}
-
 template<typename Resource, typename T>
-void test_callback_upload(Device &device, Resource &destination,
-                          const std::vector<T> &expected, const char *label) {
-    auto stream = device.create_stream();
+void test_async_upload_snapshot(const Resource &destination, const std::vector<T> &expected, const char *label) {
     std::vector<T> source(expected.size());
     std::vector<T> result(expected.size());
-    std::memset(source.data(), 0, source.size() * sizeof(T));
-    CallbackGate gate;
-    auto releaser = gate.independent_release();
-    stream << [&] {
-                  gate.wait();
-                  std::copy(expected.begin(), expected.end(), source.begin());
-              }
-           << destination.upload(source.data())
-           << destination.download(result.data())
-           << commit();
-    gate.release();
-    releaser.join();
-    stream << synchronize() << commit();
-    require(!gate.timed_out.load(), "callback upload gate timed out");
-    require(identical(result, expected), label);
+    std::promise<void> ready, populated;
+    auto pending = std::async(std::launch::async, [&] {
+        HardwareExecutor gpu;
+        HardwareBuffer readback(static_cast<uint32_t>(result.size()), sizeof(T), storage);
+        ready.set_value();
+        require(populated.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+                "worker did not receive the host data");
+        if constexpr (std::is_same_v<Resource, HardwareImage>) gpu << destination.copyFrom(source.data());
+        else gpu << HardwareBuffer(source, storage).copyTo(destination);
+        // Both paths must have captured the bytes before this host overwrite.
+        std::fill(source.begin(), source.end(), T{});
+        gpu << destination.copyTo(readback);
+        gpu.commit().wait();
+        require(readback.copyToData(result), "snapshot readback failed");
+    });
+    require(ready.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+            "upload worker did not start");
+    source = expected;
+    populated.set_value();
+    pending.get();
+    require(result == expected, label);
 }
 
 template<typename Resource, typename T>
-void test_download_upload(Device &device, Resource &source, Resource &destination,
-                          const std::vector<T> &expected, const char *label) {
-    auto stream = device.create_stream();
-    stream << source.upload(expected.data()) << synchronize() << commit();
-    std::vector<T> intermediate(expected.size());
-    std::vector<T> result(expected.size());
-    std::memset(intermediate.data(), 0, intermediate.size() * sizeof(T));
-    CallbackGate gate;
-    auto releaser = gate.independent_release();
-    stream << [&] { gate.wait(); }
-           << source.download(intermediate.data())
-           << destination.upload(intermediate.data())
-           << destination.download(result.data())
-           << commit();
-    gate.release();
-    releaser.join();
-    stream << synchronize() << commit();
-    require(!gate.timed_out.load(), "download upload gate timed out");
-    require(identical(intermediate, expected), "first download did not produce the expected host data");
-    require(identical(result, expected), label);
+void test_download_upload(const Resource &source, const Resource &destination,
+                          std::vector<T> expected, const char *label) {
+    // The destination still holds the first test's forward sequence.
+    // A skipped upload must not be able to pass by reading those old bytes.
+    std::reverse(expected.begin(), expected.end());
+    HardwareExecutor producer;
+    if constexpr (std::is_same_v<Resource, HardwareImage>) producer << source.copyFrom(expected.data());
+    else producer << HardwareBuffer(expected, storage).copyTo(source);
+    producer.commit();
+    auto pending = std::async(std::launch::async, [&] {
+        HardwareExecutor gpu;
+        HardwareBuffer readback(static_cast<uint32_t>(expected.size()), sizeof(T), storage);
+        gpu.wait(&producer);
+        gpu << source.copyTo(readback);
+        gpu.commit().wait();
+        std::vector<T> intermediate(expected.size());
+        require(readback.copyToData(intermediate) && intermediate == expected,
+                "cross-executor download returned stale bytes");
+
+        if constexpr (std::is_same_v<Resource, HardwareImage>) gpu << destination.copyFrom(intermediate.data());
+        else gpu << HardwareBuffer(intermediate, storage).copyTo(destination);
+        std::fill(intermediate.begin(), intermediate.end(), T{});
+        HardwareBuffer final_readback(static_cast<uint32_t>(expected.size()), sizeof(T), storage);
+        gpu << destination.copyTo(final_readback);
+        gpu.commit().wait();
+        require(final_readback.copyToData(intermediate), "round-trip readback failed");
+        require(intermediate == expected, label);
+    });
+    pending.get();
 }
 
-std::vector<uint4> texture_pixels(uint count) {
-    std::vector<uint4> pixels(count);
-    for (uint i = 0; i < count; ++i)
-        pixels[i] = make_uint4(0xf0000000u + i, 17u + i * 3u, 101u + i * 7u, 0xffffffffu - i);
+using Pixel = std::array<uint32_t, 4>;
+
+std::vector<Pixel> texture_pixels(uint32_t count) {
+    std::vector<Pixel> pixels(count);
+    for (uint32_t i = 0; i < count; ++i)
+        pixels[i] = {0xf0000000u + i, 17u + i * 3u, 101u + i * 7u, 0xffffffffu - i};
     return pixels;
 }
 
 }// namespace
 
 int main() {
-    auto device = create_test_device();
     {
-        constexpr uint count = 17u;
-        std::vector<uint> values(count);
-        for (uint i = 0; i < count; ++i) values[i] = 0x12340000u + i * 13u;
-        auto a = device.create_buffer<uint>(count, "host-order-buffer-a");
-        auto b = device.create_buffer<uint>(count, "host-order-buffer-b");
-        test_callback_upload(device, a, values, "buffer upload read its source before the host callback");
-        test_download_upload(device, a, b, values, "buffer upload read its source before the earlier download");
+        constexpr uint32_t count = 17u;
+        std::vector<uint32_t> values(count);
+        for (uint32_t i = 0; i < count; ++i) values[i] = 0x12340000u + i * 13u;
+        auto a = HardwareBuffer::deviceLocal(count, sizeof(uint32_t), storage);
+        auto b = HardwareBuffer::deviceLocal(count, sizeof(uint32_t), storage);
+        test_async_upload_snapshot(b, values, "buffer upload lost its host snapshot");
+        test_download_upload(a, b, values, "buffer host round trip changed the downloaded bytes");
     }
     {
         auto values = texture_pixels(6u);
-        auto a = device.create_texture2d(make_uint2(3u, 2u), PixelStorage::UINT4);
-        auto b = device.create_texture2d(make_uint2(3u, 2u), PixelStorage::UINT4);
-        test_callback_upload(device, a, values, "2D texture upload read its source before the host callback");
-        test_download_upload(device, a, b, values, "2D texture upload read its source before the earlier download");
+        HardwareImage a(3u, 2u, HardwareImage::Format::RGBA32_UINT);
+        HardwareImage b(3u, 2u, HardwareImage::Format::RGBA32_UINT);
+        test_async_upload_snapshot(b, values, "2D texture upload lost its host snapshot");
+        test_download_upload(a, b, values, "2D texture host round trip changed the downloaded bytes");
     }
     {
         auto values = texture_pixels(12u);
-        auto a = device.create_texture3d(make_uint3(2u, 3u, 2u), PixelStorage::UINT4);
-        auto b = device.create_texture3d(make_uint3(2u, 3u, 2u), PixelStorage::UINT4);
-        test_callback_upload(device, a, values, "3D texture upload read its source before the host callback");
-        test_download_upload(device, a, b, values, "3D texture upload read its source before the earlier download");
+        const HardwareImage::CreateInfo volume{
+            .width = 2u, .height = 3u, .format = HardwareImage::Format::RGBA32_UINT, .depth = 2u};
+        HardwareImage a(volume), b(volume);
+        test_async_upload_snapshot(b, values, "3D texture upload lost its host snapshot");
+        test_download_upload(a, b, values, "3D texture host round trip changed the downloaded bytes");
     }
     std::cout << "host transfer order regression checks passed" << std::endl;
     return EXIT_SUCCESS;

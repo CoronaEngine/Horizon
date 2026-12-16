@@ -135,7 +135,8 @@ struct DisplayManager::PresentProfile
     }
 };
 
-DisplayManager::DisplayManager() = default;
+DisplayManager::DisplayManager(uint32_t imageCount, bool vsync)
+    : requestedImageCount(imageCount), vsync(vsync) {}
 
 DisplayManager::~DisplayManager()
 {
@@ -414,8 +415,12 @@ void DisplayManager::createSwapChain()
     surfaceFormat = formats[0];
     for (const auto &availableFormat : formats)
     {
-        if (availableFormat.format == VK_FORMAT_R8G8B8A8_SRGB &&
-            availableFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+        if (availableFormat.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
+        // The blit handles channel order. Prefer an sRGB destination even
+        // when the window system exposes only the BGRA variant.
+        if (availableFormat.format == VK_FORMAT_B8G8R8A8_SRGB)
+            surfaceFormat = availableFormat;
+        if (availableFormat.format == VK_FORMAT_R8G8B8A8_SRGB)
         {
             surfaceFormat = availableFormat;
             break;
@@ -430,13 +435,15 @@ void DisplayManager::createSwapChain()
     // that wanders up and down. CORONA_VK_PRESENT_MODE=mailbox|immediate|fifo keeps
     // the old modes reachable for experiments.
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    VkPresentModeKHR preferredMode = presentMode;
+    VkPresentModeKHR preferredMode = vsync ? presentMode : VK_PRESENT_MODE_IMMEDIATE_KHR;
     if (const char *requested = std::getenv("CORONA_VK_PRESENT_MODE"))
     {
         if (std::strcmp(requested, "mailbox") == 0)
             preferredMode = VK_PRESENT_MODE_MAILBOX_KHR;
         else if (std::strcmp(requested, "immediate") == 0)
             preferredMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if (std::strcmp(requested, "fifo") == 0)
+            preferredMode = VK_PRESENT_MODE_FIFO_KHR;
     }
 
     uint32_t presentModeCount;
@@ -451,6 +458,8 @@ void DisplayManager::createSwapChain()
 
         for (const auto &mode : presentModes)
         {
+            if (!vsync && preferredMode == VK_PRESENT_MODE_IMMEDIATE_KHR && mode == VK_PRESENT_MODE_MAILBOX_KHR)
+                presentMode = mode;
             if (mode == preferredMode)
             {
                 presentMode = mode;
@@ -459,7 +468,8 @@ void DisplayManager::createSwapChain()
         }
     }
 
-    uint32_t imageCount = capabilities.minImageCount + 1;
+    uint32_t imageCount = requestedImageCount ? std::max(requestedImageCount, capabilities.minImageCount)
+                                             : capabilities.minImageCount + 1;
     if (capabilities.maxImageCount > 0 && imageCount > capabilities.maxImageCount)
     {
         imageCount = capabilities.maxImageCount;

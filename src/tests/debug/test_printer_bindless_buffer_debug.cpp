@@ -1,47 +1,31 @@
-#include "tests/backend_test.h"
 #include <cstdlib>
 #include <iostream>
+#include <Horizon.h>
+#include <stdexcept>
 
 #include "core/stl.h"
-#include "dsl/dsl.h"
 #include "math/base.h"
-#include "rhi/common.h"
-#include "rhi/context.h"
+#include "dsl/compiler/compute.h"
+#include "tests/debug/printer_logs.h"
 
 using namespace ocarina;
 
 namespace {
 
-struct CapturedLog {
-    int level;
-    string message;
-};
+using test::CapturedLog;
+constexpr auto storage_buffer = HardwareBuffer::Usage::StorageBuffer;
 
-void dump_printer_raw(const char *label, uint max_words = 24u) {
-    auto &printer_buffer = Env::printer().buffer();
-    printer_buffer.download_immediately();
-    uint used_words = printer_buffer.host_buffer().empty() ? 0u : printer_buffer.host_buffer().back();
-    uint dump_words = std::min<uint>(max_words, static_cast<uint>(printer_buffer.host_buffer().size()));
+void dump_printer_raw(const char *label, span<const uint> words, uint max_words = 24u) {
+    uint used_words = words.empty() ? 0u : words.back();
+    uint dump_words = std::min<uint>(max_words, static_cast<uint>(words.size()));
     std::cout << "  RAW [" << label << "] used_words=" << used_words << " first_words=";
     for (uint index = 0; index < dump_words; ++index) {
-        std::cout << printer_buffer.host_buffer()[index];
+        std::cout << words[index];
         if (index + 1u != dump_words) {
             std::cout << ',';
         }
     }
     std::cout << std::endl;
-}
-
-template<typename Shader, typename... Args>
-[[nodiscard]] vector<CapturedLog> run_and_capture(Stream &stream, Shader &shader, uint dispatch_size, Args &&...args) {
-    vector<CapturedLog> logs;
-    stream << shader(OC_FORWARD(args)...).dispatch(dispatch_size)
-           << Env::printer().retrieve([&](int level, const char *message) {
-               logs.emplace_back(level, string{message});
-           })
-           << synchronize()
-           << commit();
-    return logs;
 }
 
 [[nodiscard]] bool expect_log(const vector<CapturedLog> &logs, string_view expected) {
@@ -73,19 +57,18 @@ template<typename Shader, typename... Args>
            std::abs(lhs.w - rhs.w) <= eps;
 }
 
-[[nodiscard]] int run_bindless_typed_buffer_staged_printer(Device &device, Stream &stream) {
+[[nodiscard]] int run_bindless_typed_buffer_staged_printer(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== run_bindless_typed_buffer_staged_printer ===" << std::endl;
     constexpr uint count = 16u;
-    auto src = device.create_buffer<float4>(count, "test_printer_bindless_staged_src");
-    auto dst = device.create_buffer<float4>(count, "test_printer_bindless_staged_dst");
+    HardwareBuffer dst(count, sizeof(float4), storage_buffer);
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_input(index);
     }
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, storage_buffer);
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint src_slot = bindless.emplace(src);
     uint dst_slot = bindless.emplace(dst);
 
@@ -96,12 +79,15 @@ template<typename Shader, typename... Args>
             bindless.buffer_var<float4>(dst_slot).write(index, value + make_float4(10.f, 20.f, 30.f, 40.f));
         };
     };
-    auto shader = device.compile(kernel, "test_bindless_typed_buffer_staged_write");
-    stream << bindless->upload_buffer_handles(false)
-           << shader(count).dispatch(count)
-           << dst.download(host_dst.data())
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_typed_buffer_staged_write");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(count, count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst))
+        throw std::runtime_error("Failed to read back buffer contents");
 
     int failures = 0;
     for (uint index = 0; index < count; ++index) {
@@ -111,7 +97,9 @@ template<typename Shader, typename... Args>
         }
     }
 
-    Env::printer().reset();
+    test::PrinterWords words{};
+    if (!printer.copyFromData(words.data(), sizeof(words)))
+        throw std::runtime_error("Failed to clear the printer buffer");
     Kernel print_kernel = [&](BufferVar<float4> input, Uint n) {
         Uint index = dispatch_id();
         $if(index < n) {
@@ -124,9 +112,16 @@ template<typename Shader, typename... Args>
                                 value.w.cast<int>());
         };
     };
-    auto print_shader = device.compile(print_kernel, "test_bindless_typed_buffer_staged_printer");
-    Stream print_stream = device.create_stream();
-    auto logs = run_and_capture(print_stream, print_shader, count, dst, count);
+    auto print_shader = compile_kernel(print_kernel, ComputePipeline<>::capabilities(), "test_bindless_typed_buffer_staged_printer");
+    const ComputePipeline<> print_pipeline{print_shader.variant().compute};
+    const auto print_args = print_shader.encode(count, dst, count);
+    for (const auto &part : print_args.parts)
+        gpu << print_pipeline.dispatch(part.groups, part.push, print_args.bindings, print_args.uniform,
+                                       print_args.arguments, print_args.address_offset, print_args.pointers);
+    gpu.commit().wait();
+    if (!printer.copyToData(words))
+        throw std::runtime_error("Failed to read back printer output");
+    const auto logs = test::decode_logs(words);
     failures += !expect_log(logs, "typed_staged 0 11 22 33 44");
     failures += !expect_log(logs, "typed_staged 15 56 67 78 89");
     if (failures == 0) {
@@ -135,22 +130,23 @@ template<typename Shader, typename... Args>
     return failures;
 }
 
-[[nodiscard]] int run_bindless_typed_buffer_in_kernel_printer(Device &device, Stream &stream) {
+[[nodiscard]] int run_bindless_typed_buffer_in_kernel_printer(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== run_bindless_typed_buffer_in_kernel_printer ===" << std::endl;
     constexpr uint count = 16u;
-    auto src = device.create_buffer<float4>(count, "test_printer_bindless_kernel_src");
-    auto dst = device.create_buffer<float4>(count, "test_printer_bindless_kernel_dst");
+    HardwareBuffer dst(count, sizeof(float4), storage_buffer);
     vector<float4> host_src(count);
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_input(index);
     }
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, storage_buffer);
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint src_slot = bindless.emplace(src);
     uint dst_slot = bindless.emplace(dst);
 
-    Env::printer().reset();
+    test::PrinterWords words{};
+    if (!printer.copyFromData(words.data(), sizeof(words)))
+        throw std::runtime_error("Failed to clear the printer buffer");
     Kernel kernel = [&](Uint n) {
         Uint index = dispatch_id();
         $if(index < n) {
@@ -167,21 +163,26 @@ template<typename Shader, typename... Args>
             };
         };
     };
-    auto shader = device.compile(kernel, "test_bindless_typed_buffer_inline_printer");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_typed_buffer_inline_printer");
+    const ComputePipeline<> pipeline{shader.variant().compute};
     vector<float4> host_dst(count, make_float4(0.f));
-    vector<CapturedLog> logs;
-    stream << bindless->upload_buffer_handles(false)
-           << shader(count).dispatch(count)
-           << synchronize()
-           << commit();
-    dst.download_immediately(host_dst.data());
-    dump_printer_raw("inline-before-decode");
-    Env::printer().output_log([&](int level, const char *message) {
-        logs.emplace_back(level, string{message});
-    });
-    Env::printer().reset();
+    const auto args = shader.encode(count, count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst) || !printer.copyToData(words))
+        throw std::runtime_error("Failed to read back printer output");
+    dump_printer_raw("inline-before-decode", words);
+    const auto logs = test::decode_logs(words);
 
     int failures = 0;
+    for (uint index = 0; index < count; ++index) {
+        if (!equal_float4(host_dst[index], transform_input(host_src[index]))) {
+            std::cerr << "typed inline mismatch at " << index << std::endl;
+            ++failures;
+        }
+    }
     failures += !expect_log(logs, "typed_inline 0 11 22 33 44");
     failures += !expect_log(logs, "typed_inline 15 56 67 78 89");
     if (failures == 0) {
@@ -190,23 +191,24 @@ template<typename Shader, typename... Args>
     return failures;
 }
 
-[[nodiscard]] int run_bindless_typed_buffer_inline_retrieve(Device &device, Stream &stream) {
+[[nodiscard]] int run_bindless_typed_buffer_inline_retrieve(HardwareExecutor &gpu, HardwareBuffer &printer) {
     std::cout << "=== run_bindless_typed_buffer_inline_retrieve ===" << std::endl;
     constexpr uint count = 16u;
-    auto src = device.create_buffer<float4>(count, "test_printer_bindless_inline_src");
-    auto dst = device.create_buffer<float4>(count, "test_printer_bindless_inline_dst");
+    HardwareBuffer dst(count, sizeof(float4), storage_buffer);
     vector<float4> host_src(count);
     vector<float4> host_dst(count, make_float4(0.f));
     for (uint index = 0; index < count; ++index) {
         host_src[index] = make_input(index);
     }
-    src.upload_immediately(host_src.data());
+    HardwareBuffer src(host_src, storage_buffer);
 
-    BindlessArray bindless = device.create_bindless_array();
+    BindlessArray bindless;
     uint src_slot = bindless.emplace(src);
     uint dst_slot = bindless.emplace(dst);
 
-    Env::printer().reset();
+    test::PrinterWords words{};
+    if (!printer.copyFromData(words.data(), sizeof(words)))
+        throw std::runtime_error("Failed to clear the printer buffer");
     Kernel kernel = [&](Uint n) {
         Uint index = dispatch_id();
         $if(index < n) {
@@ -223,16 +225,16 @@ template<typename Shader, typename... Args>
             };
         };
     };
-    auto shader = device.compile(kernel, "test_bindless_typed_buffer_inline_retrieve");
-    vector<CapturedLog> logs;
-    stream << bindless->upload_buffer_handles(false)
-           << shader(count).dispatch(count)
-           << dst.download(host_dst.data())
-           << Env::printer().retrieve([&](int level, const char *message) {
-               logs.emplace_back(level, string{message});
-           })
-           << synchronize()
-           << commit();
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_bindless_typed_buffer_inline_retrieve");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    const auto args = shader.encode(count, count);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    if (!dst.copyToData(host_dst) || !printer.copyToData(words))
+        throw std::runtime_error("Failed to read back printer output");
+    const auto logs = test::decode_logs(words);
 
     int failures = 0;
     for (uint index = 0; index < count; ++index) {
@@ -252,21 +254,20 @@ template<typename Shader, typename... Args>
 }// namespace
 
 int main(int argc, char **argv) {
-    RHIContext &context = RHIContext::instance();
-    Device device = create_test_device();
-    Stream stream = device.create_stream();
-    Env::printer().init(device);
+    HardwareExecutor gpu;
+    HardwareBuffer printer(test::PrinterWords{}, storage_buffer);
+    Env::printer().init(printer);
 
     string mode = argc > 1 ? argv[1] : "all";
     int failures = 0;
     if (mode == "staged" || mode == "all") {
-        failures += run_bindless_typed_buffer_staged_printer(device, stream);
+        failures += run_bindless_typed_buffer_staged_printer(gpu, printer);
     }
     if (mode == "inline" || mode == "all") {
-        failures += run_bindless_typed_buffer_in_kernel_printer(device, stream);
+        failures += run_bindless_typed_buffer_in_kernel_printer(gpu, printer);
     }
     if (mode == "inline-retrieve" || mode == "all") {
-        failures += run_bindless_typed_buffer_inline_retrieve(device, stream);
+        failures += run_bindless_typed_buffer_inline_retrieve(gpu, printer);
     }
 
     if (failures != 0) {

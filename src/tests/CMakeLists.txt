@@ -46,13 +46,13 @@ function(ocarina_add_test name)
     else()
         set_property(TARGET ${_test_target} PROPERTY HORIZON_TEST_BENCHMARK false)
         if(_ocarina_test_GPU)
-            if(TARGET ocarina-backend-vulkan-compute)
+            if(TARGET Horizon)
                 set(_cases ${_ocarina_test_CASES})
                 if(NOT _cases)
                     set(_cases default)
                 endif()
                 foreach(_case ${_cases})
-                    set(_test_name "${_test_prefix}.${_test_target}.vulkan-compute")
+                    set(_test_name "${_test_prefix}.${_test_target}.horizon")
                     if(_case STREQUAL "default")
                         add_test(NAME ${_test_name} COMMAND $<TARGET_FILE:${_test_target}>)
                     else()
@@ -61,7 +61,7 @@ function(ocarina_add_test name)
                     endif()
                     set_tests_properties(${_test_name} PROPERTIES
                         WORKING_DIRECTORY "$<TARGET_FILE_DIR:${_test_target}>"
-                        LABELS "${_test_label};vulkan-compute"
+                        LABELS "${_test_label};horizon"
                         RUN_SERIAL TRUE TIMEOUT 300)
                     if(_ocarina_test_LOCAL_TRACE)
                         set_tests_properties(${_test_name} PROPERTIES SKIP_RETURN_CODE 77)
@@ -91,7 +91,7 @@ set_target_properties(ocarina-platform-fixture PROPERTIES FOLDER "ocarina/test/c
 ocarina_add_test(test-platform CATEGORY core SOURCES core/test_platform.cpp)
 target_compile_definitions(test-core-platform PRIVATE
     OC_PLATFORM_FIXTURE_PATH="$<TARGET_FILE:ocarina-platform-fixture>"
-    OC_PLATFORM_BACKEND_FILENAME="$<TARGET_FILE_NAME:ocarina-backend-vulkan-compute>")
+    OC_PLATFORM_FIXTURE_FILENAME="$<TARGET_FILE_NAME:ocarina-platform-fixture>")
 add_dependencies(test-core-platform ocarina-platform-fixture)
 ocarina_add_test(test-parsetype CATEGORY core SOURCES core/test_parse_type.cpp)
 add_test(NAME ocarina.test-core-parsetype.rejections
@@ -115,10 +115,7 @@ ocarina_add_test(test-trait CATEGORY core SOURCES core/test_trait.cpp)
 
 # Codegen and shader interface tests.
 ocarina_add_test(test-trace-requirements CATEGORY codegen SOURCES
-    codegen/test_trace_requirements.cpp
-    ../backends/vulkan_compute/ast_to_slang_source.cpp)
-target_link_libraries(test-codegen-trace-requirements PRIVATE ocarina-generator
-    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+    codegen/test_trace_requirements.cpp)
 ocarina_add_test(test-shader-argument-pack CATEGORY codegen SOURCES codegen/test_shader_argument_pack.cpp)
 ocarina_add_test(test-shader-parameter-policy GPU CATEGORY codegen SOURCES codegen/test_shader_parameter_policy.cpp)
 ocarina_add_test(test-slang-conversions GPU CATEGORY codegen SOURCES codegen/test_slang_conversions.cpp)
@@ -126,42 +123,27 @@ target_link_libraries(test-codegen-slang-conversions PRIVATE slang::slang)
 ocarina_add_test(test-slang-alias-diagnostics GPU CATEGORY codegen SOURCES codegen/test_slang_alias_diagnostics.cpp)
 target_link_libraries(test-codegen-slang-alias-diagnostics PRIVATE slang::slang)
 ocarina_add_test(test-raster-dsl CATEGORY codegen SOURCES
-    codegen/test_raster_dsl.cpp
-    ../backends/vulkan_compute/ast_to_slang_source.cpp)
-target_link_libraries(test-codegen-raster-dsl PRIVATE ocarina-generator
-    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
-# Compute/raytracing entries bind external Vars as uniforms too (set 2), so the
+    codegen/test_raster_dsl.cpp)
+# Compute/raytracing entries bind external Vars as uniforms too, so the
 # uniform model is the same for every stage.
 ocarina_add_test(test-compute-uniforms CATEGORY codegen SOURCES
-    codegen/test_compute_uniforms.cpp
-    ../backends/vulkan_compute/ast_to_slang_source.cpp)
-target_link_libraries(test-codegen-compute-uniforms PRIVATE ocarina-generator
-    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+    codegen/test_compute_uniforms.cpp)
 # The statement macros expand to plain C++ statements (no per-statement lambda).
 ocarina_add_test(test-control-flow CATEGORY codegen SOURCES
-    codegen/test_control_flow.cpp
-    ../backends/vulkan_compute/ast_to_slang_source.cpp)
-target_link_libraries(test-codegen-control-flow PRIVATE ocarina-generator
-    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+    codegen/test_control_flow.cpp)
 ocarina_add_test(test-raster-pipeline CATEGORY codegen SOURCES
-    codegen/test_raster_pipeline.cpp
-    ../backends/vulkan_compute/ast_to_slang_source.cpp)
-target_link_libraries(test-codegen-raster-pipeline PRIVATE ocarina-generator ocarina-rhi
-    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+    codegen/test_raster_pipeline.cpp)
 helicon_install_runtime_deps(test-codegen-raster-pipeline)
 ocarina_add_test(test-external-shader CATEGORY codegen SOURCES
-    codegen/test_external_shader.cpp
-    ../backends/vulkan_compute/ast_to_slang_source.cpp)
-target_link_libraries(test-codegen-external-shader PRIVATE ocarina-generator
-    horizon::vulkan_headers vulkan-memory-allocator::vulkan-memory-allocator)
+    codegen/test_external_shader.cpp)
 # The generated header exercises the build-time reflection path end to end.
 ocarina_shader_library(test-codegen-external-shader
     OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/external_shader_headers"
     BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/codegen"
     FILES shaders/test_library.hlsl)
-if(TEST ocarina.test-codegen-slang-alias-diagnostics.vulkan-compute)
+if(TEST ocarina.test-codegen-slang-alias-diagnostics.horizon)
     # Exercise backend and Slang builtin discovery from outside the executable directory.
-    set_tests_properties(ocarina.test-codegen-slang-alias-diagnostics.vulkan-compute PROPERTIES
+    set_tests_properties(ocarina.test-codegen-slang-alias-diagnostics.horizon PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
@@ -184,14 +166,10 @@ ocarina_add_test(test-matrix-inverse CATEGORY math SOURCES math/test_matrix_inve
 ocarina_add_test(test-swizzle GPU CATEGORY math SOURCES math/test_swizzle.cpp)
 
 # Runtime and backend-facing tests.
-if(TARGET ocarina-backend-vulkan-compute)
-    ocarina_add_test(test-native-callback GPU CATEGORY runtime SOURCES runtime/test_native_callback.cpp)
-    target_link_libraries(test-runtime-native-callback PRIVATE horizon::vulkan_headers)
-endif()
+ocarina_add_test(test-native-callback GPU CATEGORY runtime SOURCES runtime/test_native_callback.cpp)
 ocarina_add_test(test-shared-array GPU CATEGORY runtime SOURCES runtime/test_shared_array.cpp)
 ocarina_add_test(test-slang-capabilities GPU CATEGORY runtime SOURCES runtime/test_slang_capabilities.cpp
     CASES compute)
-target_link_libraries(test-runtime-slang-capabilities PRIVATE horizon::vulkan_headers)
 ocarina_add_test(test-backend-parity GPU CATEGORY runtime SOURCES runtime/test_backend_parity.cpp)
 ocarina_add_test(test-codegen-parity-extended GPU CATEGORY runtime SOURCES runtime/test_codegen_parity_extended.cpp)
 ocarina_add_test(test-outline-equivalence GPU CATEGORY runtime SOURCES runtime/test_outline_equivalence.cpp
@@ -200,15 +178,14 @@ ocarina_add_test(test-runtime-parity-extended GPU CATEGORY runtime SOURCES runti
     CASES compute)
 ocarina_add_test(test-compute-dispatch-parity GPU CATEGORY runtime SOURCES runtime/test_compute_dispatch_parity.cpp
     CASES compute)
-target_link_libraries(test-runtime-compute-dispatch-parity PRIVATE horizon::vulkan_headers)
 ocarina_add_test(test-compute-math-parity GPU CATEGORY runtime SOURCES runtime/test_compute_math_parity.cpp)
 ocarina_add_test(test-branch-pruning GPU CATEGORY runtime SOURCES runtime/test_branch_pruning.cpp)
 ocarina_add_test(test-raster-branch-pruning GPU CATEGORY runtime SOURCES runtime/test_raster_branch_pruning.cpp)
 ocarina_add_test(test-compute-atomic-parity GPU CATEGORY runtime SOURCES runtime/test_compute_atomic_parity.cpp
     CASES compute int64)
-if(TARGET ocarina-backend-vulkan-compute)
-    set_tests_properties(ocarina.test-runtime-compute-atomic-parity.vulkan-compute.int64 PROPERTIES
-        LABELS "ocarina;vulkan-compute;int64-atomics" SKIP_RETURN_CODE 77)
+if(TARGET Horizon)
+    set_tests_properties(ocarina.test-runtime-compute-atomic-parity.horizon.int64 PROPERTIES
+        LABELS "ocarina;horizon;int64-atomics" SKIP_RETURN_CODE 77)
 endif()
 ocarina_add_test(test-storage-parity GPU CATEGORY runtime SOURCES runtime/test_storage_parity.cpp)
 ocarina_add_test(test-stream-order GPU CATEGORY runtime SOURCES runtime/test_stream_order.cpp)
@@ -223,17 +200,17 @@ ocarina_add_test(test-resource-capability-probe GPU CATEGORY resources SOURCES r
     CASES texture-buffer-view-offset texture-narrow-channels texture-linear-fraction texture-uint-reinterpret)
 ocarina_add_test(test-float32-policy-probe GPU CATEGORY runtime SOURCES runtime/test_float32_policy_probe.cpp
     CASES float32-subnormal hyperbolic-stability half-intermediate half-inverse)
-if(TARGET ocarina-backend-vulkan-compute)
+if(TARGET Horizon)
     find_package(Python 3.11 COMPONENTS Interpreter REQUIRED)
     add_test(NAME ocarina.capability-audit
         COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_capability_audit.py"
             --runtime "$<TARGET_FILE_DIR:test-runtime-codegen-capability-probe>"
             --output "${CMAKE_CURRENT_BINARY_DIR}/capability-audit/$<CONFIG>")
     set_tests_properties(ocarina.capability-audit PROPERTIES
-        LABELS "ocarina;vulkan-compute;capability" RUN_SERIAL TRUE TIMEOUT 1200)
+        LABELS "ocarina;horizon;capability" RUN_SERIAL TRUE TIMEOUT 1200)
 endif()
 ocarina_add_test(test-atomic GPU CATEGORY runtime SOURCES runtime/test_atomic.cpp)
-ocarina_add_test(test-tensor-gemm GPU CATEGORY runtime SOURCES runtime/test_tensor_gemm.cpp)
+ocarina_add_test(test-matrix-multiply GPU CATEGORY runtime SOURCES runtime/test_matrix_multiply.cpp)
 
 # Debug and diagnostic tests.
 ocarina_add_test(test-printer GPU CATEGORY debug SOURCES debug/test_printer.cpp)
@@ -260,7 +237,7 @@ if(HORIZON_BUILD_TRACE_MODE_TESTS)
     add_dependencies(ocarina-tests ocarina-trace-mode-tests)
 endif()
 
-if(HORIZON_BUILD_WARP32_TESTS AND TARGET ocarina-backend-vulkan-compute)
+if(HORIZON_BUILD_WARP32_TESTS AND TARGET Horizon)
     foreach(test IN ITEMS slang-capabilities compute-dispatch-parity)
         add_test(NAME horizon.warp32.${test}
             COMMAND $<TARGET_FILE:test-runtime-${test}> --case warp32)

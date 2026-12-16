@@ -1,18 +1,18 @@
 #pragma once
 
 #include "tests/runtime/trace_scene_oracle.h"
+#include <algorithm>
 #include <chrono>
-#include <fstream>
 #include <numeric>
 #include <random>
 
 namespace ocarina::test {
 
 // A layered grid gives an analytic oracle independent of either BVH traversal.
-// Padded vertices/indices, nonzero views and four instances exercise the Mesh ABI.
-inline int large_trace_scene(Device &device, bool benchmark, bool shuffled) {
+// Exercise padded source records, nonzero buffer offsets and four instances.
+inline int large_trace_scene(bool shuffled) {
     constexpr uint side = 64, cells = side * side, layers = 3, variants = 8;
-    constexpr uint vertex_prefix = 5, index_prefix = 7, repeats = 32;
+    constexpr uint vertex_prefix = 5, index_prefix = 7;
     using Clock = std::chrono::steady_clock;
     auto elapsed = [](Clock::time_point start) {
         return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -58,126 +58,170 @@ inline int large_trace_scene(Device &device, bool benchmark, bool shuffled) {
         const auto coherent = rays;
         for (uint i = 0; i < rays.size(); ++i) rays[i] = coherent[order[i]];
     }
-    auto vertices = device.create_buffer<float4>(positions.size());
-    auto triangles = device.create_buffer<uint4>(indices.size());
-    auto input = device.create_buffer<Ray>(rays.size());
-    auto hits = device.create_buffer<TriangleHit>(rays.size());
-    auto distances = device.create_buffer<float>(rays.size());
-    auto occlusion = device.create_buffer<uint>(rays.size());
-    auto stream = device.create_stream();
-    stream << vertices.upload(positions.data()) << triangles.upload(indices.data()) << input.upload(rays.data())
-           << synchronize() << commit();
-    auto mesh = device.create_mesh(vertices.view(vertex_prefix, cells * layers * 3),
-        triangles.view(index_prefix, cells * layers), FAST_TRACE, DISABLE_ANYHIT);
-    const auto mesh_handle = mesh.handle();
-    // Keep a build command while ownership transfers to Accel, as existing clients do.
-    auto mesh_build = mesh.build_bvh();
-    auto accel = device.create_accel(FAST_UPDATE);
-    accel.add_instance(ocarina::move(mesh), transforms[0]);
-    for (uint i = 1; i < transforms.size(); ++i) accel.add_instance(size_t(0), transforms[i]);
+    const auto caps = trace_capabilities(::ComputePipeline<>::capabilities());
+    if (!has_tracing(caps)) return 77;
+    // Horizon's triangle range consumes tightly packed scalar indices.
+    vector<Triangle> packed;
+    for (auto t : indices) packed.emplace_back(t.x, t.y, t.z);
+    HardwareBuffer vertices(positions, storage), triangles(packed, storage), input(rays, storage);
+    HardwareBuffer hits(static_cast<uint>(rays.size()), sizeof(TriangleHit), storage);
+    HardwareBuffer distances(static_cast<uint>(rays.size()), sizeof(float), storage);
+    HardwareBuffer occlusion(static_cast<uint>(rays.size()), sizeof(uint), storage);
+    HardwareExecutor gpu;
+    NativeAS mesh, tlas;
+    const NativeAS::TriangleRange range{vertex_prefix * sizeof(float4), index_prefix * sizeof(Triangle),
+                                        sizeof(float4), cells * layers * 3, cells * layers * 3};
+    SoftwareMeshData software_mesh;
+    HardwareBuffer software_buffer;
+    Accel accel;
+    auto software_build = [&] {
+        vector<float3> xyz;
+        for (size_t i = vertex_prefix; i < positions.size(); ++i) xyz.push_back(positions[i].xyz());
+        software_mesh = build_software_mesh(xyz, std::span{packed}.subspan(index_prefix));
+        software_buffer = HardwareBuffer(software_mesh.bytes, storage);
+        const auto layout = software_scene(software_mesh, transforms);
+        accel = Accel{layout, HardwareBuffer(layout.bytes, storage), {&software_buffer, 1}};
+    };
     auto start = Clock::now();
-    stream << mesh_build << accel.build_bvh() << synchronize() << commit();
+    if (caps.software) {
+        software_build();
+    } else {
+        auto build = mesh.build(vertices, triangles, range);
+        gpu << build << tlas.build(instances(mesh, transforms), true);
+        gpu.commit().wait();
+        accel = Accel{tlas};
+    }
     const double build_ms = elapsed(start);
-    Kernel closest = [&](BufferVar<Ray> in, BufferVar<TriangleHit> out, BufferVar<float> distance) {
+    Kernel closest = [](Var<Accel> scene, BufferVar<Ray> in, BufferVar<TriangleHit> out, BufferVar<float> distance) {
         Uint i = dispatch_id();
         Float t = 0.f;
-        out.write(i, accel.trace_closest(in.read(i), t));
+        out.write(i, scene.trace_closest(in.read(i), t));
         distance.write(i, t);
     };
-    Kernel any = [&](BufferVar<Ray> in, BufferVar<uint> out) {
+    Kernel any = [](Var<Accel> scene, BufferVar<Ray> in, BufferVar<uint> out) {
         Uint i = dispatch_id();
-        out.write(i, cast<uint>(accel.trace_occlusion(in.read(i))));
+        out.write(i, cast<uint>(scene.trace_occlusion(in.read(i))));
     };
-    auto closest_shader = device.compile(closest, "large-closest");
-    auto any_shader = device.compile(any, "large-occlusion");
-    auto closest_call = closest_shader(input, hits, distances);
-    auto any_call = any_shader(input, occlusion);
+    auto closest_shader = compile_kernel(closest, ComputePipeline<>::capabilities(), "large-closest");
+    auto any_shader = compile_kernel(any, ComputePipeline<>::capabilities(), "large-occlusion");
     vector<TriangleHit> read_hits(rays.size());
     vector<float> read_distances(rays.size());
     vector<uint> read_occlusion(rays.size());
-    auto verify = [&](float shift) {
-        stream << closest_call.dispatch(uint(rays.size())) << any_call.dispatch(uint(rays.size()))
-               << hits.download(read_hits.data()) << distances.download(read_distances.data())
-               << occlusion.download(read_occlusion.data()) << synchronize() << commit();
-        for (uint i = 0; i < rays.size(); ++i) {
-            const uint id = order[i];
-            const uint cell = id % cells, variant = (id / cells) % variants, instance = id / (cells * variants);
-            const auto &ray = rays[i];
-            float t = ray.t_max();
-            uint primitive = ~0u;
-            if (variant != 4) for (uint layer = 0; layer < layers; ++layer) {
-                const float candidate = variant == 7 ? (7.f - (2.f * layer + shift)) / 2.f
-                                                     : (2.f * layer + shift + 3.f) / 2.f;
-                if (candidate >= ray.t_min() && candidate <= t) { t = candidate; primitive = layer * cells + cell; }
+    require(closest_shader.execution_mode() == any_shader.execution_mode(), "inconsistent trace modes");
+    auto run = [&](const auto &closest_pipeline, const auto &any_pipeline) {
+        auto verify = [&](float shift) {
+            const auto closest_args = closest_shader.encode(uint(rays.size()), accel, input, hits, distances);
+            for (const auto &part : closest_args.parts)
+                gpu << closest_pipeline.dispatch(part.groups, part.push, closest_args.bindings, closest_args.uniform,
+                                                 closest_args.arguments, closest_args.address_offset, closest_args.pointers);
+            const auto any_args = any_shader.encode(uint(rays.size()), accel, input, occlusion);
+            for (const auto &part : any_args.parts)
+                gpu << any_pipeline.dispatch(part.groups, part.push, any_args.bindings, any_args.uniform,
+                                             any_args.arguments, any_args.address_offset, any_args.pointers);
+            gpu.commit().wait();
+            require(hits.copyToData(read_hits), "failed to read hits");
+            require(distances.copyToData(read_distances), "failed to read distances");
+            require(occlusion.copyToData(read_occlusion), "failed to read occlusion");
+            for (uint i = 0; i < rays.size(); ++i) {
+                const uint id = order[i];
+                const uint cell = id % cells, variant = (id / cells) % variants, instance = id / (cells * variants);
+                const auto &ray = rays[i];
+                float t = ray.t_max();
+                uint primitive = ~0u;
+                if (variant != 4) for (uint layer = 0; layer < layers; ++layer) {
+                    const float candidate = variant == 7 ? (7.f - (2.f * layer + shift)) / 2.f
+                                                         : (2.f * layer + shift + 3.f) / 2.f;
+                    if (candidate >= ray.t_min() && candidate <= t) { t = candidate; primitive = layer * cells + cell; }
+                }
+                const auto &hit = read_hits[i];
+                const bool miss = primitive == ~0u;
+                const bool edge = variant == 6 && instance == 0;
+                if (hit.prim_id != primitive || hit.inst_id != (miss ? ~0u : instance) ||
+                    read_occlusion[i] != uint(!miss) || std::abs(read_distances[i] - (miss ? 0.f : t)) > 5e-4f ||
+                    (miss ? !has_miss_payload(hit) :
+                     std::abs(hit.bary.x - (edge ? .625f : .375f)) > 5e-4f ||
+                     std::abs(hit.bary.y - (edge ? 0.f : .25f)) > 5e-4f)) {
+                    std::cerr << "large scene ray=" << i << " variant=" << variant << " shift=" << shift
+                              << " expected=" << instance << ":" << primitive << " actual=" << hit.inst_id << ":" << hit.prim_id
+                              << " distance=" << read_distances[i] << " expected_t=" << t << std::endl;
+                    require(false, "large scene differs from analytic oracle");
+                }
             }
-            const auto &hit = read_hits[i];
-            const bool miss = primitive == ~0u;
-            const bool edge = variant == 6 && instance == 0;
-            if (hit.prim_id != primitive || hit.inst_id != (miss ? ~0u : instance) ||
-                read_occlusion[i] != uint(!miss) || std::abs(read_distances[i] - (miss ? 0.f : t)) > 5e-4f ||
-                (miss ? !has_miss_payload(hit) :
-                 std::abs(hit.bary.x - (edge ? .625f : .375f)) > 5e-4f ||
-                 std::abs(hit.bary.y - (edge ? 0.f : .25f)) > 5e-4f)) {
-                std::cerr << "large scene ray=" << i << " variant=" << variant << " shift=" << shift
-                          << " expected=" << instance << ":" << primitive << " actual=" << hit.inst_id << ":" << hit.prim_id
-                          << " distance=" << read_distances[i] << " expected_t=" << t << std::endl;
-                require(false, "large scene differs from analytic oracle");
-            }
-        }
-    };
-    verify(0.f);
-    if (device.trace_capabilities().software && !benchmark) {
-        // A different stream may rebuild an Accel-owned mesh while submitted
-        // queries still read its old storage. Those reads must retire first.
-        for (uint i = 0; i < repeats; ++i) stream << closest_call.dispatch(uint(rays.size()));
-        stream << commit();
-        auto rebuilder = device.create_stream();
-        rebuilder << BLASBuildCommand::create(mesh_handle) << accel.update_bvh() << synchronize() << commit();
+        };
         verify(0.f);
-    }
-    if (benchmark) {
-        require(std::getenv("REBLUR_GPU_PROFILE"), "large benchmark requires GPU timestamps");
-        for (uint i = 0; i < repeats; ++i) stream << closest_call.dispatch(uint(rays.size()));
-        stream << synchronize() << commit();
-        for (uint i = 0; i < repeats; ++i) stream << any_call.dispatch(uint(rays.size()));
-        stream << synchronize() << commit();
-        std::ifstream timestamps(std::getenv("REBLUR_GPU_PROFILE"));
-        array<vector<double>, 2> samples;
-        for (std::string row; std::getline(timestamps, row);) for (uint k = 0; k < 2; ++k) {
-            const char *name = k == 0 ? ",\"large-closest\"," : ",\"large-occlusion\",";
-            if (row.find(name) != std::string::npos) samples[k].push_back(std::stod(row.substr(row.rfind(',') + 1)));
+        if (caps.software) {
+            // Replacing both buffers while a different executor is using them must
+            // leave every saved command's address table intact.
+            HardwareExecutor reader;
+            HardwareBuffer previous(static_cast<uint>(rays.size()), sizeof(TriangleHit), storage);
+            for (uint i = 0; i < 32; ++i) {
+                const auto closest_args = closest_shader.encode(uint(rays.size()), accel, input, previous, distances);
+                for (const auto &part : closest_args.parts)
+                    reader << closest_pipeline.dispatch(part.groups, part.push, closest_args.bindings, closest_args.uniform,
+                                                        closest_args.arguments, closest_args.address_offset, closest_args.pointers);
+            }
+            reader.commit();
+            software_build();
+            vector<TriangleHit> old_hits(rays.size());
+            reader.wait();
+            require(previous.copyToData(old_hits), "failed to read in-flight hits");
+            for (size_t i = 0; i < rays.size(); ++i)
+                require(old_hits[i].prim_id == read_hits[i].prim_id && old_hits[i].inst_id == read_hits[i].inst_id,
+                        "replacing software geometry changed an in-flight trace");
+            verify(0.f);
         }
-        for (uint k = 0; k < 2; ++k) {
-            require(samples[k].size() == repeats + 1, "missing large benchmark timestamp samples");
-            const double mean = std::accumulate(samples[k].begin() + 1, samples[k].end(), 0.) / repeats;
-            std::cout << "benchmark=" << (k == 0 ? "closest" : "occlusion") << " shuffled=" << shuffled << " triangles=" << cells * layers
-                      << " instances=" << transforms.size() << " rays=" << rays.size() << " repeats=" << repeats
-                      << " gpu_mean_ms=" << mean << " mrays_per_second=" << rays.size() / (mean * 1000.) << std::endl;
+        auto refit = [&] {
+            if (caps.software) {
+                const auto layout = software_scene(software_mesh, transforms);
+                accel = Accel{layout, HardwareBuffer(layout.bytes, storage), {&software_buffer, 1}};
+            } else {
+                gpu << tlas.update(instances(mesh, transforms), tlas);
+                gpu.commit().wait();
+                accel = Accel{tlas};
+            }
+        };
+        start = Clock::now();
+        transforms[0][3].x = -.1f;
+        refit();
+        const double update_ms = elapsed(start);
+        transforms[0][3].x = 0.f;
+        refit();
+        // GPU deformation and native rebuild share a submission. CPU TinyBVH
+        // instead consumes the completed readback of the deformed vertices.
+        Kernel deform = [](BufferVar<float4> out) {
+            Uint i = dispatch_id();
+            auto v = out.read(i);
+            v.z += 1.f;
+            out.write(i, v);
+        };
+        auto deform_shader = compile_kernel(deform, ComputePipeline<>::capabilities(), "large-deform");
+        ComputePipeline<> deform_pipeline(deform_shader.variant().compute);
+        start = Clock::now();
+        const auto deform_args = deform_shader.encode(cells * layers * 3, Buffer<float4>{vertices, vertex_prefix, cells * layers * 3});
+        for (const auto &part : deform_args.parts)
+            gpu << deform_pipeline.dispatch(part.groups, part.push, deform_args.bindings, deform_args.uniform,
+                                            deform_args.arguments, deform_args.address_offset, deform_args.pointers);
+        if (caps.software) {
+            gpu.commit().wait();
+            require(vertices.copyToData(positions), "failed to read vertices");
+            software_build();
+        } else {
+            gpu << mesh.build(vertices, triangles, range) << tlas.build(instances(mesh, transforms), true);
+            gpu.commit().wait();
+            accel = Accel{tlas};
         }
-    }
-    start = Clock::now();
-    transforms[0][3].x = -.1f;
-    accel.set_transform(0, transforms[0]);
-    stream << accel.update_bvh() << synchronize() << commit();
-    const double update_ms = elapsed(start);
-    transforms[0][3].x = 0.f;
-    accel.set_transform(0, transforms[0]);
-    stream << accel.update_bvh() << synchronize() << commit();
-    // Geometry comes from the GPU. Rebuild in the same batch and reuse invocations.
-    Kernel deform = [](BufferVar<float4> out) {
-        Uint i = dispatch_id();
-        auto v = out.read(i);
-        v.z += 1.f;
-        out.write(i, v);
+        const double rebuild_ms = elapsed(start);
+        verify(1.f);
+        std::cout << "large scene passed rays=" << rays.size() << " shuffled=" << shuffled
+                  << " build_ms=" << build_ms << " transform_update_ms=" << update_ms
+                  << " deform_rebuild_wall_ms=" << rebuild_ms << std::endl;
     };
-    auto deform_shader = device.compile(deform, "large-deform");
-    start = Clock::now();
-    stream << deform_shader(vertices.view(vertex_prefix, cells * layers * 3)).dispatch(cells * layers * 3)
-           << BLASBuildCommand::create(mesh_handle) << accel.update_bvh() << synchronize() << commit();
-    const double rebuild_ms = elapsed(start);
-    verify(1.f);
-    std::cout << "large scene passed rays=" << rays.size() << " build_ms=" << build_ms
-              << " transform_update_ms=" << update_ms << " gpu_deform_rebuild_ms=" << rebuild_ms << std::endl;
+    const auto &closest_variant = closest_shader.variant();
+    const auto &any_variant = any_shader.variant();
+    if (closest_shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline)
+        run(RayTracePipeline<>(closest_variant.rays), RayTracePipeline<>(any_variant.rays));
+    else
+        run(ComputePipeline<>(closest_variant.compute), ComputePipeline<>(any_variant.compute));
     return 0;
 }
 

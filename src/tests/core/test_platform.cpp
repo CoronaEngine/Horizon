@@ -72,11 +72,10 @@ void test_traceback() {
     expect(!ocarina::traceback(-1).empty(), "a negative skip count remains safe");
 }
 
-void test_backend_module_name() {
-    // RHIContext passes this platform-neutral backend basename to the loader.
-    const auto module_name = ocarina::dynamic_module_name("ocarina-backend-vulkan-compute");
-    constexpr auto expected = OC_PLATFORM_BACKEND_FILENAME;
-    expect(module_name == expected, "the requested RHI backend filename matches the MODULE artifact");
+void test_fixture_module_name() {
+    const auto module_name = ocarina::dynamic_module_name("ocarina-platform-fixture");
+    constexpr auto expected = OC_PLATFORM_FIXTURE_FILENAME;
+    expect(module_name == expected, "the fixture filename matches the MODULE artifact");
 }
 
 }// namespace
@@ -84,6 +83,6 @@ void test_backend_module_name() {
 int main() {
     test_dynamic_modules();
     test_traceback();
-    test_backend_module_name();
+    test_fixture_module_name();
     return failures == 0 ? 0 : 1;
 }

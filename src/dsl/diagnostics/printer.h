@@ -8,7 +8,7 @@
 #include <thread>
 #include <ast/function.h>
 #include "core/util/util.h"
-#include "rhi/resources/managed.h"
+#include "dsl/arguments/resources.h"
 #include "../core/ref.h"
 #include "../core/var.h"
 #include "../api/stmt_builder.h"
@@ -49,8 +49,7 @@ public:
     };
 
 private:
-    std::shared_ptr<int> cleanup_lifetime_{std::make_shared<int>(0)};
-    Managed<uint> buffer_;
+    Buffer<uint> buffer_;
     vector<Item> items_;
     bool enabled_{true};
     mutable string desc_;
@@ -73,18 +72,8 @@ private:
     friend class Env;
 
 public:
-    void init(Device &device, size_t capacity = 16_mb) {
-        capacity /= sizeof(uint);
-        buffer_.reset_all(device, capacity, "Printer::buffer_");
-        auto *owner = buffer_.device();
-        owner->register_cleanup_callback(this, [this, owner, lifetime = std::weak_ptr<int>{cleanup_lifetime_}] {
-            if (!lifetime.expired() && buffer_.device() == owner) {
-                buffer_.clear_all();
-                buffer_.set_device(nullptr);
-            }
-        });
-        reset();
-    }
+    // Bind caller-owned, zero-initialized storage. The final word holds the count.
+    void init(const HardwareBuffer &buffer);
 
     OC_MAKE_MEMBER_GETTER_SETTER(enabled, )
 
@@ -92,14 +81,8 @@ public:
         desc_ = desc;
         return *this;
     }
-    [[nodiscard]] Managed<uint> &buffer() noexcept { return buffer_; }
-    [[nodiscard]] const Managed<uint> &buffer() const noexcept { return buffer_; }
-    [[nodiscard]] uint element_num() const noexcept { return buffer_.host_buffer().back(); }
-
-    void reset() {
-        buffer_.device_buffer().reset_immediately();
-        buffer_.resize(buffer_.capacity());
-    }
+    [[nodiscard]] const Buffer<uint> &buffer() const noexcept { return buffer_; }
+    void output_log(span<const uint> words, const OutputFunc &func = nullptr) const;
 
 #define OC_MAKE_LOG_FUNC(level_name, log_level)                                                               \
     template<typename... Args>                                                                                \
@@ -141,9 +124,6 @@ public:
     OC_MAKE_LOG_FUNC(err, Error)
 
 #undef OC_MAKE_LOG_FUNC
-    void retrieve_immediately(const OutputFunc &func = nullptr) noexcept;
-    [[nodiscard]] CommandBatch retrieve(const OutputFunc &func = nullptr) noexcept;
-    void output_log(const OutputFunc &func = nullptr) noexcept;
 };
 
 template<typename Current, typename... Args>
@@ -181,7 +161,8 @@ void Printer::_logs(LogLevel level, const string &fmt, const Args &...args) noex
 
 template<typename... Args>
 void Printer::_log(LogLevel level, const string &fmt, const Args &...args) noexcept {
-    if (!enabled_) {
+    // Boundary checks can emit diagnostics before an application initializes the printer.
+    if (!enabled_ || buffer_.size() == 0) {
         return;
     }
 
@@ -193,7 +174,7 @@ void Printer::_log(LogLevel level, const string &fmt, const Args &...args) noexc
 
     constexpr uint total_size = std::accumulate(size_arr.begin(), size_arr.end(), 0);
 
-    uint last = static_cast<uint>(buffer_.device_buffer().size() - 1);
+    uint last = static_cast<uint>(buffer_.size() - 1);
     Uint item_index = static_cast<uint>(items_.size());
 
     comment("start log >>>>>>>>>> ");

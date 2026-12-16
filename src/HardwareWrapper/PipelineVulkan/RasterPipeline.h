@@ -17,6 +17,8 @@ struct RasterPipelineVulkan
 {
   public:
     using ConditionInfo = EmbeddedShader::ShaderCodeCompiler::ConditionInfo;
+    RasterPipelineVulkan(RasterPipeline<>::RuntimeShader shader, RasterPipeline<>::State state);
+    bool usesVertexInputs() const { return runtime.has_value(); }
     RasterPipelineVulkan(EmbeddedShader::ShaderCodeModule vertexSpirV,
                          EmbeddedShader::ShaderCodeModule fragmentSpirV, RasterPipeline<>::State state, uint32_t viewCount);
     RasterPipelineVulkan(const EmbeddedShader::ShaderCodeModule* task, const EmbeddedShader::ShaderCodeModule& mesh,
@@ -80,6 +82,7 @@ struct RasterPipelineVulkan
     std::shared_ptr<FramebufferState> lastFramebuffer;
 
     const RasterPipeline<>::State rasterState;
+    std::optional<RasterPipeline<>::RuntimeShader> runtime;
     std::vector<HardwareImage> renderTargets;
 
     std::optional<EmbeddedShader::ShaderCodeModule> taskShaderCode;
@@ -125,6 +128,7 @@ struct HardwareExecutor::Command::Impl::Draw final : HardwareExecutor::Command::
     std::vector<HardwareImage> renderTargets;
     std::vector<VkClearValue> clearValues;
     std::vector<IndirectGroup> groups;
+    std::optional<RasterPipeline<>::DrawInfo> indexed;
     uint32_t drawCount{};
     std::vector<uint8_t> meshPushConstants;
     std::vector<uint8_t> uniformBytes;
@@ -133,7 +137,11 @@ struct HardwareExecutor::Command::Impl::Draw final : HardwareExecutor::Command::
     std::shared_ptr<RasterPipelineVulkan::FramebufferState> framebuffer;
 
     Draw(std::shared_ptr<RasterPipelineVulkan> backend, const HardwareImage& depth, std::optional<ktm::uvec2> extent,
-         std::optional<RasterPipeline<>::Pass> pass);
+         std::optional<RasterPipeline<>::Pass> pass, const HardwareImage* color = nullptr);
+    Draw(std::shared_ptr<RasterPipelineVulkan> backend, const RasterPipeline<>::DrawInfo& info,
+         std::span<const std::byte> push, std::span<const ComputePipeline<>::Binding> resources,
+         std::span<const std::byte> uniforms, std::span<const std::byte> arguments, uint32_t argumentAddressOffset,
+         std::span<const ComputePipeline<>::ArgumentPointer> pointers);
     bool sameAttachments(const Draw& next) const;
     bool canMerge(const Draw& next) const;
     IndirectGroup* captureGroup(const HardwareBuffer& packets, uint32_t count,

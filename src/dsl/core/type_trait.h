@@ -441,23 +441,10 @@ OC_DEFINE_TEMPLATE_VALUE(is_dsl_basic)
 template<typename T>
 class Buffer;
 
-template<typename T>
-class BufferView;
-
 class ByteBuffer;
-
-namespace detail {
-class RawDynamicBuffer;
-class RawDynamicBufferView;
-}
 
 template<typename T>
 class DynamicBuffer;
-
-class ByteBufferView;
-
-template<typename T>
-class DynamicBufferView;
 
 class Texture3D;
 class Texture2D;
@@ -482,95 +469,17 @@ struct is_buffer_impl<Buffer<T>> : std::true_type {};
 template<>
 struct is_buffer_impl<ByteBuffer> : std::true_type {};
 
-template<>
-struct is_buffer_impl<detail::RawDynamicBuffer> : std::true_type {};
-
 template<typename T>
 struct is_buffer_impl<DynamicBuffer<T>> : std::true_type {};
 
-template<typename T>
-struct is_buffer_view_impl : std::false_type {};
-
-template<typename T>
-struct is_buffer_view_impl<BufferView<T>> : std::true_type {};
-
-template<>
-struct is_buffer_view_impl<ByteBufferView> : std::true_type {};
-
-template<>
-struct is_buffer_view_impl<detail::RawDynamicBufferView> : std::true_type {};
-
-template<typename T>
-struct is_buffer_view_impl<DynamicBufferView<T>> : std::true_type {};
-
-template<typename T>
-struct buffer_element_impl {
-    using type = T;
-};
-
-template<typename T>
-struct buffer_element_impl<Buffer<T>> {
-    using type = T;
-};
-
-template<typename T>
-struct buffer_element_impl<BufferView<T>> {
-    using type = T;
-};
-
-template<>
-struct buffer_element_impl<detail::RawDynamicBuffer> {
-    using type = std::byte;
-};
-
-template<>
-struct buffer_element_impl<detail::RawDynamicBufferView> {
-    using type = std::byte;
-};
-
-template<typename T>
-struct buffer_element_impl<DynamicBuffer<T>> {
-    using type = std::byte;
-};
-
-template<typename T>
-struct buffer_element_impl<DynamicBufferView<T>> {
-    using type = std::byte;
-};
-
-template<typename T>
-struct is_byte_buffer_view : public std::false_type {};
-
-template<>
-struct is_byte_buffer_view<ByteBufferView> : public std::true_type {};
-
-template<>
-struct is_byte_buffer_view<detail::RawDynamicBufferView> : public std::true_type {};
-
-template<typename T>
-struct is_byte_buffer_view<DynamicBufferView<T>> : public std::true_type {};
-
-};// namespace detail
-
-template<typename T>
-using buffer_element = detail::buffer_element_impl<std::remove_cvref_t<T>>;
-OC_DEFINE_TEMPLATE_TYPE(buffer_element)
+}// namespace detail
 
 template<typename T>
 using is_buffer = detail::is_buffer_impl<std::remove_cvref_t<T>>;
 OC_DEFINE_TEMPLATE_VALUE(is_buffer)
 
 template<typename T>
-using is_buffer_view = detail::is_buffer_view_impl<std::remove_cvref_t<T>>;
-OC_DEFINE_TEMPLATE_VALUE(is_buffer_view)
-
-template<typename T>
-using is_buffer_or_view = std::disjunction<is_buffer<T>, is_buffer_view<T>>;
-OC_DEFINE_TEMPLATE_VALUE(is_buffer_or_view)
-
-template<typename T>
-using is_byte_buffer_view = detail::is_byte_buffer_view<std::remove_cvref_t<T>>;
-OC_DEFINE_TEMPLATE_VALUE(is_byte_buffer_view)
+inline constexpr bool is_byte_buffer_view_v = std::is_same_v<std::remove_cvref_t<T>, ByteBuffer>;
 
 namespace detail {
 

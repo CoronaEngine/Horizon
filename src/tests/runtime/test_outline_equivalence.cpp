@@ -1,5 +1,4 @@
 #include "tests/backend_test.h"
-#include "dsl/dsl.h"
 
 #include <array>
 #include <cstdlib>
@@ -16,22 +15,28 @@ template<size_t field_count>
 using Results = std::array<uint, seeds.size() * field_count>;
 
 template<size_t field_count, typename KernelType>
-Results<field_count> execute(Device &device, const KernelType &kernel, const char *name, uint unwritten) {
-    auto input = device.create_buffer<uint>(seeds.size());
-    auto output = device.create_buffer<uint>(seeds.size() * field_count);
-    auto shader = device.compile(kernel, name);
+Results<field_count> execute(const KernelType &kernel, const char *name, uint unwritten) {
+    HardwareBuffer input(seeds, HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer output(static_cast<uint32_t>(seeds.size() * field_count), sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), name);
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     Results<field_count> initial;
     initial.fill(unwritten);
     Results<field_count> actual{};
-    auto stream = device.create_stream();
-    stream << input.upload(seeds.data()) << output.upload(initial.data())
-           << shader(input, output).dispatch(static_cast<uint>(seeds.size()))
-           << output.download(actual.data()) << synchronize() << commit();
+    HardwareExecutor stream;
+    if (!output.copyFromData(initial.data(), std::span{initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize output");
+    for (const auto args = shader.encode(static_cast<uint>(seeds.size()), input, output); const auto &part : args.parts) {
+        stream << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                           args.arguments, args.address_offset, args.pointers);
+    }
+    stream.commit().wait();
+    if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
     return actual;
 }
 
 template<size_t field_count, typename KernelFactory>
-bool compare(Device &device, KernelFactory make_kernel, const Results<field_count> &expected) {
+bool compare(KernelFactory make_kernel, const Results<field_count> &expected) {
     auto direct_kernel = make_kernel(false);
     auto outlined_kernel = make_kernel(true);
     const auto has_callable = [](const auto &kernel) {
@@ -43,8 +48,8 @@ bool compare(Device &device, KernelFactory make_kernel, const Results<field_coun
         std::cerr << "expected a kernel without callables and a kernel with outlined callables\n";
         return false;
     }
-    auto direct = execute<field_count>(device, direct_kernel, "direct", 0xfffffffdu);
-    auto outlined = execute<field_count>(device, outlined_kernel, "outlined", 0xfffffffeu);
+    auto direct = execute<field_count>(direct_kernel, "direct", 0xfffffffdu);
+    auto outlined = execute<field_count>(outlined_kernel, "outlined", 0xfffffffeu);
     bool passed = true;
     for (size_t i = 0; i < expected.size(); ++i) {
         if (direct[i] != expected[i] || outlined[i] != direct[i]) {
@@ -57,7 +62,7 @@ bool compare(Device &device, KernelFactory make_kernel, const Results<field_coun
     return passed;
 }
 
-bool repeated_output(Device &device) {
+bool repeated_output() {
     static constexpr uint field_count = 8;
     const auto make_kernel = [](bool outlined) {
         return Kernel{[outlined](BufferVar<uint> input, BufferVar<uint> output) {
@@ -114,10 +119,10 @@ bool repeated_output(Device &device) {
             expected[i * field_count + checkpoint * 2u + 1u] = 3u * states[checkpoint] + 7u;
         }
     }
-    return compare<field_count>(device, make_kernel, expected);
+    return compare<field_count>(make_kernel, expected);
 }
 
-bool returned_output(Device &device) {
+bool returned_output() {
     static constexpr uint field_count = 2;
     const auto make_kernel = [](bool outlined) {
         return Kernel{[outlined](BufferVar<uint> input, BufferVar<uint> output) {
@@ -140,10 +145,10 @@ bool returned_output(Device &device) {
         expected[i * field_count] = seeds[i] * 3u + 16u;
         expected[i * field_count + 1u] = seeds[i] * 3u + 5u;
     }
-    return compare<field_count>(device, make_kernel, expected);
+    return compare<field_count>(make_kernel, expected);
 }
 
-bool control_flow_resources(Device &device) {
+bool control_flow_resources() {
     static constexpr uint field_count = 2;
     const auto make_kernel = [](bool outlined) {
         return Kernel{[outlined](BufferVar<uint> input, BufferVar<uint> output) {
@@ -177,7 +182,7 @@ bool control_flow_resources(Device &device) {
         expected[i * field_count] = value;
         expected[i * field_count + 1u] = value + 13u;
     }
-    return compare<field_count>(device, make_kernel, expected);
+    return compare<field_count>(make_kernel, expected);
 }
 
 }// namespace
@@ -188,15 +193,14 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
     const std::string_view name{argv[2]};
-    auto device = create_test_device();
     if (name == "repeated-output") {
-        return repeated_output(device) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return repeated_output() ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (name == "returned-output") {
-        return returned_output(device) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return returned_output() ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (name == "control-flow-resources") {
-        return control_flow_resources(device) ? EXIT_SUCCESS : EXIT_FAILURE;
+        return control_flow_resources() ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     std::cerr << "unknown case: " << name << '\n';
     return EXIT_FAILURE;

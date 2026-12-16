@@ -1,7 +1,6 @@
 #include "tests/backend_test.h"
-#include "tests/warp32_test.h"
 #include "core/util/logging.h"
-#include "dsl/dsl.h"
+#include "dsl/compiler/compute.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -18,6 +17,13 @@ void require(bool condition, const char *message) {
         std::cerr << "Slang capabilities: " << message << std::endl;
         std::exit(EXIT_FAILURE);
     }
+}
+
+void check_compute_module(const KernelVariant &variant) {
+    const auto &module = variant.compute;
+    require(module.spirv.size() > 5 && module.spirv.front() == 0x07230203u,
+            "Slang returned an invalid compute SPIR-V module");
+    require(!module.entryPoint.empty(), "Slang returned an empty compute entry point");
 }
 }
 
@@ -39,27 +45,27 @@ int main(int argc, char **argv) {
     logging.console = true;
     logging.file_path = diagnostics_path;
     horizon::core::initialize_logging(logging);
-    test::RHIContextTestAccess::set_cache_directory(cache);
-    auto device = create_test_device();
-    if (warp32 && skip_without_feature(test_device_supports_warp32(device), "DSL warp32")) return 77;
-    if (ray_query && skip_without_feature(device.trace_capabilities().ray_query, "ray queries")) return 77;
+    ShaderFiles::instance().set_cache_directory(cache);
+    const auto caps = ComputePipeline<>::capabilities();
+    if (warp32 && skip_without_feature(supports_warp32(caps), "DSL warp32")) return 77;
+    if (ray_query && skip_without_feature(trace_capabilities(caps).ray_query, "ray queries")) return 77;
 
     if (argc == 1 || selected == "compute") {
         // Texture intrinsics carry Slang's standard-library SPIR-V requirements.
         Kernel texture = [](Texture2DVar input, BufferVar<float4> output) {
             output.write(0u, input.sample(4u, make_float2(0.5f)).as_vec4());
         };
-        auto texture_shader = device.compile(texture, "slang-capabilities-texture");
+        check_compute_module(compile_kernel(texture, caps, "slang-capabilities-texture").variant());
     }
 
     if (argc == 1 || warp32) {
         Kernel ballot = [](BufferVar<uint4> output) {
             output.write(0u, warp_active_bit_mask(Bool(true)));
         };
-        auto ballot_shader = device.compile(ballot, "slang-capabilities-ballot");
+        check_compute_module(compile_kernel(ballot, caps, "slang-capabilities-ballot").variant());
     }
 
-    // Run this case on devices with Vulkan ray-query support.
+    // Run this case on devices with ray-query support.
     if (ray_query) {
         Kernel trace = [](Var<Accel> accel, BufferVar<TriangleHit> output) {
             Float3 origin = make_float3(0.f);
@@ -67,7 +73,8 @@ int main(int argc, char **argv) {
             auto ray = make_ray(origin, direction);
             output.write(0u, accel.trace_closest(ray));
         };
-        auto trace_shader = device.compile(trace, "slang-capabilities-ray-query", CS, {TraceMode::RayQuery});
+        const auto trace_shader = compile_kernel(trace, caps, "slang-capabilities-ray-query", {TraceMode::RayQuery});
+        check_compute_module(trace_shader.variant());
         require(trace_shader.execution_mode() == ShaderExecutionMode::ComputeRayQuery,
                 "trace shader did not use the ray query path");
     }

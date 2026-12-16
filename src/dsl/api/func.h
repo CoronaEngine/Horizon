@@ -378,9 +378,6 @@ OC_DSL_API void clear_global_vars() noexcept; // implement in env.cpp
 // directly, and the emitter validates that the chosen stage accepts them.
 template<typename Ret, typename... Args>
 class Kernel<Ret(Args...)> : public FuncWrapper {
-private:
-    using signature = canonical_signature_t<Ret(Args...)>;
-
 public:
     Kernel() = default;
     template<typename Func>
@@ -403,12 +400,6 @@ public:
             }
             clear_global_vars();
         });
-    }
-
-    template<typename... A>
-    requires std::is_invocable_v<signature, expr_value_t<A>...>
-    auto operator()(A &&...args) const noexcept {
-        OC_ERROR("Kernel invoke error");
     }
 };
 

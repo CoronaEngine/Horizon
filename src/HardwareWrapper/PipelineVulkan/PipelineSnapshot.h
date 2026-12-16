@@ -4,6 +4,7 @@
 #include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 #include "HardwareWrapper/HardwareVulkan/ResourceAccess.h"
 #include <optional>
+#include <mutex>
 #include <span>
 #include <array>
 #include <variant>
@@ -18,6 +19,7 @@ inline constexpr uint32_t pendingDescriptorIndex = UINT32_MAX;
 // A captured binding owns the resource and its reflected access in this shader variant.
 struct PipelineBinding
 {
+    static HardwareExecutor::Descriptor sceneDescriptor(const RayTracePipeline<>::AccelerationStructure& scene);
     explicit PipelineBinding(const HardwareExecutor::Descriptor& descriptor);
     PipelineBinding(PipelineResource resource, EmbeddedShader::Ast::AccessPermissions access, bool sampled = false);
     void applyFieldAccess(uint32_t set, uint32_t binding, EmbeddedShader::Ast::AccessPermissions declared, bool aliased);
@@ -39,24 +41,37 @@ private:
 struct BindingSnapshot
 {
     std::vector<PipelineBinding> values;
-    std::array<uint32_t, 3> tableLimits{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    using Scene = RayTracePipeline<>::AccelerationStructure;
+    std::vector<std::pair<Scene, VkPipelineStageFlags2>> scenes;
+    VkDeviceAddress captureScene(const Scene& scene, VkPipelineStageFlags2 stages);
+    void resolveScenes(ResourceAccessList& result) const;
+    std::array<uint32_t, RuntimeShaderLayout::tableCount> tableLimits{UINT32_MAX, UINT32_MAX, UINT32_MAX};
     VkDevice device{VK_NULL_HANDLE};
-    std::array<VkDescriptorPool, 3> pools{};
-    std::array<VkDescriptorSet, 3> sets{};
+    std::array<VkDescriptorPool, RuntimeShaderLayout::tableCount> pools{};
+    std::array<VkDescriptorSet, RuntimeShaderLayout::tableCount> sets{};
+    std::mutex prepareMutex;
     bool prepared{false};
     BindingSnapshot() = default;
     BindingSnapshot(const BindingSnapshot&) = delete;
     ~BindingSnapshot();
+    using Compute = ComputePipeline<>;
+    void captureRuntime(VkPipelineStageFlags2 stages, std::vector<uint8_t>& pushConstant,
+                        std::vector<uint8_t>& uniformBytes, std::span<const Compute::Binding> resources,
+                        std::span<const std::byte> arguments, uint32_t argumentAddressOffset,
+                        std::span<const Compute::ArgumentPointer> pointers);
     // Fixed slots and bounded shader arrays use private descriptor tables.
     void resolveResourceUses(ResourceAccessList& result) const;
     void prepareDescriptors();
     void writeParameters(std::span<uint8_t> pushConstants, std::span<uint8_t> uniformBytes) const;
 };
 
+void bindShaderTables(VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout layout,
+                      const BindingSnapshot* snapshot, VkDescriptorSet parameters);
+
 struct PipelineBindings
 {
     std::vector<PipelineBinding> values;
-    std::array<uint32_t, 3> tableLimits{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    std::array<uint32_t, RuntimeShaderLayout::tableCount> tableLimits{UINT32_MAX, UINT32_MAX, UINT32_MAX};
     std::shared_ptr<BindingSnapshot> cached;
     void addLayout(const EmbeddedShader::ShaderCodeModule::ShaderResources& resources);
     void bindAuto(std::span<uint8_t> pushConstants, std::span<uint8_t> uniformBytes, const EmbeddedShader::AutoBindEntry& entry);
@@ -157,6 +172,7 @@ struct UniformSnapshot
 
 // A slot is writable only when no queued/in-flight invocation retains it.
 struct UniformSnapshotPool {
+    std::mutex mutex;
     std::vector<std::shared_ptr<UniformSnapshot>> slots;
     size_t next{0};
     std::shared_ptr<UniformSnapshot> acquire(std::span<const uint8_t> bytes, VkDescriptorSetLayout layout,

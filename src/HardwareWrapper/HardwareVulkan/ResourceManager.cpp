@@ -1,3 +1,4 @@
+#include "DescriptorCapacity.h"
 #include "ResourceAccess.h"
 #include "ResourceManager.h"
 
@@ -8,7 +9,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
-#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -20,6 +20,22 @@
 #include <vk_mem_alloc.h>
 
 ResourceManager::ResourceManager() = default;
+
+VkDeviceAddress ResourceManager::addressOf(const HardwareBuffer& handle)
+{
+    auto* buffer = get(handle);
+    if (!handle || !(buffer->bufferUsage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ||
+        !buffer->device->getFeaturesUtils().featuresChain.supportsBufferAddress())
+        throw std::invalid_argument("Buffer requires device-address support and usage");
+    std::atomic_ref cached(buffer->deviceAddress);
+    if (auto address = cached.load(std::memory_order_relaxed)) return address;
+    VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    info.buffer = buffer->bufferHandle;
+    const auto address = vkGetBufferDeviceAddress(buffer->device->getLogicalDevice(), &info);
+    if (!address) throw std::runtime_error("Cannot resolve a buffer device address");
+    cached.store(address, std::memory_order_relaxed);
+    return address;
+}
 
 struct ResourceManager::RetireQueue
 {
@@ -34,6 +50,9 @@ struct ResourceManager::RetireQueue
     };
 
     std::mutex mutex;
+    // Automatic allocation also writes a fixed array slot. Protect the slot,
+    // the wrapper's cached index and its publication as one operation.
+    std::recursive_mutex descriptorMutex;
     std::condition_variable cv;
     std::vector<Entry> entries;
     std::vector<Entry> lost;
@@ -137,6 +156,8 @@ void ResourceManager::cleanUpResourceManager()
     }
 
     if (linearSampler) vkDestroySampler(logicalDevice, std::exchange(linearSampler, VK_NULL_HANDLE), nullptr);
+    if (mirroredSampler) vkDestroySampler(logicalDevice, std::exchange(mirroredSampler, VK_NULL_HANDLE), nullptr);
+    if (mirroredLinearSampler) vkDestroySampler(logicalDevice, std::exchange(mirroredLinearSampler, VK_NULL_HANDLE), nullptr);
 
     // 清理外部内存池（必须在 VMA allocator 之前销毁）
     if (exportBufferPool != VK_NULL_HANDLE)
@@ -254,6 +275,14 @@ void ResourceManager::createTextureSampler()
     samplerInfo.maxLod = VK_LOD_CLAMP_NONE;
     samplerInfo.anisotropyEnable = device->getFeaturesUtils().featuresChain.getChainHead()->features.samplerAnisotropy;
     coronaHardwareCheck(vkCreateSampler(device->getLogicalDevice(), &samplerInfo, nullptr, &linearSampler));
+    // Mirrored texture sampling uses ordinary bilinear/trilinear taps. Anisotropic
+    // footprints would change the EDSL result at the edges of a small texture.
+    samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+    samplerInfo.anisotropyEnable = VK_FALSE;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    coronaHardwareCheck(vkCreateSampler(device->getLogicalDevice(), &samplerInfo, nullptr, &mirroredLinearSampler));
+    samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_NEAREST;
+    coronaHardwareCheck(vkCreateSampler(device->getLogicalDevice(), &samplerInfo, nullptr, &mirroredSampler));
 }
 
 void ResourceManager::createBindlessDescriptorSet()
@@ -274,65 +303,22 @@ void ResourceManager::createBindlessDescriptorSet()
     //               cachedIndexingProperties.maxPerStageDescriptorUpdateAfterBindStorageImages);
 #endif
 
-    // Bindless capacities are derived from the device's descriptor-indexing
-    // properties, so one code path scales from a desktop GPU to a portability
-    // driver such as MoltenVK without per-device tuning.
-    constexpr uint32_t kPreferredMaxResources = 10000u;
-    constexpr uint32_t kBindlessArrayCount = 3u;
-    // Pools are provisioned with headroom over the layout size. Over-provisioning
-    // is legal, and implementations do not account descriptor counts identically.
-    constexpr uint32_t kPoolHeadroom = 2u;
+    using Capacity = horizon::detail::DescriptorCapacity;
     constexpr uint32_t kMinRecommendedCapacity = 1024u;
 
-    // Descriptor-indexing limits report 0 for "not supported" rather than "no
-    // descriptors", so only non-zero limits take part in the minimum.
-    const auto nonzeroMin = [](std::initializer_list<uint64_t> values, uint64_t fallback)
-    {
-        uint64_t result = fallback;
-        for (uint64_t value : values)
-            if (value != 0u) result = std::min(result, value);
-        return result;
-    };
-
-    const auto &props = cachedIndexingProperties;
-    if (props.maxUpdateAfterBindDescriptorsInAllPools == 0u &&
-        props.maxPerStageUpdateAfterBindResources == 0u)
-    {
-        throw std::runtime_error(
-            "Device does not support update-after-bind descriptor indexing: "
-            "maxUpdateAfterBindDescriptorsInAllPools and maxPerStageUpdateAfterBindResources are both 0");
-    }
-
-    // The three bindless arrays share the aggregate budgets while every pool is
-    // provisioned kPoolHeadroom times its layout size, so a single array may only
-    // claim aggregate / (kBindlessArrayCount * kPoolHeadroom).
-    const uint64_t aggregateBudget =
-        nonzeroMin({props.maxUpdateAfterBindDescriptorsInAllPools,
-                    props.maxPerStageUpdateAfterBindResources},
-                   // The preferred limit is per array, not the shared pool budget.
-                   // Apply it after reserving all arrays and their pool headroom.
-                   uint64_t{kPreferredMaxResources} * kBindlessArrayCount * kPoolHeadroom) /
-        (kBindlessArrayCount * kPoolHeadroom);
-
-    const auto deriveCapacity = [&](uint64_t perStageTypeLimit, uint64_t perSetTypeLimit)
-    {
-        return static_cast<uint32_t>(nonzeroMin({perStageTypeLimit, perSetTypeLimit, aggregateBudget},
-                                                kPreferredMaxResources));
-    };
-
-    constexpr VkDescriptorType kBindlessTypes[kBindlessArrayCount] = {
+    const auto [aggregateBudget, maxResourceCounts] =
+        horizon::detail::calculateDescriptorCapacity(cachedIndexingProperties);
+    constexpr VkDescriptorType kBindlessTypes[Capacity::tableCount] = {
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
 
-    std::array<uint32_t, kBindlessArrayCount> maxResourceCounts{};
-    maxResourceCounts[0] = deriveCapacity(props.maxPerStageDescriptorUpdateAfterBindSampledImages,
-                                          props.maxDescriptorSetUpdateAfterBindSampledImages);
-    maxResourceCounts[1] = deriveCapacity(props.maxPerStageDescriptorUpdateAfterBindStorageBuffers,
-                                          props.maxDescriptorSetUpdateAfterBindStorageBuffers);
-    maxResourceCounts[2] = deriveCapacity(props.maxPerStageDescriptorUpdateAfterBindStorageImages,
-                                          props.maxDescriptorSetUpdateAfterBindStorageImages);
-
+    static_assert(Capacity::preferred <= RuntimeShaderLayout::indexMask);
+    // Keep per-set capacity calculations in lockstep with the public table order.
+    static_assert(RuntimeShaderLayout::sampledImageSet == 0 &&
+                  RuntimeShaderLayout::storageBufferSet == 1 &&
+                  RuntimeShaderLayout::storageImageSet == 2 &&
+                  Capacity::tableCount == RuntimeShaderLayout::tableCount);
     for (uint32_t capacity : maxResourceCounts)
     {
         if (capacity == 0u)
@@ -346,7 +332,7 @@ void ResourceManager::createBindlessDescriptorSet()
                  "[Horizon] bindless capacity: sampled=%u storage-buffer=%u storage-image=%u "
                  "(preferred=%u headroom=%u aggregateBudget=%llu)\n",
                  maxResourceCounts[0], maxResourceCounts[1], maxResourceCounts[2],
-                 kPreferredMaxResources, kPoolHeadroom,
+                 Capacity::preferred, Capacity::poolHeadroom,
                  static_cast<unsigned long long>(aggregateBudget));
 
     // Fixed-size bindings with PARTIALLY_BOUND behave like a variable descriptor
@@ -358,7 +344,7 @@ void ResourceManager::createBindlessDescriptorSet()
 
     VkDevice logicalDevice = device->getLogicalDevice();
 
-    for (uint32_t i = 0; i < kBindlessArrayCount; ++i)
+    for (uint32_t i = 0; i < Capacity::tableCount; ++i)
     {
         const uint32_t maxCount = maxResourceCounts[i];
         const VkDescriptorType descriptorType = kBindlessTypes[i];
@@ -370,7 +356,7 @@ void ResourceManager::createBindlessDescriptorSet()
 
         // 创建描述符集布局（固定尺寸 + PARTIALLY_BOUND）
         VkDescriptorSetLayoutBinding binding{};
-        binding.binding = 0;
+        binding.binding = RuntimeShaderLayout::tableBinding;
         binding.descriptorType = descriptorType;
         binding.descriptorCount = maxCount;
         binding.stageFlags = VK_SHADER_STAGE_ALL;
@@ -392,7 +378,7 @@ void ResourceManager::createBindlessDescriptorSet()
         // 创建描述符池：按 headroom 超额供给，避免驱动内部记账差异
         VkDescriptorPoolSize poolSize{};
         poolSize.type = descriptorType;
-        poolSize.descriptorCount = maxCount * kPoolHeadroom;
+        poolSize.descriptorCount = maxCount * Capacity::poolHeadroom;
 
         VkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -526,12 +512,13 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
                                                                 VkImageUsageFlags imageUsage,
                                                                 uint32_t arrayLayers,
                                                                 uint32_t mipLevels,
-                                                                VkImageTiling tiling, bool cube)
+                                                                VkImageTiling tiling, bool cube, uint32_t depth)
 {
     ImageHardwareWrap resultImage{};
     resultImage.device = device;
     resultImage.resourceManager = this;
     resultImage.imageSize = imageSize;
+    resultImage.depth = depth;
     resultImage.imageFormat = imageFormat;
     resultImage.pixelSize = pixelSize;
     resultImage.arrayLayers = arrayLayers;
@@ -567,8 +554,8 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
     imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     imageInfo.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
     resultImage.cube = cube;
-    imageInfo.imageType = VK_IMAGE_TYPE_2D;
-    imageInfo.extent = {imageSize.x, imageSize.y, 1};
+    imageInfo.imageType = depth ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    imageInfo.extent = resultImage.extent();
     imageInfo.mipLevels = mipLevels;
     imageInfo.arrayLayers = arrayLayers;
     imageInfo.format = imageFormat;
@@ -740,6 +727,7 @@ VkImageView ResourceManager::createImageView(ImageHardwareWrap &image, uint32_t 
         viewInfo.subresourceRange.layerCount = image.arrayLayers;
     }
 
+    if (image.depth) viewInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
     coronaHardwareCheck(vkCreateImageView(device->getLogicalDevice(), &viewInfo, nullptr, &imageView));
     if (image.allocationOwner)
     {
@@ -1414,6 +1402,7 @@ void ResourceManager::reserveDescriptorIndex(uint32_t binding, uint32_t index, i
 void ResourceManager::retireDescriptorIndex(uint32_t binding, int32_t &index)
 {
     if (index < 0) return;
+    std::lock_guard lock(retireQueue_->descriptorMutex);
     auto &table = bindlessDescriptors[binding];
     const uint32_t retired = static_cast<uint32_t>(std::exchange(index, -1));
     table.slots[retired] = BindlessDescriptorSet::Slot::Retired;
@@ -1461,6 +1450,7 @@ void ResourceManager::reclaimDescriptorIndices()
 
 int32_t ResourceManager::storeDescriptor(ImageHardwareWrap &image)
 {
+    std::lock_guard lock(retireQueue_->descriptorMutex);
     if (image.bindlessIndex >= 0) return image.bindlessIndex;
     const uint32_t binding = (image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) ? storageImageBinding : textureBinding;
     image.bindlessIndex = static_cast<int32_t>(allocateDescriptorIndex(binding));
@@ -1472,6 +1462,7 @@ int32_t ResourceManager::storeDescriptor(ImageHardwareWrap &image)
 
 int32_t ResourceManager::storeDescriptor(BufferHardwareWrap &buffer)
 {
+    std::lock_guard lock(retireQueue_->descriptorMutex);
     if (buffer.bindlessIndex >= 0) return buffer.bindlessIndex;
     if (!(buffer.bufferUsage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
         throw std::invalid_argument("A storage buffer descriptor requires storage buffer usage");
@@ -1486,6 +1477,7 @@ int32_t ResourceManager::storeSampledDescriptor(ImageHardwareWrap& image)
 {
     if (!(image.imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT)) throw std::invalid_argument("Image is not sampleable");
     if (!(image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)) return storeDescriptor(image);
+    std::lock_guard lock(retireQueue_->descriptorMutex);
     if (image.sampledIndex >= 0) return image.sampledIndex;
     image.sampledIndex = static_cast<int32_t>(allocateDescriptorIndex(textureBinding));
     if (!storeDescriptorAt(image, static_cast<uint32_t>(image.sampledIndex), true))
@@ -1500,6 +1492,7 @@ bool ResourceManager::storeDescriptorAt(ImageHardwareWrap &image, uint32_t descr
         return false;
     }
 
+    std::lock_guard lock(retireQueue_->descriptorMutex);
     VkDescriptorType descriptorType = !sampled && (image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)
                                           ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                                           : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1510,7 +1503,8 @@ bool ResourceManager::storeDescriptorAt(ImageHardwareWrap &image, uint32_t descr
     VkDescriptorImageInfo imageInfo{};
     imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     imageInfo.imageView = image.imageView;
-    imageInfo.sampler = image.linearFiltering ? linearSampler : textureSampler;
+    imageInfo.sampler = image.mirroredRepeat ? (image.linearFiltering ? mirroredLinearSampler : mirroredSampler)
+                                             : (image.linearFiltering ? linearSampler : textureSampler);
 
     VkWriteDescriptorSet write{};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1522,12 +1516,12 @@ bool ResourceManager::storeDescriptorAt(ImageHardwareWrap &image, uint32_t descr
     if (descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
     {
         write.dstSet = bindlessDescriptors[textureBinding].descriptorSet;
-        write.dstBinding = 0;
+        write.dstBinding = RuntimeShaderLayout::tableBinding;
     }
     else
     {
         write.dstSet = bindlessDescriptors[storageImageBinding].descriptorSet;
-        write.dstBinding = 0;
+        write.dstBinding = RuntimeShaderLayout::tableBinding;
     }
 
     vkUpdateDescriptorSets(device->getLogicalDevice(), 1, &write, 0, nullptr);
@@ -1541,6 +1535,7 @@ bool ResourceManager::storeDescriptorAt(BufferHardwareWrap &buffer, uint32_t des
         return false;
     }
 
+    std::lock_guard lock(retireQueue_->descriptorMutex);
     reserveDescriptorIndex(storageBufferBinding, descriptorIndex, buffer.bindlessIndex);
 
     VkDescriptorBufferInfo bufferInfo{};
@@ -1555,7 +1550,7 @@ bool ResourceManager::storeDescriptorAt(BufferHardwareWrap &buffer, uint32_t des
     writes.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes.dstArrayElement = descriptorIndex;
     writes.dstSet = bindlessDescriptors[storageBufferBinding].descriptorSet;
-    writes.dstBinding = 0;
+    writes.dstBinding = RuntimeShaderLayout::tableBinding;
 
     vkUpdateDescriptorSets(device->getLogicalDevice(), 1, &writes, 0, nullptr);
     return true;
@@ -1619,10 +1614,6 @@ ResourceManager &ResourceManager::copyBufferToImage(VkCommandBuffer &commandBuff
         return *this; // Invalid mip level
     }
 
-    // 计算指定 mip level 的尺寸
-    uint32_t mipWidth = std::max(1u, image.imageSize.x >> mipLevel);
-    uint32_t mipHeight = std::max(1u, image.imageSize.y >> mipLevel);
-
     VkBufferImageCopy region{};
     region.bufferOffset = 0;
     region.bufferRowLength = 0;
@@ -1632,7 +1623,7 @@ ResourceManager &ResourceManager::copyBufferToImage(VkCommandBuffer &commandBuff
     region.imageSubresource.baseArrayLayer = image.baseArrayLayer;
     region.imageSubresource.layerCount = layerCount;
     region.imageOffset = {0, 0, 0};
-    region.imageExtent = {mipWidth, mipHeight, 1};
+    region.imageExtent = image.extent(mipLevel);
 
     vkCmdCopyBufferToImage(commandBuffer,
                            buffer.bufferHandle,
@@ -1653,11 +1644,11 @@ ResourceManager &ResourceManager::copyImageToBuffer(VkCommandBuffer &commandBuff
     region.bufferRowLength = 0;
     region.bufferImageHeight = 0;
     region.imageSubresource.aspectMask = image.aspectMask;
-    region.imageSubresource.mipLevel = 0;
-    region.imageSubresource.baseArrayLayer = 0;
+    region.imageSubresource.mipLevel = image.baseMipLevel;
+    region.imageSubresource.baseArrayLayer = image.baseArrayLayer;
     region.imageSubresource.layerCount = image.arrayLayers;
     region.imageOffset = {0, 0, 0};
-    region.imageExtent = {image.imageSize.x, image.imageSize.y, 1};
+    region.imageExtent = image.extent();
 
     vkCmdCopyImageToBuffer(commandBuffer,
                            image.imageHandle,

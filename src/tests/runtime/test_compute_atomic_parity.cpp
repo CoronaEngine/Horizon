@@ -1,6 +1,5 @@
 #include "tests/backend_test.h"
 #include "dsl/dsl.h"
-#include "rhi/context.h"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -33,16 +32,16 @@ T initial_value(uint i) {
 // without assuming which invocation wins a race. Both descriptor-based atomic
 // methods and the free functions taking a resource reference are exercised.
 template<typename T>
-void test_atomic_views(Device &device, const char *type_name) {
+void test_atomic_views(HardwareExecutor &gpu, const char *type_name) {
     static constexpr uint count = 37u;
     constexpr uint padding = 2u;
     constexpr bool integral = !std::is_floating_point_v<T>;
     static constexpr uint rows = integral ? 8u : 6u;
     constexpr T sentinel = T(777);
-    auto typed = device.create_buffer<T>(count + 2u * padding);
-    auto bytes = device.create_byte_buffer((count + 2u * padding) * sizeof(T));
-    auto returns = device.create_buffer<T>(count * rows * 2u);
-    auto observed = device.create_buffer<T>(count * 2u);
+    HardwareBuffer typed(count + 2u * padding, sizeof(T), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer bytes((count + 2u * padding) * sizeof(T), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer returns(count * rows * 2u, sizeof(T), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer observed(count * 2u, sizeof(T), HardwareBuffer::Usage::StorageBuffer);
     vector<T> initial(count + 2u * padding, sentinel);
     for (uint i = 0; i < count; ++i) initial[padding + i] = initial_value<T>(i);
 
@@ -79,21 +78,34 @@ void test_atomic_views(Device &device, const char *type_name) {
         out.write(i * 2u, values.read(i));
         out.write(i * 2u + 1u, raw.template load_as<T>(i * uint(sizeof(T))));
     };
-    auto shader = device.compile(kernel, ocarina::format("compute-atomic-views-{}", type_name));
-    auto reader = device.compile(observe, ocarina::format("compute-atomic-observe-{}", type_name));
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(),
+                                 ocarina::format("compute-atomic-views-{}", type_name));
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    auto reader = compile_kernel(observe, ComputePipeline<>::capabilities(),
+                                 ocarina::format("compute-atomic-observe-{}", type_name));
+    const ComputePipeline<> reader_pipeline(reader.variant().compute);
     vector<T> actual_returns(count * rows * 2u), actual_observed(count * 2u);
     vector<T> actual_typed(initial.size()), actual_bytes(initial.size());
-    auto typed_view = typed.view(padding, count);
-    auto byte_view = bytes.view(padding * sizeof(T), count * sizeof(T));
-    auto stream = device.create_stream();
-    // Commands in one stream are ordered. The reader is a separate dispatch;
-    // it must see the preceding atomic writes without a CPU round trip.
-    stream << typed.upload(initial.data()) << bytes.upload(initial.data())
-           << shader(typed_view, byte_view, returns, T(4), T(2)).dispatch(count)
-           << reader(typed_view, byte_view, observed).dispatch(count)
-           << returns.download(actual_returns.data()) << observed.download(actual_observed.data())
-           << typed.download(actual_typed.data()) << bytes.download(actual_bytes.data())
-           << synchronize() << commit();
+    Buffer<T> typed_view{typed, padding, count};
+    ByteBuffer byte_view{bytes, padding * sizeof(T), count * sizeof(T)};
+    // The second dispatch must observe the atomic writes before any host wait.
+    if (!typed.copyFromData(initial.data(), std::span{initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize typed");
+    if (!bytes.copyFromData(initial.data(), std::span{initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize bytes");
+    for (const auto args = shader.encode(count, typed_view, byte_view, returns, T(4), T(2)); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    for (const auto args = reader.encode(count, typed_view, byte_view, observed); const auto &part : args.parts) {
+        gpu << reader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!returns.copyToData(actual_returns)) throw std::runtime_error("Failed to read returns");
+    if (!observed.copyToData(actual_observed)) throw std::runtime_error("Failed to read observed");
+    if (!typed.copyToData(actual_typed)) throw std::runtime_error("Failed to read typed");
+    if (!bytes.copyToData(actual_bytes)) throw std::runtime_error("Failed to read bytes");
     for (uint i = 0; i < count; ++i) {
         T start = initial[padding + i], replacement = T(i) + T(1000);
         T expected[]{start, T(start + T(3)), T(start + T(2)), replacement,
@@ -117,14 +129,14 @@ void test_atomic_views(Device &device, const char *type_name) {
 // All increments are exactly representable, including the floating-point case.
 // Sorting old values checks atomicity without relying on invocation scheduling.
 template<typename T>
-void test_contended_add(Device &device, const char *type_name) {
+void test_contended_add(HardwareExecutor &gpu, const char *type_name) {
     static constexpr uint count = 513u;
     T start = initial_value<T>(0u);
     T increment = std::is_floating_point_v<T> ? T(0.5f) : T(1);
-    auto counter = device.create_buffer<T>(3u);
-    auto bytes = device.create_byte_buffer(3u * sizeof(T));
-    auto returns = device.create_buffer<T>(count * 2u);
-    auto observed = device.create_buffer<T>(2u);
+    HardwareBuffer counter(3u, sizeof(T), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer bytes(3u * sizeof(T), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer returns(count * 2u, sizeof(T), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer observed(2u, sizeof(T), HardwareBuffer::Usage::StorageBuffer);
     array<T, 3> initial{T(123), start, T(456)};
     Kernel kernel = [](BufferVar<T> counter, ByteBufferVar raw, BufferVar<T> out, Var<T> delta) {
         Uint i = dispatch_id();
@@ -135,20 +147,34 @@ void test_contended_add(Device &device, const char *type_name) {
         out.write(0u, counter.read(0u));
         out.write(1u, raw.template load_as<T>(0u));
     };
-    auto shader = device.compile(kernel, ocarina::format("compute-atomic-contention-{}", type_name));
-    auto reader = device.compile(observe, ocarina::format("compute-atomic-contention-read-{}", type_name));
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(),
+                                 ocarina::format("compute-atomic-contention-{}", type_name));
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    auto reader = compile_kernel(observe, ComputePipeline<>::capabilities(),
+                                 ocarina::format("compute-atomic-contention-read-{}", type_name));
+    const ComputePipeline<> reader_pipeline(reader.variant().compute);
     vector<T> actual(count * 2u);
     array<T, 2> actual_observed{};
     array<T, 3> final_typed{}, final_bytes{};
-    auto view = counter.view(1u, 1u);
-    auto raw_view = bytes.view(sizeof(T), sizeof(T));
-    auto stream = device.create_stream();
-    stream << counter.upload(initial.data()) << bytes.upload(initial.data())
-           << shader(view, raw_view, returns, increment).dispatch(count)
-           << reader(view, raw_view, observed).dispatch(1u)
-           << returns.download(actual.data()) << observed.download(actual_observed.data())
-           << counter.download(final_typed.data()) << bytes.download(final_bytes.data())
-           << synchronize() << commit();
+    Buffer<T> view{counter, 1u, 1u};
+    ByteBuffer raw_view{bytes, sizeof(T), sizeof(T)};
+    if (!counter.copyFromData(initial.data(), std::span{initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize counter");
+    if (!bytes.copyFromData(initial.data(), std::span{initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize bytes");
+    for (const auto args = shader.encode(count, view, raw_view, returns, increment); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    for (const auto args = reader.encode(1u, view, raw_view, observed); const auto &part : args.parts) {
+        gpu << reader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!returns.copyToData(actual)) throw std::runtime_error("Failed to read returns");
+    if (!observed.copyToData(actual_observed)) throw std::runtime_error("Failed to read observed");
+    if (!counter.copyToData(final_typed)) throw std::runtime_error("Failed to read counter");
+    if (!bytes.copyToData(final_bytes)) throw std::runtime_error("Failed to read bytes");
     std::sort(actual.begin(), actual.begin() + count);
     std::sort(actual.begin() + count, actual.end());
     for (uint i = 0; i < count; ++i) {
@@ -167,20 +193,27 @@ void test_contended_add(Device &device, const char *type_name) {
 }
 
 template<typename T>
-void test_contended_cas(Device &device, const char *type_name) {
+void test_contended_cas(HardwareExecutor &gpu, const char *type_name) {
     static constexpr uint count = 257u;
-    auto counter = device.create_buffer<T>(1u);
-    auto returns = device.create_buffer<T>(count);
+    HardwareBuffer counter(1u, sizeof(T), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer returns(count, sizeof(T), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<T> counter, BufferVar<T> out, Var<T> compare) {
         Uint i = dispatch_id();
         out.write(i, atomic_CAS(counter.at(0u), compare, cast<T>(i + 1u)));
     };
-    auto shader = device.compile(kernel, ocarina::format("compute-atomic-cas-contention-{}", type_name));
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(),
+                                 ocarina::format("compute-atomic-cas-contention-{}", type_name));
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     T zero = T(0), winner = T(0);
     vector<T> actual(count);
-    auto stream = device.create_stream();
-    stream << counter.upload(&zero) << shader(counter, returns, T(0)).dispatch(count)
-           << counter.download(&winner) << returns.download(actual.data()) << synchronize() << commit();
+    if (!counter.copyFromData(&zero, sizeof(zero))) throw std::runtime_error("Failed to initialize counter");
+    for (const auto args = shader.encode(count, counter, returns, T(0)); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!counter.copyToData(&winner, sizeof(winner))) throw std::runtime_error("Failed to read counter");
+    if (!returns.copyToData(actual)) throw std::runtime_error("Failed to read returns");
     if (winner < T(1) || winner > T(count)) {
         std::cerr << "CAS produced an invalid winner: " << winner << std::endl;
         std::exit(EXIT_FAILURE);
@@ -190,7 +223,7 @@ void test_contended_cas(Device &device, const char *type_name) {
     std::cout << "contended CAS unique winner: " << type_name << std::endl;
 }
 
-void test_bindless_byte_atomics(Device &device) {
+void test_bindless_byte_atomics(HardwareExecutor &gpu) {
     static constexpr uint count = 19u;
     constexpr uint view_prefix = 3u;
     static constexpr uint element_prefix = 2u;
@@ -198,14 +231,14 @@ void test_bindless_byte_atomics(Device &device) {
     static constexpr uint total = view_prefix + element_prefix + count + suffix;
     constexpr uint sentinel = 0x13579bdfu;
     constexpr uint dummy_sentinel = 0x2468ace0u;
-    auto dummy = device.create_byte_buffer(total * sizeof(uint), "atomic-bindless-dummy");
-    auto storage = device.create_byte_buffer(total * sizeof(uint), "atomic-bindless-storage");
-    auto returns = device.create_buffer<uint>(count * 3u, "atomic-bindless-returns");
-    auto observed = device.create_buffer<uint>(count, "atomic-bindless-observed");
-    auto bindless = device.create_bindless_array();
+    HardwareBuffer dummy(total * sizeof(uint), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer storage(total * sizeof(uint), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer returns(count * 3u, sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer observed(count, sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
+    BindlessArray bindless;
     auto dummy_slot = bindless.emplace(dummy);
-    auto slot = bindless.emplace(storage.view(view_prefix * sizeof(uint),
-                                             (element_prefix + count) * sizeof(uint)));
+    auto slot = bindless.emplace(ByteBuffer{storage, view_prefix * sizeof(uint),
+                                             (element_prefix + count) * sizeof(uint)});
     check_value(uint(dummy_slot), 0u, "bindless dummy slot", 0u);
     check_value(uint(slot), 1u, "bindless atomic nonzero slot", 0u);
     vector<uint> initial(total, sentinel), dummy_initial(total, dummy_sentinel);
@@ -227,17 +260,28 @@ void test_bindless_byte_atomics(Device &device) {
         auto raw = bindless.byte_buffer_var(selected_slot);
         out.write(i, raw.load_as<uint>(offset));
     };
-    auto shader = device.compile(kernel, "compute-atomic-bindless-byte");
-    auto reader = device.compile(observe, "compute-atomic-bindless-byte-observe");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-atomic-bindless-byte");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
+    auto reader = compile_kernel(observe, ComputePipeline<>::capabilities(), "compute-atomic-bindless-byte-observe");
+    const ComputePipeline<> reader_pipeline(reader.variant().compute);
     vector<uint> actual_returns(count * 3u), actual_observed(count), final_storage(total), final_dummy(total);
-    auto stream = device.create_stream();
-    stream << dummy.upload(dummy_initial.data()) << storage.upload(initial.data())
-           << bindless.upload_handles()
-           << shader(returns, uint(slot)).dispatch(count)
-           << reader(observed, uint(slot)).dispatch(count)
-           << returns.download(actual_returns.data()) << observed.download(actual_observed.data())
-           << storage.download(final_storage.data()) << dummy.download(final_dummy.data())
-           << synchronize() << commit();
+    if (!dummy.copyFromData(dummy_initial.data(), std::span{dummy_initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize dummy");
+    if (!storage.copyFromData(initial.data(), std::span{initial}.size_bytes()))
+        throw std::runtime_error("Failed to initialize storage");
+    for (const auto args = shader.encode(count, returns, uint(slot)); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    for (const auto args = reader.encode(count, observed, uint(slot)); const auto &part : args.parts) {
+        gpu << reader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!returns.copyToData(actual_returns)) throw std::runtime_error("Failed to read returns");
+    if (!observed.copyToData(actual_observed)) throw std::runtime_error("Failed to read observed");
+    if (!storage.copyToData(final_storage)) throw std::runtime_error("Failed to read storage");
+    if (!dummy.copyToData(final_dummy)) throw std::runtime_error("Failed to read dummy");
     for (uint i = 0; i < count; ++i) {
         uint replacement = 1000u + i;
         check_value(actual_returns[i * 3u], 100u + 7u * i, "bindless CAS success old value", i);
@@ -257,23 +301,28 @@ void test_bindless_byte_atomics(Device &device) {
 
 // A 64-bit literal must remain 64-bit before atomicSub negates it, including
 // on Windows where unsigned long is only 32 bits.
-void test_wide_literal_diagnostic(Device &device) {
-    auto counter = device.create_buffer<ulong>(1u);
-    auto bytes = device.create_byte_buffer(sizeof(ulong));
-    auto returns = device.create_buffer<ulong>(2u);
+void test_wide_literal_diagnostic(HardwareExecutor &gpu) {
+    HardwareBuffer counter(1u, sizeof(ulong), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer bytes(sizeof(ulong), sizeof(std::byte), HardwareBuffer::Usage::StorageBuffer);
+    HardwareBuffer returns(2u, sizeof(ulong), HardwareBuffer::Usage::StorageBuffer);
     Kernel kernel = [](BufferVar<ulong> counter, ByteBufferVar raw, BufferVar<ulong> out) {
         out.write(0u, atomic_sub(counter.at(0u), ulong(2)));
         out.write(1u, atomic_sub(raw.load_as<ulong>(0u), ulong(2)));
     };
-    auto shader = device.compile(kernel, "compute-atomic-wide-literal-diagnostic");
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "compute-atomic-wide-literal-diagnostic");
+    const ComputePipeline<> shader_pipeline(shader.variant().compute);
     ulong initial = 1004u, final_typed = 0u, final_bytes = 0u;
     array<ulong, 2> old_values{};
-    auto stream = device.create_stream();
-    stream << counter.upload(&initial) << bytes.upload(&initial)
-           << shader(counter, bytes, returns).dispatch(1u)
-           << returns.download(old_values.data())
-           << counter.download(&final_typed) << bytes.download(&final_bytes)
-           << synchronize() << commit();
+    if (!counter.copyFromData(&initial, sizeof(initial))) throw std::runtime_error("Failed to initialize counter");
+    if (!bytes.copyFromData(&initial, sizeof(initial))) throw std::runtime_error("Failed to initialize bytes");
+    for (const auto args = shader.encode(1u, counter, bytes, returns); const auto &part : args.parts) {
+        gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                        args.arguments, args.address_offset, args.pointers);
+    }
+    gpu.commit().wait();
+    if (!returns.copyToData(old_values)) throw std::runtime_error("Failed to read returns");
+    if (!counter.copyToData(&final_typed, sizeof(final_typed))) throw std::runtime_error("Failed to read counter");
+    if (!bytes.copyToData(&final_bytes, sizeof(final_bytes))) throw std::runtime_error("Failed to read bytes");
     check_value(old_values[0], initial, "wide literal typed old value", 0u);
     check_value(old_values[1], initial, "wide literal byte old value", 0u);
     check_value(final_typed, initial - ulong(2), "wide literal typed subtraction", 0u);
@@ -281,21 +330,21 @@ void test_wide_literal_diagnostic(Device &device) {
     std::cout << "wide literal subtraction diagnostic passed" << std::endl;
 }
 
-void test_compute_atomics(Device &device) {
-    test_atomic_views<int>(device, "int");
-    test_atomic_views<uint>(device, "uint");
-    test_atomic_views<float>(device, "float");
-    test_contended_add<uint>(device, "uint");
-    test_contended_add<float>(device, "float");
-    test_contended_cas<uint>(device, "uint");
-    test_bindless_byte_atomics(device);
+void test_compute_atomics(HardwareExecutor &gpu) {
+    test_atomic_views<int>(gpu, "int");
+    test_atomic_views<uint>(gpu, "uint");
+    test_atomic_views<float>(gpu, "float");
+    test_contended_add<uint>(gpu, "uint");
+    test_contended_add<float>(gpu, "float");
+    test_contended_cas<uint>(gpu, "uint");
+    test_bindless_byte_atomics(gpu);
 }
 
-void test_int64_atomics(Device &device) {
-    test_atomic_views<ulong>(device, "ulong");
-    test_contended_add<ulong>(device, "ulong");
-    test_contended_cas<ulong>(device, "ulong");
-    test_wide_literal_diagnostic(device);
+void test_int64_atomics(HardwareExecutor &gpu) {
+    test_atomic_views<ulong>(gpu, "ulong");
+    test_contended_add<ulong>(gpu, "ulong");
+    test_contended_cas<ulong>(gpu, "ulong");
+    test_wide_literal_diagnostic(gpu);
 }
 
 }// namespace
@@ -308,24 +357,26 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    auto device = create_test_device();
+    HardwareExecutor gpu;
+    const auto caps = ComputePipeline<>::capabilities();
+    const bool supports_int64 = caps.shaderInt64 && caps.shaderBufferInt64Atomics && caps.shaderSharedInt64Atomics;
     if (test_case == "int64") {
-        if (skip_without_feature(device.supports_int64_atomics(), "64-bit buffer atomics")) return 77;
-        test_int64_atomics(device);
+        if (skip_without_feature(supports_int64, "64-bit buffer atomics")) return 77;
+        test_int64_atomics(gpu);
         std::cout << "64-bit buffer atomic parity checks passed" << std::endl;
         return EXIT_SUCCESS;
     }
 
     bool int64_atomics = false;
     if (!named_case) {
-        int64_atomics = !skip_without_feature(device.supports_int64_atomics(), "64-bit buffer atomics");
+        int64_atomics = !skip_without_feature(supports_int64, "64-bit buffer atomics");
         const char *wide_literal = std::getenv("OCARINA_TEST_ATOMIC_WIDE_LITERAL");
         if (wide_literal && std::strcmp(wide_literal, "1") == 0) {
-            if (int64_atomics) test_wide_literal_diagnostic(device);
+            if (int64_atomics) test_wide_literal_diagnostic(gpu);
             return EXIT_SUCCESS;
         }
     }
-    test_compute_atomics(device);
-    if (int64_atomics) test_int64_atomics(device);
+    test_compute_atomics(gpu);
+    if (int64_atomics) test_int64_atomics(gpu);
     std::cout << "compute atomic parity checks passed" << std::endl;
 }

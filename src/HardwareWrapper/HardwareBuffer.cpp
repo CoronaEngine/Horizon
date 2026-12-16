@@ -13,7 +13,8 @@ VkBufferUsageFlags convertBufferUsage(HardwareBuffer::Usage const usage)
     {
     case VertexBuffer:
     case IndexBuffer:
-        if (getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils().rayTrace)
+        vkUsage |= usage == VertexBuffer ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT : VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        if (getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils().accelerationStructure)
             vkUsage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         vkUsage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         break;
@@ -24,7 +25,11 @@ VkBufferUsageFlags convertBufferUsage(HardwareBuffer::Usage const usage)
         vkUsage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
         break;
     case StorageBuffer:
-        vkUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        if (getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils().accelerationStructure)
+            vkUsage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+        // A compute-produced stream can also feed a runtime indexed draw directly.
+        vkUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
         break;
     default:
         break;
@@ -47,7 +52,7 @@ void releaseBuffer(ResourceManager::BufferHardwareWrap* buffer)
 }
 }
 
-HardwareBuffer HardwareBuffer::rasterUpload(uint32_t bytes)
+HardwareBuffer HardwareBuffer::parameterUpload(uint32_t bytes)
 {
     HardwareBuffer buffer;
     auto& manager = getHardwareContext().getMainDevice()->resourceManager;

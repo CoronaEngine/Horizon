@@ -1,20 +1,16 @@
 # Ocarina Rasterization Example
 
-Builds a vertex/fragment raster pipeline in the Ocarina C++ DSL, renders a
-rotating cube through the **Ocarina RHI** (`src/rhi`) and presents the frame
-directly to the window through the RHI swapchain.
+Two rotating cubes share vertex and index buffers. Ocarina compiles their
+vertex and fragment kernels to SPIR-V. The application uses
+[`Horizon.h`](../../include/Horizon.h) to create GPU resources, select graphics
+state, record indexed draws and present the result.
 
-The Ocarina RHI is compute-first and has no rasterization of its own, so this
-example is backed by the raster backend added next to it:
-
-- `src/rhi/raster_pipeline.h` - `RasterPipeline`, `RasterPipelineDesc` and the
-  draw command.
-- `src/rhi/swapchain.h` - platform surface and presentation images.
-- `src/backends/vulkan_compute/vk_raster_pipeline.{h,cpp}` - Vulkan graphics
-  pipeline, render pass, framebuffer and draw recording.
-- `src/backends/vulkan_compute/vk_swapchain.{h,cpp}` - surface, swapchain,
-  acquire/present and readback.
-- `src/dsl/api/external.h` - external GLSL/HLSL/Slang shader libraries.
+| Source | Responsibility |
+| --- | --- |
+| `src/dsl/compiler/raster.h` | Vertex inputs, shader variants and per-draw parameter encoding |
+| `src/generator/slang/` | Slang generation, compilation and variant caching |
+| `include/Horizon.h` | `RasterPipeline<>`, `HardwareImage`, `HardwareExecutor` and `HardwareDisplayer` |
+| `src/dsl/api/external.h` | External GLSL, HLSL and Slang libraries |
 
 ## Shaders
 
@@ -35,21 +31,19 @@ Kernel fragment = [&](Float2 uv)
 };
 ```
 
-The raster pipeline derives the vertex ABI from the vertex kernel's parameter
-list: input *i* becomes attribute *i*, tightly packed, with the format taken
-from its type (Float/Float2/Float3/Float4/Uint...). Only the fixed-function
-state that has no default is written down:
+The compiler packs inputs in declaration order. Each kernel parameter
+determines one attribute's location, format and byte offset. The application
+supplies the device capabilities and chooses the graphics state.
 
 ```cpp
-// Same shape as device.compile(kernel) for compute: creation goes through the
-// device, the description only carries fixed-function state.
-ocarina::RasterPipeline pipeline =
-    device.compile_raster(vertex, fragment, {}, "ocarina_rasterization");
+auto program = compile_raster(vertex, fragment, ComputePipeline<>::capabilities(),
+                              "ocarina_rasterization");
+::RasterPipeline<> pipeline(program.variant(), {.blend = ::RasterPipeline<>::Blend::Opaque});
 ```
 
-`ocarina::vertex_input_layout(vertex_function)` exposes the same derivation, and
-`RasterPipelineDesc::vertex_attributes` still overrides it when a custom layout
-is needed.
+`vertex_input_layout(*vertex.function())` returns the derived layout. For
+padded vertex records, copy `program.variant()` and adjust `vertexStride` and
+`vertexAttributes` before creating the pipeline.
 
 ## Control flow
 
@@ -95,19 +89,15 @@ host-condition `$if` for branch pruning.
 
 ### Host-condition `$if` (branch pruning)
 
-When the condition of `$if` is a plain C++ expression (a host `bool`, `int`
-comparison, ...) rather than a DSL `Var`, Ocarina emits **both** branch bodies as
-separate Slang modules and prunes the shader at runtime:
+When the condition is a host expression, Ocarina compiles both branch
+bodies as separate Slang modules. Calling `program.variant()` evaluates the
+host conditions across both stages and links the selected modules on the
+first request for each combination. Repeated requests return the same
+`RasterPipeline<>::RuntimeShader` record for the life of the program.
 
-- the shared declarations (structs, uniforms, captured resources, helper
-  functions, callables) live once in a `type_header` module;
-- every host `$if` gets `branch_N_true` and `branch_N_false` modules, compiled
-  once;
-- the core shader imports `type_header` and calls the selected branch module;
-- when a draw is recorded, the runtime re-evaluates the captured host expression
-  and links the matching modules into a cached variant. The selected SPIR-V has
-  no dynamic branch for that `$if`, and switching the host bool only links/builds
-  another variant — the shader itself is not recompiled.
+The example owns two optional native pipelines, one for each value of
+`host_contrast_accent`. It creates each pipeline on first use and reuses it
+when the condition switches back.
 
 ```cpp
 bool host_contrast_accent = true;
@@ -151,8 +141,8 @@ Branch-pruning details and limits:
   ray-query compute, software-trace compute and raster vertex/fragment stages are.
 
 See the branch-pruning codegen/compiler in
-`src/backends/vulkan_compute/ast_to_slang_source.cpp` and
-`src/backends/vulkan_compute/slang_compiler.cpp`, and the runtime tests
+`src/generator/slang/ast_to_slang_source.cpp` and
+`src/generator/slang/slang_compiler.cpp`, and the runtime tests
 `test-branch-pruning` and `test-raster-branch-pruning`.
 
 ## External shader libraries
@@ -248,13 +238,11 @@ struct lighting_hlsl {
   `function<...>()`/`variable<...>()` members) is still available for generated
   code and for cases the reflection cannot express.
 
-External sources cannot be validated by the AST checks, so the backend accepts
-them only on devices with a known warp32 subgroup contract.
 ## Uniforms
 
-Value uniforms are `Var`s the kernels capture from outside the lambda. Both
-stages declare the same block, which the draw pushes as push constants (128-byte
-limit):
+Kernels can capture values declared outside their lambdas. Both stages share
+the same push constant layout. Set the values and take a snapshot before
+recording each draw.
 
 ```cpp
 Float4x4 view_projection;
@@ -268,107 +256,90 @@ Kernel fragment = [&](Float2 uv) {
     target() = make_float4(uv.x, uv.y, 1.f - uv.x, 1.f) * tint;
 };
 
-ocarina::RasterPipeline pipeline = device.compile_raster(vertex, fragment, {}, "name");
-pipeline.set(view_projection, matrix);    // bind by the uniform Var itself
-pipeline.set(tint, make_float4(1.f));     // same style as compute's shader(args...)
-stream << pipeline.draw(color, depth, vertex_buffer, index_buffer, index_count) << commit();
+auto program = compile_raster(vertex, fragment, ComputePipeline<>::capabilities(), "name");
+::RasterPipeline<> pipeline(program.variant(), {.blend = ::RasterPipeline<>::Blend::Opaque});
+program.set(view_projection, matrix);
+program.set(tint, make_float4(1.f));
+const auto args = program.parameters();
+gpu << pipeline.drawIndexed(draw, args.push, args.bindings, args.uniform);
 ```
 
-Binding is keyed by the Var (`final_name()`), so the order of `set()` calls does
-not matter and a uniform the pipeline does not use reports an error. Layout is
-shared with the generated shader struct. Texture and buffer uniforms are the
-next step; today the block only carries scalars, vectors and matrices.
+Binding uses the uniform variable as the key, so the order of `set()` calls
+does not matter. Each `parameters()` call copies the current scalar, vector
+and matrix values. Subsequent changes apply to later snapshots.
 
 ## Captured resources
 
-A texture or buffer the kernel captures from outside is bound automatically,
-exactly like the compute examples:
+Allocate images and buffers through Horizon. Use a typed argument to describe
+how the kernel accesses a resource.
 
 ```cpp
-Texture2D albedo = device.create_texture2d({64, 64}, PixelStorage::BYTE4);
+HardwareImage image(HardwareImage::CreateInfo{
+    .width = 64, .height = 64, .format = HardwareImage::Format::RGBA8_UNORM,
+    .linearFiltering = true, .mirroredRepeat = true});
+gpu << image.copyFrom(texels.data());
+const Texture2D albedo{image};
 Kernel fragment = [&](Float2 uv) {
     target() = make_float4(albedo.sample(4, uv).as_vec4().xyz(), 1.f);
 };
 ```
 
-The RHI packs the captured descriptor (bindless slot) into the same block as the
-value uniforms, so there is no `set()` call for resources. Set 0 of the pipeline
-layout is the device's global bindless set.
+`program.parameters()` encodes the captured descriptors. Vertex and fragment
+captures have separate slots even when they share a local name. For bindless
+tables, pass the additional arguments to `drawIndexed` as shown below.
 
-## Multiple objects from shared buffers
-
-`draw(..., first_index, vertex_offset)` addresses a sub-range of the shared index
-and vertex buffers, and `set()` before each `draw()` rebinds that command's
-uniforms:
+## Render targets and shared buffers
 
 ```cpp
-pipeline.set(view_projection, matrix_a);
-stream << pipeline.draw(target, depth, vertices, indices, index_count);
-pipeline.set(view_projection, matrix_b);
-stream << pipeline.draw(target, depth, vertices, indices, index_count,
-                        true, false, {}, 1.f, first_index, vertex_offset);
+HardwareImage color(800, 600, HardwareImage::Format::RGBA8_SRGB);
+HardwareImage depth(800, 600, HardwareImage::Format::D32_FLOAT, HardwareImage::Usage::DepthImage);
+::RasterPipeline<>::DrawInfo draw{color, depth, vertices, indices, index_count};
+program.set(view_projection, matrix_a);
+const auto a = program.parameters();
+gpu << pipeline.drawIndexed(draw, a.push, a.bindings, a.uniform,
+                            a.arguments, a.address_offset, a.pointers);
+
+draw.clear = false;
+draw.firstIndex = index_count;
+draw.vertexOffset = vertex_count;
+program.set(view_projection, matrix_b);
+const auto b = program.parameters();
+gpu << pipeline.drawIndexed(draw, b.push, b.bindings, b.uniform,
+                            b.arguments, b.address_offset, b.pointers);
 ```
 
-Value uniforms and captured descriptors share the 128-byte push-constant budget:
-a matrix plus two resources is about the practical limit. Moving resources to a
-dedicated uniform buffer is the next step.
-
-## Render targets
-
-A render target is an ordinary `Texture2D` created with attachment usage:
-
-```cpp
-Texture2D color = device.create_texture2d({800, 600}, PixelStorage::BYTE4,
-                                          TextureUsageFlags::RenderTarget, "raster_color");
-Texture2D depth = device.create_texture2d({800, 600}, PixelStorage::D32F,
-                                          TextureUsageFlags::DepthStencil, "raster_depth");
-```
-
-`create_texture2d` is the single texture entry point; the usage flags make it a
-render target. Clear values belong to the draw (`draw(..., clear_color,
-clear_depth)`), so one pipeline can render into targets with different clears.
-After the render pass the backend returns an offscreen image to
-`VK_IMAGE_LAYOUT_GENERAL`, so compute kernels and readbacks can consume it.
+`firstIndex` counts indices from the start of the index buffer. `vertexOffset`
+adds a signed vertex offset to each index. The second draw keeps the first
+draw's color and depth. The first draw can set `clearColor` and `clearDepth`.
 
 ## Presentation
 
-Rendering goes straight to the window through `rhi/swapchain.h`: the RHI owns the
-platform surface and the presentation images, so no CPU readback is involved.
+`HardwareDisplayer` presents the application's RGBA8 sRGB target to the window.
+The example submits the draws and display operation on one executor. It waits
+before reusing the target for the next frame.
 
 ```cpp
-Swapchain swapchain = device.create_swapchain({uint2{800, 600}, window_handle});
-for (;;) {
-    const Texture2D &frame = swapchain.begin_frame(stream);   // acquire
-    stream << vertex_buffer.upload(vertices.data())
-           << pipeline.draw(frame, depth, vertex_buffer, index_buffer, index_count)
-           << ocarina::commit();
-    swapchain.end_frame(stream);                              // wait + present
-}
+HardwareDisplayer display(native_window, 3u, false);
+gpu << display(color);
+gpu.commit().wait();
 ```
 
-The draw takes the typed buffers directly, and `end_frame` waits for the frame
-before handing the image to the presentation engine, so the wait cannot be
-forgotten. The low-level `acquire()`/`present()` pair is still available for
-custom loops such as snapshots.
-
-For a swapchain image the backend starts from an undefined layout (old contents
-are discarded) and transitions to `PRESENT_SRC_KHR` instead of `GENERAL`, so the
-same pipeline can also render into an ordinary render-target texture.
-
-Measured on an RTX 3050 at 800x600: **0.30 ms per frame draw-only, 0.52 ms
-including present** (about 1900 FPS). Recording the same frame through an
-offscreen target with a CPU readback costs about 86-150 ms, which is why the
-example presents through a swapchain.
+For a screenshot, record `gpu << color.copyTo(readback)` before the display
+operation. Allocate `readback` as a mapped `HardwareBuffer` with
+`color.transferByteSize()` bytes. After completion, `readback.copyToData(pixels)`
+copies RGBA bytes to a suitably sized host vector, even on a BGRA surface.
+The native window must outlive the displayer. The platform selects supported
+image counts and presentation modes.
 
 ## Build and run
 
 ```powershell
 cmake --preset examples-release
 cmake --build --preset examples-release --target OcarinaRasterizationExample
-.\build\conan\examples\release\bin\Release\OcarinaRasterizationExample.exe
+.\build\examples\release\bin\Release\OcarinaRasterizationExample.exe
 ```
 
-The window shows a rotating cube and reports its frame time in the title bar.
+The window shows two rotating cubes and reports its frame time in the title bar.
 
 ### Frame modes and benchmarking
 
@@ -382,28 +353,26 @@ The window shows a rotating cube and reports its frame time in the title bar.
 ```powershell
 $env:OCARINA_RASTER_MODE = "swapchain"
 $env:OCARINA_RASTER_BENCHMARK = "600"
-.\build\conan\examples\release\bin\Release\OcarinaRasterizationExample.exe
-# benchmark mode=swapchain frames=600 total=... avg=0.5 ms fps=1900.0
+.\build\examples\release\bin\Release\OcarinaRasterizationExample.exe
 ```
 
 ### Headless snapshot
 
-`OCARINA_RASTER_SNAPSHOT=<file.png>` renders a few frames, saves the frame and
-exits, which makes the example verifiable without an interactive desktop. In
-swapchain mode the presented image itself is copied back; the snapshot always
-uses the same cube pose, so two runs are comparable:
+Leave `OCARINA_RASTER_MODE` unset and set `OCARINA_RASTER_SNAPSHOT` for a
+fixed-pose snapshot without creating a window. Explicit `swapchain` mode uses
+a hidden SDL window and reads the render target before presentation.
 
 ```powershell
+$env:OCARINA_RASTER_MODE = $null
+$env:OCARINA_RASTER_BENCHMARK = $null
 $env:OCARINA_RASTER_SNAPSHOT = "$PWD\snapshot.png"
-.\build\conan\examples\release\bin\Release\OcarinaRasterizationExample.exe
+.\build\examples\release\bin\Release\OcarinaRasterizationExample.exe
 ```
 
 ## Requirements
 
-- A Vulkan device whose selected queue family supports graphics. The device
-  prefers a family that exposes both compute and graphics and reports a clear
-  error when rasterization is unavailable.
-- `VK_KHR_swapchain` plus a Win32 presentation surface for windowed output.
-- The Slang compiler shipped next to the executable; both stages are compiled at
-  run time to SPIR-V (their sources are cached under the Slang cache directory
-  as `<name>.slang`).
+- A Horizon device with graphics support.
+- A native window supported by `HardwareDisplayer` for interactive presentation.
+- The runtime Slang compiler and Horizon shader libraries installed by the
+  example target. Compiled modules and diagnostic sources are cached in
+  `slang_cache`.
