@@ -19,6 +19,8 @@
 #include "DrawStress/Slang/DrawStressSlang.h"
 #include "Feature/EdslFeature.h"
 
+#include <chrono>
+#include <cstdint>
 #include <format>
 #include <memory>
 #include <string_view>
@@ -82,7 +84,9 @@ int main(int argc, char** argv)
 
             constexpr double fixed_dt = 0.0;
             double seconds = 0.0;
-            double frame_start = static_cast<double>(SDL_GetTicks()) / 1000.0;
+            auto previous = std::chrono::steady_clock::now();
+            auto fps_window_start = previous;
+            uint32_t fps_window_frames = 0u;
             bool running = true;
             SDL_Event event;
             while (running) {
@@ -92,13 +96,24 @@ int main(int argc, char** argv)
                     }
                 }
                 example->run(static_cast<float>(seconds));
-                const double now = static_cast<double>(SDL_GetTicks()) / 1000.0;
-                const double dt = now - frame_start;
-                frame_start = now;
+                const auto now = std::chrono::steady_clock::now();
+                const double dt = std::chrono::duration<double>(now - previous).count();
+                previous = now;
                 seconds += fixed_dt > 0.0 ? fixed_dt : dt;
-                const double fps = dt > 0.0 ? 1.0 / dt : 0.0;
-                const auto title = std::format("{} | {:.1f} FPS | {:.2f} ms", mode, fps, dt * 1000.0);
-                SDL_SetWindowTitle(window, title.c_str());
+                // SDL_GetTicks() is millisecond-quantized; at high frame rates
+                // it reports 0 ms (0 FPS) or 1 ms (1000 FPS). Use a monotonic
+                // clock and update the title with a rolling average.
+                ++fps_window_frames;
+                const double window_seconds =
+                    std::chrono::duration<double>(now - fps_window_start).count();
+                if (window_seconds >= 0.5) {
+                    const double fps = fps_window_frames / window_seconds;
+                    const double frame_ms = 1000.0 * window_seconds / fps_window_frames;
+                    const auto title = std::format("{} | {:.1f} FPS | {:.2f} ms", mode, fps, frame_ms);
+                    SDL_SetWindowTitle(window, title.c_str());
+                    fps_window_start = now;
+                    fps_window_frames = 0u;
+                }
             }
         }
 
