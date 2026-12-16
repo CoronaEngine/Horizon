@@ -1,8 +1,8 @@
 ﻿#pragma once
 
 #include "Horizon.h"
-#include "HardwareWrapperVulkan/HardwareUtilsVulkan.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/HardwareExecutorVulkan.h"
+#include "HardwareWrapper/HardwareUtilsVulkan.h"
+#include "HardwareWrapper/HardwareVulkan/HardwareExecutorVulkan.h"
 
 class DisplayManager
 {

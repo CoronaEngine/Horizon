@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 
-SOURCE = Path(__file__).resolve().parents[2] / "src/HardwareWrapperVulkan/HardwareVulkan/ResourceManager.cpp"
+SOURCE = Path(__file__).resolve().parents[2] / "src/HardwareWrapper/HardwareVulkan/ResourceManager.cpp"
 
 
 @pytest.fixture(scope="module")

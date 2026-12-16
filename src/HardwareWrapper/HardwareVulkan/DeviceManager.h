@@ -7,7 +7,7 @@
 #include <unordered_map>
 
 #include "FeaturesChain.h"
-#include "HardwareWrapperVulkan/HardwareUtilsVulkan.h"
+#include "HardwareWrapper/HardwareUtilsVulkan.h"
 
 class DeviceManager
 {

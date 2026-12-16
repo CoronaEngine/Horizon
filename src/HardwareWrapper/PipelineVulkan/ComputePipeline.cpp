@@ -1,7 +1,7 @@
 #include "ComputePipeline.h"
 
-#include "HardwareWrapperVulkan/HardwareUtilsVulkan.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceManager.h"
+#include "HardwareWrapper/HardwareUtilsVulkan.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 #include <span>
 #include <array>
 #include <stdexcept>

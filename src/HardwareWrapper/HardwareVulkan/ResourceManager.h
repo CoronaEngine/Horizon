@@ -6,7 +6,7 @@
 
 #include "Horizon.h"
 #include "DeviceManager.h"
-#include "HardwareWrapperVulkan/HardwareUtilsVulkan.h"
+#include "HardwareWrapper/HardwareUtilsVulkan.h"
 
 struct ResourceManager
 {

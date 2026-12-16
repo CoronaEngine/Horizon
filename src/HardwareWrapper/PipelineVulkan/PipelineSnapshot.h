@@ -1,8 +1,8 @@
 #pragma once
 
-#include "HardwareWrapperVulkan/HardwareVulkan/HardwareExecutorVulkan.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceManager.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceAccess.h"
+#include "HardwareWrapper/HardwareVulkan/HardwareExecutorVulkan.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceAccess.h"
 #include <optional>
 #include <span>
 #include <array>

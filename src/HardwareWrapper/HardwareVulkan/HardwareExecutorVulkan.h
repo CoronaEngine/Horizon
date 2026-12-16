@@ -10,7 +10,7 @@
 #include <vector>
 #include <variant>
 
-#include "HardwareWrapperVulkan/HardwareContext.h"
+#include "HardwareWrapper/HardwareContext.h"
 #include "Horizon.h"
 
 struct HardwareExecutorVulkan;

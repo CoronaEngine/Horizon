@@ -5,8 +5,8 @@
 #include "Codegen/TypeAlias.h"
 #include "Compiler/ShaderUtils.h"
 #include "Compiler/ShaderLanguageConverter.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/HardwareExecutorVulkan.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceAccess.h"
+#include "HardwareWrapper/HardwareVulkan/HardwareExecutorVulkan.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceAccess.h"
 #include SLANG(mesh_task.slang)
 #include SLANG(examples/Baseline/Mesh/baseline_mesh.slang)
 #include SLANG(examples/Baseline/Slang/baseline_vert.slang)

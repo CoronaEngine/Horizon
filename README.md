@@ -268,7 +268,7 @@ python src/tests/run_ci_suite.py --build-dir build/ocarina-tests/relwithdebinfo 
 ## Horizon 渲染接口的构建与验证
 
 消费端在 CMake 中链接 `Horizon`，在 C++ 中包含 `Horizon.h` 即可使用渲染接口和拷贝命令。引擎与示例均使用
-`src/HardwareWrapper` 和 `src/HardwareWrapperVulkan`。
+`src/HardwareWrapper`。
 
 ```powershell
 cmake --preset examples-relwithdebinfo

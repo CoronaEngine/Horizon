@@ -4,7 +4,7 @@
 #include <set>
 #include <stdexcept>
 
-#include "HardwareWrapperVulkan/HardwareUtilsVulkan.h"
+#include "HardwareWrapper/HardwareUtilsVulkan.h"
 
 struct DeviceFeaturesChain
 {

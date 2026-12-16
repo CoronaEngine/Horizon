@@ -5,9 +5,9 @@
 
 #include "Horizon.h"
 #include "Compiler/ShaderCodeCompiler.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/DeviceManager.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/HardwareExecutorVulkan.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceManager.h"
+#include "HardwareWrapper/HardwareVulkan/DeviceManager.h"
+#include "HardwareWrapper/HardwareVulkan/HardwareExecutorVulkan.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 #include "PipelineSnapshot.h"
 
 namespace horizon::detail {

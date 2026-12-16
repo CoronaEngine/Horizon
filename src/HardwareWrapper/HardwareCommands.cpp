@@ -1,7 +1,7 @@
 #include "Horizon.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/HardwareExecutorVulkan.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceCommand.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceManager.h"
+#include "HardwareWrapper/HardwareVulkan/HardwareExecutorVulkan.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceCommand.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 #include <optional>
 
 // ================= Buffer 到 Buffer 拷贝命令实现 =================

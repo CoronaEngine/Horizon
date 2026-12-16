@@ -9,9 +9,9 @@
 #include <fstream>
 #include <iomanip>
 
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceAccess.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceCommand.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceManager.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceAccess.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceCommand.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 #include <new>
 
 #if defined(__APPLE__)

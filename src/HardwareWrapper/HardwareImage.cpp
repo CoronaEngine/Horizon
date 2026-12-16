@@ -1,6 +1,6 @@
 ﻿#include "Horizon.h"
-#include "HardwareWrapperVulkan/HardwareContext.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceManager.h"
+#include "HardwareWrapper/HardwareContext.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 #include <bit>
 
 struct ImageFormatInfo

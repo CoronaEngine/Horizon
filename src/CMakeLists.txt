@@ -5,14 +5,12 @@ if(HORIZON_BUILD_ENGINE)
     file(GLOB_RECURSE SOURCE_FILES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/HardwareWrapper/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/HardwareWrapper/*.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/HardwareWrapperVulkan/*.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/HardwareWrapperVulkan/*.h"
     )
 
     if(APPLE)
         enable_language(OBJCXX)
         set_source_files_properties(
-            "${CMAKE_CURRENT_SOURCE_DIR}/HardwareWrapperVulkan/DisplayVulkan/DisplayManager.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/HardwareWrapper/DisplayVulkan/DisplayManager.cpp"
             PROPERTIES LANGUAGE OBJCXX
         )
     endif()

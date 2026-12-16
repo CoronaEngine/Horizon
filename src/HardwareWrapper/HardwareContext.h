@@ -1,6 +1,6 @@
 ﻿#pragma once
 
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceManager.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 
 class DisplayManager;
 

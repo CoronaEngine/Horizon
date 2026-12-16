@@ -5,8 +5,8 @@
 #include <span>
 #include <stdexcept>
 
-#include "HardwareWrapperVulkan/HardwareUtilsVulkan.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/ResourceManager.h"
+#include "HardwareWrapper/HardwareUtilsVulkan.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 #include "Compiler/ShaderUtils.h"
 
 namespace {

@@ -1,6 +1,6 @@
 #include "Horizon.h"
-#include "HardwareWrapperVulkan/DisplayVulkan/DisplayManager.h"
-#include "HardwareWrapperVulkan/HardwareVulkan/HardwareExecutorVulkan.h"
+#include "HardwareWrapper/DisplayVulkan/DisplayManager.h"
+#include "HardwareWrapper/HardwareVulkan/HardwareExecutorVulkan.h"
 #include <mutex>
 
 struct HardwareDisplayer::Impl

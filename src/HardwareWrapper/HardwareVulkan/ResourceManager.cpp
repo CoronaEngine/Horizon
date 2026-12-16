@@ -1,7 +1,7 @@
 #include "ResourceAccess.h"
 #include "ResourceManager.h"
 
-#include "HardwareWrapperVulkan/HardwareContext.h"
+#include "HardwareWrapper/HardwareContext.h"
 
 #include <algorithm>
 #include <atomic>
