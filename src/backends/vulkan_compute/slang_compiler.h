@@ -46,8 +46,7 @@ private:
     // compilations serialize access to the Slang global session.
     mutable std::shared_ptr<std::mutex> compile_mutex_{std::make_shared<std::mutex>()};
     mutable slang::IGlobalSession *global_session_{};
-    mutable std::array<slang::ISession *, 3> sessions_{};
-
+    mutable std::array<slang::ISession *, 4> sessions_{};
     mutable bool preserve_float32_{};
     mutable bool preserve_float16_{};
     mutable uint32_t rte_widths_{};

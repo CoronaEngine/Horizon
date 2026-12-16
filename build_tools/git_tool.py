@@ -45,8 +45,8 @@ def find_git(prefix: Path | None = None, *, environment_only: bool = False) -> P
 
 
 def _use_git(executable: Path) -> Path:
-    # Installation does not update a running process's PATH. Expose the chosen
-    # executable to every Git subprocess, including Conan and recursive clones.
+# Installation does not update a running process's PATH. Expose the chosen
+# executable to every Git subprocess, including recursive submodule clones.
     current = shutil.which("git")
     if current is None or Path(current).resolve() != executable:
         os.environ["PATH"] = str(executable.parent) + os.pathsep + os.environ.get("PATH", "")
@@ -57,8 +57,8 @@ def ensure_git() -> Path:
     executable = find_git()
     if executable is None:
         raise RuntimeError(
-            "Git was not found on PATH. The build needs it to read workspace state and "
-            "Conan needs it for source checkouts; install Git "
+            "Git was not found on PATH. The build uses it to initialize the source "
+            "submodules under third_party/; install Git "
             "(https://git-scm.com/downloads) and re-run the configure step."
         )
     return _use_git(executable)

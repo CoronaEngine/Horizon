@@ -9,7 +9,6 @@ permissions:
   contents: read
 
 env:
-  HORIZON_CONAN_EXPORT_LOCAL_RECIPES: "false"
 
 jobs:
   test:
@@ -29,6 +28,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -40,7 +41,7 @@ jobs:
         if: matrix.os == 'windows-latest'
 
       - name: Install build tools
-        run: python -m pip install --upgrade "conan>=2.28,<3" "cmake>=4.0" ninja
+        run: python -m pip install --upgrade "cmake>=4.0" ninja
 
       - name: Prefer pip build tools
         shell: python
@@ -67,12 +68,11 @@ jobs:
         run: python src/core/generate_tuple.py --check
 
       - name: Run all registered infrastructure tests
-        run: ctest --test-dir build/conan/core/debug -C Debug --output-on-failure
+        run: ctest --test-dir build/core/debug -C Debug --output-on-failure
 
       - name: Build the Horizon examples and engine tests
         if: runner.os == 'Windows'
         env:
-          HORIZON_CONAN_EXPORT_LOCAL_RECIPES: "true"
         run: python build_tools/dev.py build HorizonExamples horizon-tests --configuration RelWithDebInfo
 
       - name: Run the Horizon tests supported on hosted Windows
@@ -86,5 +86,5 @@ jobs:
 
       - name: Run Release allocator CRT regression
         run: >-
-          ctest --test-dir build/conan/core/release -C Release
+          ctest --test-dir build/core/release -C Release
           -R '^horizon\.core\.allocator_crt$' --no-tests=error --output-on-failure

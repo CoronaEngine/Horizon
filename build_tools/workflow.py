@@ -1,32 +1,22 @@
 from __future__ import annotations
 
-import errno
 import json
 import os
 import platform
-import shlex
 import shutil
 import subprocess
 import sys
-import time
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Iterator, Mapping, Sequence
+from typing import Mapping, Sequence
 
-from build_tools.paths import conanfile_path, profiles_dir
+from build_tools.build_environment import visual_studio_environment
 from build_tools.ninja_tool import probe_ninja
+from build_tools.paths import WORKSPACE_LOCK_DIR
 
 
 CONFIGURATIONS = ("Debug", "Release", "RelWithDebInfo", "MinSizeRel")
 DEFAULT_CONFIGURATION = "RelWithDebInfo"
-TARGET_FAMILIES = (
-    "core",
-    "engine",
-    "tools",
-    "examples",
-    "ocarina",
-    "ocarina-tests",
-)
+TARGET_FAMILIES = ("core", "engine", "tools", "examples", "ocarina", "ocarina-tests")
 DEFAULT_TARGET_FAMILY = "examples"
 BOOTSTRAP_ENV = "HORIZON_DEV_BOOTSTRAP_ACTIVE"
 
@@ -59,7 +49,7 @@ def build_dir(
     configuration: str,
     target_family: str = DEFAULT_TARGET_FAMILY,
 ) -> Path:
-    return repo_root / "build" / "conan" / target_family_slug(target_family) / configuration_slug(configuration)
+    return repo_root / "build" / target_family_slug(target_family) / configuration_slug(configuration)
 
 
 def generators_dir(
@@ -68,20 +58,6 @@ def generators_dir(
     target_family: str = DEFAULT_TARGET_FAMILY,
 ) -> Path:
     return build_dir(repo_root, configuration, target_family) / "generators"
-
-
-def conan_profile(
-    repo_root: Path,
-    configuration: str,
-    system_name: str | None = None,
-) -> str:
-    system_name = system_name or platform.system()
-    slug = configuration_slug(configuration)
-    if system_name == "Windows":
-        return str(profiles_dir(repo_root) / f"windows-msvc-{slug}")
-    if system_name not in {"Linux", "Darwin"}:
-        raise RuntimeError(f"Unsupported host operating system: {system_name}")
-    return f"horizon-{system_name.lower()}-{slug}"
 
 
 def run_command(
@@ -111,175 +87,12 @@ def run_command(
     return result
 
 
-def export_local_recipes(repo_root: Path, recipes: Iterable[str], *, toggle_env: str) -> None:
-    value = os.environ.get(toggle_env, "").strip().lower()
-    if value in {"0", "false", "off", "no"}:
-        print(f"[INFO] Skipping local Conan recipe exports because {toggle_env} is disabled.")
-        return
-
-    for relative_path in recipes:
-        recipe_path = repo_root / relative_path
-        if not recipe_path.is_file() and not (recipe_path / "conanfile.py").is_file():
-            raise RuntimeError(f"Local Conan recipe was not found: {recipe_path}")
-        run_command(("conan", "export", recipe_path), cwd=repo_root)
-
-
-@contextmanager
-def conan_cache_lock(repo_root: Path) -> Iterator[None]:
-    """Serialize Horizon dependency preparation across profiles and checkouts sharing Conan home."""
-    result = run_command(("conan", "config", "home"), cwd=repo_root, capture_output=True)
-    home = result.stdout.strip()
-    if not home:
-        raise RuntimeError("Conan did not report its home directory")
-    lock_path = Path(home) / ".horizon-install.lock"
-    if os.name == "nt":
-        import msvcrt
-    else:
-        import fcntl
-
-    # Keep the file: deleting it after unlocking can let waiters lock different files.
-    # The operating system releases the lock when the handle closes, including on errors.
-    with lock_path.open("a+b") as handle:
-        deadline = time.monotonic() + 900
-        waiting = False
-        while True:
-            try:
-                if os.name == "nt":
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                    raise
-                if not waiting:
-                    print("[INFO] Waiting for another Horizon process to finish preparing Conan dependencies...", flush=True)
-                    waiting = True
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"Timed out waiting for the Conan cache lock: {lock_path}") from error
-                time.sleep(0.1)
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
-def conan_install(
-    repo_root: Path,
-    configuration: str,
-    *,
-    target_family: str,
-    options: Iterable[str],
-    recipes: Iterable[str],
-    recipe_toggle_env: str,
-    update: bool | str = False,
-    requires: str | None = None,
-) -> None:
-    with conan_cache_lock(repo_root):
-        export_local_recipes(repo_root, recipes, toggle_env=recipe_toggle_env)
-        target_family = target_family_slug(target_family)
-        system_name = platform.system()
-        profile = conan_profile(repo_root, configuration, system_name)
-        if system_name == "Windows":
-            if not Path(profile).is_file():
-                raise RuntimeError(f"Conan profile was not found: {profile}")
-        else:
-            run_command(("conan", "profile", "detect", "--force", "--name", profile), cwd=repo_root)
-
-        command: list[str | os.PathLike[str]] = [
-            "conan",
-            "install",
-            conanfile_path(repo_root),
-            "-pr:a",
-            profile,
-            "-pr:b",
-            profile,
-            "-c:h",
-            f"user.horizon:target_family={target_family}",
-        ]
-        if requires:
-            command[2:3] = ["--requires", requires, "--output-folder",
-                            repo_root / "build/conan/cache" / configuration_slug(configuration)]
-        if system_name != "Windows":
-            command.extend(("-c:a", "tools.cmake.cmaketoolchain:generator=Ninja Multi-Config"))
-            command.extend(("-s:a", f"build_type={configuration}"))
-            command.extend(("-s:b", f"build_type={configuration}"))
-            command.extend(("-s:a", "compiler.cppstd=20"))
-        for option in options:
-            command.extend(("-o", option))
-        command.append("--build=missing")
-        if update:
-            command.append(f"--update={update}" if isinstance(update, str) else "--update")
-        run_command(command, cwd=repo_root)
-        if not requires:
-            write_cmake_build_environment(repo_root, configuration, target_family)
-
-
-def load_conan_build_environment(
-    repo_root: Path,
-    configuration: str,
-    target_family: str = DEFAULT_TARGET_FAMILY,
-) -> dict[str, str]:
-    environment = dict(os.environ)
-    generators = generators_dir(repo_root, configuration, target_family)
-    if platform.system() == "Windows":
-        environment_file = generators / "conanbuild.bat"
-        if not environment_file.is_file():
-            raise RuntimeError(f"Conan build environment was not found: {environment_file}")
-        command: str | tuple[str, ...] = f'call "{environment_file}" >nul && set'
-        result = subprocess.run(
-            command,
-            cwd=repo_root,
-            shell=True,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-    else:
-        environment_file = generators / "conanbuild.sh"
-        if not environment_file.is_file():
-            raise RuntimeError(f"Conan build environment was not found: {environment_file}")
-        environment_script = "import json, os; print(json.dumps(dict(os.environ)))"
-        command = (
-            "/bin/sh",
-            "-c",
-            f". {shlex.quote(str(environment_file))} >/dev/null && "
-            f"{shlex.quote(sys.executable)} -c {shlex.quote(environment_script)}",
-        )
-        result = subprocess.run(
-            command,
-            cwd=repo_root,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-    if result.returncode != 0:
-        if result.stderr:
-            print(result.stderr, end="", file=os.sys.stderr)
-        failed_command = (command,) if isinstance(command, str) else command
-        raise CommandError(failed_command, result.returncode)
-
-    loaded_environment = (
-        _parse_json_environment(result.stdout)
-        if platform.system() != "Windows"
-        else _parse_line_environment(result.stdout)
-    )
-    for name, value in loaded_environment.items():
-        _set_environment_value(environment, name, value)
-    return environment
-
-
 def _parse_line_environment(output: str) -> dict[str, str]:
     environment: dict[str, str] = {}
     for line in output.splitlines():
         separator = line.find("=")
         if separator > 0:
-            environment[line[:separator]] = line[separator + 1 :]
+            environment[line[:separator]] = line[separator + 1:]
     return environment
 
 
@@ -289,7 +102,7 @@ def _parse_json_environment(output: str) -> dict[str, str]:
         isinstance(name, str) and isinstance(value, str)
         for name, value in environment.items()
     ):
-        raise RuntimeError("Conan build environment did not produce a string environment map")
+        raise RuntimeError("Build environment did not produce a string environment map")
     return environment
 
 
@@ -315,13 +128,24 @@ def _cmake_bracket(value: str) -> str:
     return f"[{equals}[{value}]{equals}]"
 
 
-def write_cmake_build_environment(
+def load_build_environment(
+    repo_root: Path,
+    configuration: str,
+    target_family: str = DEFAULT_TARGET_FAMILY,
+) -> dict[str, str]:
+    del repo_root, configuration, target_family
+    return visual_studio_environment()
+
+
+def write_build_environment(
     repo_root: Path,
     configuration: str,
     target_family: str = DEFAULT_TARGET_FAMILY,
 ) -> Path:
-    environment = load_conan_build_environment(repo_root, configuration, target_family)
-    output = generators_dir(repo_root, configuration, target_family) / "dev_build_environment.cmake"
+    environment = load_build_environment(repo_root, configuration, target_family)
+    generators = generators_dir(repo_root, configuration, target_family)
+    generators.mkdir(parents=True, exist_ok=True)
+    output = generators / "dev_build_environment.cmake"
     names = (
         "PATH", "CC", "CXX", "PKG_CONFIG_PATH", "VSLANG",
         "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCToolsInstallDir",
@@ -338,17 +162,41 @@ def write_cmake_build_environment(
         name: value for name in names
         if (value := _environment_value(environment, name))
     }), encoding="utf-8")
+    (generators / "build_host.txt").write_text(platform.system() + "\n", encoding="utf-8")
     return output
+
+
+def assert_build_dir_matches_host(
+    repo_root: Path,
+    configuration: str,
+    target_family: str = DEFAULT_TARGET_FAMILY,
+) -> None:
+    marker = generators_dir(repo_root, configuration, target_family) / "build_host.txt"
+    if not marker.is_file():
+        return
+    provisioned_on = marker.read_text(encoding="utf-8").strip()
+    if (provisioned_on == "Windows") == (platform.system() == "Windows"):
+        return
+    display = "Windows" if provisioned_on == "Windows" else "Linux/macOS"
+    raise RuntimeError(
+        f"Build directory '{build_dir(repo_root, configuration, target_family)}' was "
+        f"provisioned on {display} but this host is {platform.system()}. Run rebuild."
+    )
 
 
 def cmake_configure(
     repo_root: Path,
     configuration: str,
     target_family: str = DEFAULT_TARGET_FAMILY,
+    extra_cmake_args: Sequence[str] = (),
 ) -> None:
-    environment = load_conan_build_environment(repo_root, configuration, target_family)
+    environment = load_build_environment(repo_root, configuration, target_family)
     environment[BOOTSTRAP_ENV] = "1"
-    run_command(("cmake", "--preset", preset_name(target_family, configuration)), cwd=repo_root, env=environment)
+    run_command(
+        ("cmake", "--preset", preset_name(target_family, configuration), *extra_cmake_args),
+        cwd=repo_root,
+        env=environment,
+    )
 
 
 def _cache_value(cache_file: Path, name: str) -> str | None:
@@ -370,18 +218,17 @@ def assert_cache_matches_repo(
         raise RuntimeError(
             f"CMake cache was not found: {cache_file}. Run configure/build before build-fast."
         )
-
     source_dir = _cache_value(cache_file, "CMAKE_HOME_DIRECTORY")
     if source_dir and Path(source_dir).resolve() != repo_root.resolve():
         raise RuntimeError(
             f"CMake cache belongs to '{source_dir}', not '{repo_root}'. Run rebuild for this checkout."
         )
-
     cache_dir = _cache_value(cache_file, "CMAKE_CACHEFILE_DIR")
     if cache_dir and Path(cache_dir).resolve() != expected_build:
         raise RuntimeError(
             f"CMake cache directory is '{cache_dir}', not '{expected_build}'. Run rebuild."
         )
+    assert_build_dir_matches_host(repo_root, configuration, target_family)
 
 
 def cached_ninja(repo_root: Path, configuration: str, target_family: str = DEFAULT_TARGET_FAMILY) -> str | None:
@@ -397,10 +244,8 @@ def repair_ninja_cache(repo_root: Path, configuration: str, target_family: str) 
         return
     executable = _cache_value(cache, "CMAKE_MAKE_PROGRAM")
     if not executable or not probe_ninja(executable):
-        # cmake --build starts the cached Ninja before CMake can regenerate.
-        # Export the newly selected PATH before configuring its replacement.
         print("[Ninja] Reconfiguring because the cached build executable is unavailable.", flush=True)
-        write_cmake_build_environment(repo_root, configuration, target_family)
+        write_build_environment(repo_root, configuration, target_family)
         cmake_configure(repo_root, configuration, target_family)
 
 
@@ -412,8 +257,7 @@ def cmake_build(
 ) -> None:
     assert_cache_matches_repo(repo_root, configuration, target_family)
     repair_ninja_cache(repo_root, configuration, target_family)
-    environment = load_conan_build_environment(repo_root, configuration, target_family)
-    # A Ninja regeneration belongs to this prepared environment as well.
+    environment = load_build_environment(repo_root, configuration, target_family)
     environment[BOOTSTRAP_ENV] = "1"
     run_command(
         ("cmake", "--build", "--preset", preset_name(target_family, configuration), "--target", *targets),
@@ -438,5 +282,14 @@ def safe_remove(repo_root: Path, path: Path) -> None:
 
 
 def clean_repo(repo_root: Path) -> None:
-    for relative_path in ("build", "install", "out", "dist"):
-        safe_remove(repo_root, repo_root / relative_path)
+    root = repo_root.resolve()
+    build_root = root / "build"
+    if build_root.exists():
+        paths = [path for path in build_root.iterdir() if path != root / WORKSPACE_LOCK_DIR]
+        for path in (build_root, *paths):
+            if path.resolve() != path:
+                raise RuntimeError(f"Refusing to clean redirected build path: {path}")
+        for path in paths:
+            safe_remove(root, path)
+    for relative_path in ("install", "out", "dist"):
+        safe_remove(root, root / relative_path)

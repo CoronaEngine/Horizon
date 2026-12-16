@@ -8,7 +8,7 @@ Ocarina 的源码目录已合并到 `src/`，旧 Horizon 的独立模块已移�
 
 ## Windows 构建指南
 
-这份指南适用于第一次接触 CMake 和 Conan 的 Windows 开发者。所有命令都在仓库根目录执行。
+这份指南适用于第一次接触 CMake 和 Git 子模块的 Windows 开发者。所有命令都在仓库根目录执行。
 
 ### 1. 准备工具
 
@@ -16,10 +16,10 @@ Ocarina 的源码目录已合并到 `src/`，旧 Horizon 的独立模块已移�
 Windows 推荐按下面顺序安装；安装后重新打开 PowerShell，使 `PATH` 生效。
 
 - Git：首次获取源码可使用 Git 或下载源码压缩包；构建复用 PATH 中的 Git，缺失时给出安装指引而不是自动安装。
-- [Python 3.11 或更高版本](https://www.python.org/downloads/)：首次 Configure 用它创建 `.venv`，并通过 pip 安装 Conan 与 Ninja（见 `build_tools/requirements-build.txt`）。
+- [Python 3.11 或更高版本](https://www.python.org/downloads/)：首次 Configure 用它创建 `.venv`，并通过 pip 安装 Ninja（见 `build_tools/requirements-build.txt`）。
 - CMake **4.0 或更高版本**：需预先安装并能在终端中运行。所有 preset 使用 Ninja；缺少 Ninja 时由 pip 装入项目环境。
 - Visual Studio 或 Visual Studio Build Tools：安装“使用 C++ 的桌面开发”、MSVC x64/x86 生成工具和 Windows SDK。项目会自动识别本机已安装的 VS/MSVC，不限定某个 VS 年份。
-- Vulkan 开发组件：Vulkan Headers、Loader、Volk、VMA 和 Slang 由 Conan 提供，无需单独安装 Vulkan SDK。Windows 构建会部署 Conan 的 `vulkan-1.dll`；运行时仍需支持所需 Vulkan 功能的 GPU 驱动。Ocarina 固定使用 Vulkan Compute。
+- Vulkan 开发组件：Vulkan Headers、Loader、Volk 和 VMA 来自 `third_party/` 下的 Git submodule，无需单独安装 Vulkan SDK；Slang 使用按 SHA-256 固定的上游二进制 SDK，由构建脚本下载到 `.workspace/cache/dependencies/`。Windows 构建会部署 `vulkan-1.dll` 和 Slang 运行时；运行时仍需支持所需 Vulkan 功能的 GPU 驱动。Ocarina 固定使用 Vulkan Compute。
 - VS Code 和 **CMake Tools** 扩展：仅在使用 VS Code 构建时需要。
 
 先在 PowerShell 运行以下命令。它们都能显示版本号，就说明基础工具已准备好：
@@ -30,8 +30,9 @@ cmake --version
 ```
 
 如果提示“找不到命令”，请检查对应工具是否已安装并加入 `PATH`，然后重新打开终端。
-通过根 CMake preset 配置时，会自动创建或复用仓库根目录的 `.venv`，并在其中安装
-`build_tools/requirements-build.txt` 声明的 Conan 与 Ninja。
+通过根 CMake preset 配置时，会自动创建或复用仓库根目录的 `.venv`，安装
+`build_tools/requirements-build.txt` 声明的 Ninja，并初始化 `third_party/` 下的子模块。
+首次获取源码时也可以直接执行 `git clone --recurse-submodules --shallow-submodules <url>`。
 如果直接运行 `build_tools/dev.py`，用该环境的解释器（无需激活）：
 
 ```powershell
@@ -39,7 +40,7 @@ cmake --version
 .venv\Scripts\python build_tools\dev.py build HorizonExamples --configuration Debug
 ```
 
-第一次创建环境和配置会下载或编译 Conan 依赖，耗时较长是正常现象。
+第一次创建环境和配置会编译第三方源码依赖并下载 Slang 二进制 SDK，耗时较长是正常现象。
 
 Slang SDK 下载后会缓存在用户缓存目录（Windows 为 `%LOCALAPPDATA%\horizon\slang`，
 Linux/macOS 为 `~/.cache/horizon/slang`）。重新 Configure 时会优先复用已有 Conan
@@ -49,8 +50,8 @@ package 或本地 SDK，不会因为 Conan recipe revision 变化而重复下载
 
 Git 是系统前置要求：只复用 PATH 中可用的程序，缺失时给出安装指引，不会自动安装。
 Ninja 优先复用构建目录缓存、PATH 或项目环境中的程序，缺失时执行 `python -m pip install ninja` 装入当前环境。
-安装只更新当前进程和子进程的 PATH，不修改系统或用户环境变量。两个工具在 Conan 编译依赖前准备好；
-`conan_cache.py update` 同样会准备工具，`status` 只自动准备 Git，`clean` 不安装工具。
+安装只更新当前进程和子进程的 PATH，不修改系统或用户环境变量。Ninja 在配置前准备好；
+`status` 只自动准备 Git，`clean` 不安装工具。
 安装使用环境内的 `horizon-tools.lock` 加进程锁，多个 preset 同时配置时互斥。
 失效的 Ninja 缓存会在配置时替换；`build-fast` 会先刷新环境并重新配置，再启动构建。
 
@@ -61,9 +62,9 @@ Ninja 优先复用构建目录缓存、PATH 或项目环境中的程序，缺失
 
 CLion 使用 Visual Studio 工具链时，可以直接加载项目的 CMake 配置；依赖准备会识别
 项目 `.venv`。新增源码或修改 CMake 后执行 **Reload CMake Project**，再构建所需 target。
-同时刷新多个配置时，共用 Conan home 的 Horizon 开发脚本会对配方导出、依赖安装和环境
-生成加进程锁；等待中的配置会打印提示，前一个依赖准备流程结束后自动继续。
-Ninja + MSVC 构建会保存本次配置的 Conan 环境，并在每次 C/C++ 编译、链接时加载，
+同时刷新多个配置时，Horizon 开发脚本会用文件锁串行化子模块更新、Slang SDK 准备和环境
+生成；等待中的配置会打印提示，前一个依赖准备流程结束后自动继续。
+Ninja + MSVC 构建会保存本次配置的 MSVC 环境，并在每次 C/C++ 编译、链接时加载，
 避免 IDE 缓存的旧版 MSVC 头文件或库路径混入构建。编译输出中的头文件依赖提示会
 统一为固定格式，保证终端与 CLion 使用不同输出编码时仍能正确触发头文件重编译。
 已有构建目录更新到此配置后，先执行 **Reload CMake Project**；编译命令变化会触发重编译。
@@ -79,7 +80,7 @@ Ninja + MSVC 构建会保存本次配置的 Conan 环境，并在每次 C/C++ �
    "cmake.useVsDeveloperEnvironment": "always"
    ```
 
-CMake Tools 会单独启动构建进程。项目已为 Ninja + MSVC 的 C/C++ 编译和链接恢复 Conan 环境；
+CMake Tools 会单独启动构建进程。项目已为 Ninja + MSVC 的 C/C++ 编译和链接恢复 Visual Studio 环境；
 上面的设置仍能使 IDE 启动的其他开发工具获得一致的 MSVC 和 Windows SDK 环境。
 
 接着打开仓库根目录，按 `Ctrl+Shift+P`：
@@ -90,18 +91,18 @@ CMake Tools 会单独启动构建进程。项目已为 Ninja + MSVC 的 C/C++ �
 
 | 使用场景 | 选择的 Debug preset | 构建目录 |
 | --- | --- | --- |
-| 共享日志、存储、tuple 与 hotfix 基础测试 | `core-debug` | `build/conan/core/debug` |
-| Horizon / Helicon 渲染库 | `engine-debug` | `build/conan/engine/debug` |
-| ShaderCompileScripts | `tools-debug` | `build/conan/tools/debug` |
-| HorizonExamples | `examples-debug` | `build/conan/examples/debug` |
-| Ocarina | `ocarina-debug` | `build/conan/ocarina/debug` |
-| Ocarina 的 `test-*` 测试 | `ocarina-tests-debug` | `build/conan/ocarina-tests/debug` |
+| 共享日志、存储、tuple 与 hotfix 基础测试 | `core-debug` | `build/core/debug` |
+| Horizon / Helicon 渲染库 | `engine-debug` | `build/engine/debug` |
+| ShaderCompileScripts | `tools-debug` | `build/tools/debug` |
+| HorizonExamples | `examples-debug` | `build/examples/debug` |
+| Ocarina | `ocarina-debug` | `build/ocarina/debug` |
+| Ocarina 的 `test-*` 测试 | `ocarina-tests-debug` | `build/ocarina-tests/debug` |
 
 使用完整的目标族 preset 名，例如 `examples-debug`。每个目标族使用独立目录，切换 preset 后请重新执行 Configure，不要把不同目标族混在同一个构建目录里。
 
 ### 3. 用脚本构建
 
-脚本会自动执行 Conan 安装、加载 VS 环境并配置 CMake；适合不想操作 IDE 的情况。
+脚本会自动更新 `third_party/` 子模块、准备 Slang SDK、加载 VS 环境并配置 CMake；适合不想操作 IDE 的情况。
 
 ```powershell
 # 配置 Examples 的 Debug 构建
@@ -147,7 +148,7 @@ Disney 光栅示例在初始化时上传球体几何、110 份材质球参数和
 ```powershell
 cmake --preset examples-release
 cmake --build --preset examples-release --target HorizonExamples
-$examples = Resolve-Path build/conan/examples/release/bin/Release/HorizonExamples.exe
+$examples = Resolve-Path build/examples/release/bin/Release/HorizonExamples.exe
 & $examples baseline_ocarina
 ```
 
@@ -166,14 +167,15 @@ $examples = Resolve-Path build/conan/examples/release/bin/Release/HorizonExample
 
 窗口标题每帧显示模式、实时帧率和本帧实际耗时，例如 `baseline_slang | 125.0 FPS | 8.00 ms`。Baseline 和 DrawStress 的动画从首帧零秒开始。将主循环中的 `fixed_dt` 设为正数可指定动画每帧推进的秒数，帧率和耗时仍按实际时间计算。[主循环](examples/main.cpp)
 
-构建实现位于 `build_tools/`：Python 入口、CMake 模块、Conan 配方/profile 和构建工具测试均在这里。
-根目录 `CMakeLists.txt`、`CMakePresets.json` 保留薄入口；构建输出仍写入根目录的 `build/`。
-直接使用 Conan 时执行 `conan install build_tools/conanfile.py`，并指定所需 profile 和选项。
-`tools/` 保留 ShaderCompileScripts 的 C++ 源码和资产处理工具，模块的目标声明与代码生成器保留在源码旁。
+构建实现位于 `build_tools/`：Python 入口、CMake 模块、子模块/二进制依赖准备脚本和构建工具测试均在这里。
+根目录 `CMakeLists.txt`、`CMakePresets.json` 保留薄入口；构建输出写入根目录的 `build/<目标族>/<配置>/`。
+第三方源码依赖由根目录 `.gitmodules` 固定在 `third_party/` 下（浅克隆）；`build_tools/binary_dependencies.py`
+负责下载并校验 Slang 二进制 SDK。`tools/` 保留 ShaderCompileScripts 的 C++ 源码和资产处理工具。
 
-缓存管理使用 `python build_tools/conan_cache.py`。`update` 与开发脚本共用平台选择和依赖安装流程，
-可用 `--target-family` 指定目标族；安装、更新与缓存删除使用 Conan home 下的 `.horizon-install.lock`，
-覆盖共用缓存的多个 Horizon 工作区。单包更新的临时文件写入 `build/conan/cache/`。
+Horizon 也可以安装为独立的 CMake 包，供其他工程通过 `find_package(Horizon CONFIG REQUIRED)`
+链接 `Horizon::Horizon`；依赖会以私有 `Horizon::vendor::*` 目标封装，不向父工程泄漏通用上游目标。
+构建、安装与消费方式见 [CMake 独立包文档](docs/cmake-package.md)，最小消费示例在
+[tests/package](tests/package/CMakeLists.txt)。
 
 构建工具与源码检查可分别运行：
 
@@ -187,10 +189,10 @@ python -B -m unittest discover -s src/tests -p "test_*.py"
 
 先确定新 target 属于哪个现有目标族。修改后必须重新执行 Configure，CMake Tools 才会显示新 target。
 
-- **只新增 target，或只使用项目内/已存在的依赖**：只修改对应的 `CMakeLists.txt`，添加 target 并链接已有库；不需要修改 Conan。
-- **新增第三方依赖**：同时修改两处。先在 `build_tools/conanfile.py` 用 `self.requires(...)` 声明依赖，并让它只在需要的目标族启用；再在 CMake 中 `find_package(...)` 并用 `target_link_libraries(...)` 链接。不要在 CMake 中用 `FetchContent` 下载第三方库。
+- **只新增 target，或只使用项目内/已存在的依赖**：只修改对应的 `CMakeLists.txt`，添加 target 并链接已有库；不需要修改子模块配置。
+- **新增第三方依赖**：把依赖源码仓库作为 shallow submodule 加入 `third_party/`，在 `build_tools/cmake/horizon_third_party.cmake` 中定义或引入 CMake target，再用 `target_link_libraries(...)` 链接。不要在 CMake 中用 `FetchContent` 下载第三方库；纯二进制 SDK 放入 `build_tools/binary_dependencies.py` 并固定 SHA-256。
 - **希望用脚本直接构建新 target**：若它不符合现有名称规则，还要在 `build_tools/dev.py` 的 target 到目标族映射中登记；否则脚本可能选择错误的 preset。
-- **新增一个完整的目标族**：除 CMake 和 Conan 外，还要新增 CMake preset、Conan 选项、脚本的目标族选项和 target 映射，确保它使用独立的构建目录。
+- **新增一个完整的目标族**：除 CMake 外，还要新增 CMake preset、bootstrap 中的功能默认值、脚本的目标族选项和 target 映射，确保它使用独立的构建目录。
 
 例如，新增一个不引入第三方库的 Ocarina 测试，只需在 `src/tests/CMakeLists.txt` 增加：
 
@@ -198,7 +200,7 @@ python -B -m unittest discover -s src/tests -p "test_*.py"
 ocarina_add_test(test-my-check CATEGORY core SOURCES core/test_my_check.cpp)
 ```
 
-重新配置 `ocarina-tests-debug` 后，`test-core-my-check` 会出现在 target 列表中；不需要修改 Conan。
+重新配置 `ocarina-tests-debug` 后，`test-core-my-check` 会出现在 target 列表中；不需要修改依赖配置。
 
 ### Ocarina 运行时光追模式
 
@@ -225,7 +227,7 @@ if (caps.ray_tracing_pipeline) {
 python build_tools/dev.py install --configuration Release --target-family ocarina-tests
 cmake --preset ocarina-tests-release -DHORIZON_BUILD_TRACE_MODE_TESTS=ON
 python build_tools/dev.py build-fast ocarina-trace-mode-tests --configuration Release --target-family ocarina-tests
-ctest --test-dir build/conan/ocarina-tests/release -C Release -L trace-mode-local --no-tests=error -V
+ctest --test-dir build/ocarina-tests/release -C Release -L trace-mode-local --no-tests=error -V
 ```
 
 `horizon.trace_mode.performance` 在同一设备、同一场景、同一批射线和输出上报告两条路径的 shader 创建耗时、Vulkan timestamp 平均每次 dispatch 耗时，以及批次从提交 16 次 dispatch 到读回完成的耗时。后两项均在预热后测量。保留 CTest 的详细日志，记录因缺少设备能力而跳过的用例。
@@ -250,7 +252,7 @@ CI 的 Ocarina 配置默认关闭这两个开关。普通计算、编译检查�
 
 ```sh
 python build_tools/dev.py build ocarina-tests horizon-tests --configuration RelWithDebInfo --target-family ocarina-tests --with-tests
-python src/tests/run_ci_suite.py --build-dir build/conan/ocarina-tests/relwithdebinfo --configuration RelWithDebInfo --output build/verification/ocarina-ci
+python src/tests/run_ci_suite.py --build-dir build/ocarina-tests/relwithdebinfo --configuration RelWithDebInfo --output build/verification/ocarina-ci
 ```
 
 复现 macOS CI 时，给第二条命令加上 `--without-int64-atomics`。
@@ -258,8 +260,8 @@ python src/tests/run_ci_suite.py --build-dir build/conan/ocarina-tests/relwithde
 ### 常见问题
 
 - **VS Code 中找不到标准头文件**：确认 `cmake.useVsDeveloperEnvironment` 已手动设置为 `always`，然后重新打开 VS Code 并重新 Configure。
-- **Ocarina 配置找不到 VulkanLoader**：重新运行开发脚本的依赖安装/配置流程，确认 Conan 生成了 `VulkanLoader` 配置及 `Vulkan::Loader` 目标；Headers 和 Loader 版本需一致。SDK 验证层与调试工具可按需安装。
-- **第一次构建很慢**：Conan 正在准备依赖；后续使用相同目标族和配置通常会快很多。
+- **Ocarina 配置找不到 VulkanLoader**：重新运行 `python build_tools/dev.py install` 初始化 `third_party/` 子模块；Headers 和 Loader 来自同一个 `third_party/` 目录。SDK 验证层与调试工具可按需安装。
+- **第一次构建很慢**：CMake 正在配置并编译 `third_party/` 下的依赖；后续增量构建通常会快很多。
 
 ---
 
@@ -279,7 +281,7 @@ ctest --preset examples-relwithdebinfo
 
 ```powershell
 cmake --build --preset examples-relwithdebinfo --target HorizonExamples
-& ./build/conan/examples/relwithdebinfo/bin/RelWithDebInfo/HorizonExamples.exe drawstress_slang
+& ./build/examples/relwithdebinfo/bin/RelWithDebInfo/HorizonExamples.exe drawstress_slang
 ```
 
 手写着色器通过 `#include SLANG(...)`、`HLSL(...)` 或 `GLSL(...)` 引入。构建时生成的阶段对象自带 SPIR-V 和反射。计算管线写作 `ComputePipeline pipeline(compute_write_slang)`，光栅管线传入顶点和片元两个阶段对象。EDSL 在相同的构造位置传入 lambda。
@@ -395,6 +397,11 @@ CPU 测试不初始化 Vulkan；GPU 测试要求 Vulkan 1.4，无相应 loader/d
 
 Linux 窗口 surface 创建尚未实现。
 
+## Vulkan 软件求交
+
+Ocarina Vulkan compute 的自动软件求交 fallback、依赖和验证方法见
+[TinyBVH 软件求交说明](docs/vulkan-software-tracing.md)。
+
 ## tracy用法
 
 1、cmake打开
@@ -408,7 +415,6 @@ option(HORIZON_ENABLE_TRACY "Enable Tracy profiler instrumentation" ON)
 3、打开tracy-profiler.exe 点Connect
 
 4、如果是一帧里调用多的看 火焰图
-![tracy flamegraph](Image/tracy-flamegraph.png)
 
 ## Shader 资源使用与设计
 

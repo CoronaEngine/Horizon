@@ -4,6 +4,7 @@ file(GLOB_RECURSE SOURCE_FILES CONFIGURE_DEPENDS "*.cpp")
 ocarina_add_backend(vulkan-compute SOURCES ${HEADER_FILES} ${SOURCE_FILES})
 
 target_link_libraries(ocarina-backend-vulkan-compute PRIVATE
+    tinybvh::tinybvh
     Vulkan::Loader
     slang::slang
     vulkan-memory-allocator::vulkan-memory-allocator

@@ -1,9 +1,13 @@
 #include "DisplayManager.h"
+#include "PresentTiming.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 
 #include "HardwareWrapperVulkan/HardwareVulkan/ResourceAccess.h"
 #include "HardwareWrapperVulkan/HardwareVulkan/ResourceCommand.h"
@@ -17,6 +21,35 @@
 #endif
 
 namespace {
+struct PresentProfileOutput
+{
+    std::mutex mutex;
+    std::ofstream file;
+    std::int64_t frequency{1000000000};
+
+    explicit PresentProfileOutput(const char* path) : file(std::filesystem::u8path(path))
+    {
+        if (!file) throw std::runtime_error("Cannot open HORIZON_PRESENT_PROFILE output");
+#ifdef _WIN32
+        LARGE_INTEGER value{};
+        QueryPerformanceFrequency(&value);
+        frequency = value.QuadPart;
+#endif
+        file << "surface,stream,swapchain_generation,present_index,present_qpc,qpc_frequency,result,interval_ms,width,height\n"
+             << std::setprecision(17);
+        file.flush();
+    }
+};
+
+std::shared_ptr<PresentProfileOutput> presentProfileOutput()
+{
+    static const auto output = []() -> std::shared_ptr<PresentProfileOutput> {
+        const char* path = std::getenv("HORIZON_PRESENT_PROFILE");
+        return path && *path ? std::make_shared<PresentProfileOutput>(path) : nullptr;
+    }();
+    return output;
+}
+
 struct PresentImageCommand final : CommandRecordVulkan
 {
     ResourceManager::ImageHardwareWrap& source;
@@ -71,6 +104,38 @@ struct PresentImageCommand final : CommandRecordVulkan
     }
 };
 }
+
+struct DisplayManager::PresentProfile
+{
+    std::shared_ptr<PresentProfileOutput> output;
+    PresentTiming timing;
+    std::uint64_t index{};
+    std::uint64_t stream;
+
+    explicit PresentProfile(std::shared_ptr<PresentProfileOutput> destination)
+        : output(std::move(destination)), timing(output->frequency)
+    {
+        static std::atomic<std::uint64_t> nextStream{};
+        stream = ++nextStream;
+    }
+
+    void record(void* surface, std::int64_t timestamp, VkResult result, ktm::uvec2 extent)
+    {
+        const auto interval = timing.record(timestamp, result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
+        // File I/O stays outside the presentation queue's mutex.
+        std::lock_guard lock(output->mutex);
+        auto& file = output->file;
+        file << reinterpret_cast<std::uintptr_t>(surface) << ',' << stream
+             << ',' << timing.generation() << ',' << ++index << ',' << timestamp << ',' << output->frequency
+             << ',' << static_cast<int>(result) << ',';
+        if (interval) file << *interval;
+        file << ',' << extent.x << ',' << extent.y << '\n';
+        file.flush();
+        if (!file) throw std::runtime_error("Cannot write HORIZON_PRESENT_PROFILE output");
+    }
+};
+
+DisplayManager::DisplayManager() = default;
 
 DisplayManager::~DisplayManager()
 {
@@ -437,6 +502,11 @@ void DisplayManager::createSwapChain()
     coronaHardwareCheck(result);
     if (swapChain) vkDestroySwapchainKHR(displayDevice->deviceManager.getLogicalDevice(), swapChain, nullptr);
     swapChain = replacement;
+    if (!presentProfile) {
+        if (auto output = presentProfileOutput())
+            presentProfile = std::make_unique<PresentProfile>(std::move(output));
+    }
+    if (presentProfile) presentProfile->timing.reset();
 
     // 获取交换链图像
     const VkDevice device = displayDevice->deviceManager.getLogicalDevice();
@@ -650,10 +720,20 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
         presentInfo.pSwapchains = &swapChain;
         presentInfo.pImageIndices = &imageIndex;
         VkResult presentResult;
+        std::int64_t presentEntry{};
         {
             std::lock_guard lock(*presentQueue->queueMutex);
+#ifdef _WIN32
+            if (presentProfile) {
+                LARGE_INTEGER now{};
+                QueryPerformanceCounter(&now);
+                presentEntry = now.QuadPart;
+            }
+#endif
             presentResult = vkQueuePresentKHR(presentQueue->vkQueue, &presentInfo);
         }
+        if (presentProfile && presentEntry != 0)
+            presentProfile->record(displaySurface, presentEntry, presentResult, displaySize);
         if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_ERROR_SURFACE_LOST_KHR || presentResult == VK_SUBOPTIMAL_KHR ||
             (presentResult == VK_SUCCESS && result == VK_SUBOPTIMAL_KHR))
         {

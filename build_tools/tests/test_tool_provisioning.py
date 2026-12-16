@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from build_tools import conan_cache, dev, git_tool, ninja_tool, workflow
+from build_tools import dev, git_tool, ninja_tool, workflow
 from build_tools.file_lock import file_lock
 from build_tools.paths import REPO_ROOT
 
@@ -164,14 +164,6 @@ class CommandBoundaryTests(unittest.TestCase):
             self.assertEqual(git.call_count, int(command == "status"))
             ninja.assert_not_called()
 
-    def test_cache_update_prepares_both_tools_before_install(self):
-        calls = Mock()
-        with patch.object(conan_cache, "ensure_git", calls.git), \
-                patch.object(conan_cache, "ensure_ninja", calls.ninja), \
-                patch.object(conan_cache, "conan_install", calls.install):
-            conan_cache.update_cache(conan_cache.create_parser().parse_args(["update", "fmt/12.1.0"]))
-        self.assertEqual([call[0] for call in calls.mock_calls], ["git", "ninja", "install"])
-
     def test_build_repairs_stale_ninja_before_starting(self):
         for working in (False, True):
             with self.subTest(working=working), tempfile.TemporaryDirectory() as temporary:
@@ -182,9 +174,9 @@ class CommandBoundaryTests(unittest.TestCase):
                     "CMAKE_GENERATOR:INTERNAL=Ninja Multi-Config\nCMAKE_MAKE_PROGRAM:FILEPATH=cached-ninja\n")
                 calls = Mock()
                 with patch.object(workflow, "probe_ninja", return_value=working), \
-                        patch.object(workflow, "write_cmake_build_environment", calls.save), \
+                        patch.object(workflow, "write_build_environment", calls.save), \
                         patch.object(workflow, "cmake_configure", calls.configure), \
-                        patch.object(workflow, "load_conan_build_environment", return_value={}), \
+                        patch.object(workflow, "load_build_environment", return_value={}), \
                         patch.object(workflow, "run_command", calls.build):
                     workflow.cmake_build(root, "Debug", ["horizon-tests"], "core")
                 self.assertEqual([call[0] for call in calls.mock_calls],

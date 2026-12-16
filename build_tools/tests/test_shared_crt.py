@@ -1,6 +1,5 @@
-"""Check runtime selection and reject Conan profiles that split DLL CRT state."""
+"""Check MSVC shared-CRT runtime selection in every configuration."""
 
-import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -11,54 +10,6 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from build_tools.paths import REPO_ROOT
-
-
-class ConanSharedCrtTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        try:
-            from conan.errors import ConanInvalidConfiguration
-            from conan.internal.model.settings import Settings
-        except ImportError:
-            raise unittest.SkipTest("Conan required")
-        spec = importlib.util.spec_from_file_location("horizon_recipe", REPO_ROOT / "build_tools/conanfile.py")
-        recipe = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(recipe)
-        cls.recipe_class = recipe.HorizonConan
-        cls.settings_class = Settings
-        cls.invalid_configuration = ConanInvalidConfiguration
-
-    def recipe(self, configuration, runtime="dynamic", runtime_type=None, system="Windows"):
-        recipe = self.recipe_class()
-        recipe.settings = self.settings_class({
-            "os": ["Windows", "Macos", "Linux"],
-            "compiler": {"msvc": {"runtime": ["dynamic", "static"],
-                                     "runtime_type": ["Debug", "Release"]}},
-            "build_type": ["Debug", "Release", "RelWithDebInfo", "MinSizeRel"],
-        })
-        recipe.settings.os = system
-        recipe.settings.compiler = "msvc"
-        recipe.settings.compiler.runtime = runtime
-        recipe.settings.compiler.runtime_type = runtime_type or ("Debug" if configuration == "Debug" else "Release")
-        recipe.settings.build_type = configuration
-        return recipe
-
-    def test_matching_dynamic_crt_is_accepted_in_every_configuration(self):
-        for configuration in ("Debug", "Release", "RelWithDebInfo", "MinSizeRel"):
-            with self.subTest(configuration=configuration):
-                self.recipe(configuration).validate()
-
-    def test_static_windows_crt_is_rejected(self):
-        for configuration in ("Debug", "Release"):
-            with self.subTest(configuration=configuration):
-                with self.assertRaises(self.invalid_configuration):
-                    self.recipe(configuration, runtime="static").validate()
-
-    def test_mixed_debug_and_release_crt_is_rejected(self):
-        for configuration, runtime_type in (("Debug", "Release"), ("Release", "Debug")):
-            with self.subTest(configuration=configuration, runtime_type=runtime_type):
-                with self.assertRaises(self.invalid_configuration):
-                    self.recipe(configuration, runtime_type=runtime_type).validate()
 
 
 class CmakeSharedCrtTests(unittest.TestCase):

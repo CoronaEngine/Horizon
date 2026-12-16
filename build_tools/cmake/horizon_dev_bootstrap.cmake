@@ -164,6 +164,12 @@ endfunction()
 
 function(horizon_dev_bootstrap)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${HORIZON_BUILD_TOOLS_DIR}/git_submodules.py"
+        "${HORIZON_BUILD_TOOLS_DIR}/binary_dependencies.py"
+        "${HORIZON_BUILD_TOOLS_DIR}/build_environment.py"
+        "${HORIZON_BUILD_TOOLS_DIR}/cmake/horizon_third_party.cmake"
+        "${HORIZON_BUILD_TOOLS_DIR}/cmake/horizon_slang.cmake"
+        "${HORIZON_BUILD_TOOLS_DIR}/cmake/horizon_vulkan.cmake"
         "${HORIZON_BUILD_TOOLS_DIR}/git_tool.py"
         "${HORIZON_BUILD_TOOLS_DIR}/ninja_tool.py"
         "${HORIZON_BUILD_TOOLS_DIR}/file_lock.py"
@@ -195,13 +201,50 @@ function(horizon_dev_bootstrap)
             "Expected one of: ${_horizon_target_families}")
     endif()
 
+    # Apply the same feature policy the old Conan package options carried.
+    # Variables supplied by a preset or -D win over the family defaults.
+    set(_horizon_defaults_ENGINE ON)
+    set(_horizon_defaults_TESTS OFF)
+    set(_horizon_defaults_TOOLS OFF)
+    set(_horizon_defaults_EXAMPLES OFF)
+    set(_horizon_defaults_OCARINA OFF)
+    set(_horizon_defaults_OCARINA_TESTS OFF)
+    if(HORIZON_DEV_TARGET_FAMILY STREQUAL "core")
+        set(_horizon_defaults_ENGINE OFF)
+        set(_horizon_defaults_TESTS ON)
+    elseif(HORIZON_DEV_TARGET_FAMILY STREQUAL "engine")
+        set(_horizon_defaults_TESTS ON)
+    elseif(HORIZON_DEV_TARGET_FAMILY STREQUAL "tools")
+        set(_horizon_defaults_TOOLS ON)
+    elseif(HORIZON_DEV_TARGET_FAMILY STREQUAL "examples")
+        set(_horizon_defaults_TESTS ON)
+        set(_horizon_defaults_EXAMPLES ON)
+        set(_horizon_defaults_OCARINA ON)
+    elseif(HORIZON_DEV_TARGET_FAMILY STREQUAL "ocarina-tests")
+        set(_horizon_defaults_OCARINA ON)
+        set(_horizon_defaults_OCARINA_TESTS ON)
+    else()
+        set(_horizon_defaults_OCARINA ON)
+    endif()
+    foreach(_feature IN ITEMS ENGINE TESTS TOOLS EXAMPLES OCARINA OCARINA_TESTS)
+        if(NOT DEFINED HORIZON_BUILD_${_feature} OR HORIZON_BUILD_${_feature} STREQUAL "")
+            set(HORIZON_BUILD_${_feature} ${_horizon_defaults_${_feature}} CACHE BOOL
+                "Horizon ${_feature} feature for ${HORIZON_DEV_TARGET_FAMILY}" FORCE)
+        endif()
+    endforeach()
+    unset(_horizon_defaults_ENGINE)
+    unset(_horizon_defaults_TESTS)
+    unset(_horizon_defaults_TOOLS)
+    unset(_horizon_defaults_EXAMPLES)
+    unset(_horizon_defaults_OCARINA)
+    unset(_horizon_defaults_OCARINA_TESTS)
+    unset(_feature)
+
     string(TOLOWER "${HORIZON_DEV_CONFIGURATION}" _horizon_configuration_slug)
-    set(_horizon_toolchain
-        "${CMAKE_CURRENT_SOURCE_DIR}/build/conan/${HORIZON_DEV_TARGET_FAMILY}/${_horizon_configuration_slug}/generators/conan_toolchain.cmake")
     set(_horizon_build_environment
-        "${CMAKE_CURRENT_SOURCE_DIR}/build/conan/${HORIZON_DEV_TARGET_FAMILY}/${_horizon_configuration_slug}/generators/dev_build_environment.cmake")
+        "${CMAKE_CURRENT_SOURCE_DIR}/build/${HORIZON_DEV_TARGET_FAMILY}/${_horizon_configuration_slug}/generators/dev_build_environment.cmake")
     # An IDE preset can enable additional features without changing its family
-    # or build directory. Preserve their Conan dependencies on every reload.
+    # or build directory. Preserve them on every reload.
     set(_horizon_bootstrap_options)
     if(HORIZON_BUILD_OCARINA)
         list(APPEND _horizon_bootstrap_options --with-ocarina)
@@ -222,7 +265,7 @@ function(horizon_dev_bootstrap)
 
     # The toolchain lives in a project virtual environment. HORIZON_VENV moves it
     # out of the checkout for hosts that confine executables to the directory they
-    # start from: such a Python could not write pip's or Conan's caches. The
+    # start from: such a Python could not write pip's caches. The
     # environment variable is read so an IDE or shell can point at it without
     # editing tracked files; -D still wins.
     if((NOT DEFINED HORIZON_VENV OR HORIZON_VENV STREQUAL "")
@@ -272,27 +315,11 @@ function(horizon_dev_bootstrap)
             endif()
         endif()
 
-        # Skip pip entirely when the environment is already usable: that keeps an
-        # offline reconfigure working and keeps every IDE reload fast.
+        # Skip pip entirely when the environment already has Ninja: that keeps
+        # an offline reconfigure working and keeps every IDE reload fast.
         set(_horizon_need_pip FALSE)
-        if(NOT EXISTS "${_horizon_scripts}/conan${_horizon_exe}"
-           OR NOT EXISTS "${_horizon_scripts}/ninja${_horizon_exe}")
+        if(NOT EXISTS "${_horizon_scripts}/ninja${_horizon_exe}")
             set(_horizon_need_pip TRUE)
-        else()
-            execute_process(
-                COMMAND "${_horizon_scripts}/conan${_horizon_exe}" --version
-                OUTPUT_VARIABLE _horizon_conan_line
-                RESULT_VARIABLE _horizon_conan_result
-                ERROR_QUIET
-                OUTPUT_STRIP_TRAILING_WHITESPACE
-                TIMEOUT 60
-            )
-            string(REGEX MATCH "([0-9]+\\.[0-9]+(\\.[0-9]+)?)" _horizon_conan_version "${_horizon_conan_line}")
-            if(NOT _horizon_conan_result EQUAL 0
-               OR _horizon_conan_version STREQUAL ""
-               OR _horizon_conan_version VERSION_LESS "2.28")
-                set(_horizon_need_pip TRUE)
-            endif()
         endif()
 
         if(_horizon_need_pip)
@@ -331,9 +358,6 @@ function(horizon_dev_bootstrap)
         endif()
     endif()
 
-    if(NOT EXISTS "${_horizon_toolchain}")
-        message(FATAL_ERROR "Horizon Conan toolchain was not generated: ${_horizon_toolchain}")
-    endif()
     if(NOT EXISTS "${_horizon_build_environment}")
         message(FATAL_ERROR "Horizon build environment was not generated: ${_horizon_build_environment}")
     endif()
@@ -342,14 +366,7 @@ function(horizon_dev_bootstrap)
     horizon_configure_ninja()
     set(HORIZON_DEV_BUILD_ENVIRONMENT "${_horizon_build_environment}" PARENT_SCOPE)
     set(HORIZON_DEV_PYTHON "${HORIZON_DEV_PYTHON}" PARENT_SCOPE)
-    set(CMAKE_TOOLCHAIN_FILE "${_horizon_toolchain}" CACHE FILEPATH "Conan toolchain" FORCE)
 
-    # Conan installs exactly one configuration per build directory, and CMakeDeps
-    # guards every usage requirement (include dirs, compile definitions, imported
-    # libraries) behind $<$<CONFIG:${HORIZON_DEV_CONFIGURATION}>:...>. Any other
-    # configuration in this directory therefore compiles with zero third-party
-    # include directories and dies on the first external header.
-    #
     # Ninja Multi-Config otherwise defaults CMAKE_CONFIGURATION_TYPES to
     # "Debug;Release;RelWithDebInfo" and builds the first entry when no --config
     # is given, which is how IDE-driven builds (VS Code CMake Tools synthesizes a
@@ -360,12 +377,12 @@ function(horizon_dev_bootstrap)
     # `cmake --build <dir>` is correct and a mismatched --config fails loudly.
     if(CMAKE_GENERATOR MATCHES "Multi-Config|Visual Studio|Xcode")
         set(CMAKE_CONFIGURATION_TYPES "${HORIZON_DEV_CONFIGURATION}" CACHE STRING
-            "Horizon configurations provisioned by Conan in this build directory" FORCE)
+            "Horizon configuration provisioned for this build directory" FORCE)
         set(CMAKE_DEFAULT_BUILD_TYPE "${HORIZON_DEV_CONFIGURATION}" CACHE STRING
             "Configuration built when --config is omitted" FORCE)
     else()
         set(CMAKE_BUILD_TYPE "${HORIZON_DEV_CONFIGURATION}" CACHE STRING
-            "Horizon build type provisioned by Conan in this build directory" FORCE)
+            "Horizon build type provisioned for this build directory" FORCE)
     endif()
     set(CMAKE_TRY_COMPILE_CONFIGURATION "${HORIZON_DEV_CONFIGURATION}" CACHE STRING
         "Configuration used for try_compile checks" FORCE)

@@ -15,11 +15,12 @@ jobs:
     timeout-minutes: 45
     env:
       HORIZON_DEV_BOOTSTRAP_ACTIVE: "1"
-      HORIZON_CONAN_EXPORT_LOCAL_RECIPES: "true"
       CMAKE_BUILD_PARALLEL_LEVEL: "3"
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - uses: actions/setup-python@v5
         with:
@@ -41,7 +42,7 @@ jobs:
             mesa-vulkan-drivers
 
       - name: Install build tools
-        run: python -m pip install "conan>=2.28,<3" "cmake>=4.0" ninja
+        run: python -m pip install "cmake>=4.0" ninja
 
       - name: Prefer pip build tools
         shell: python
@@ -62,7 +63,7 @@ jobs:
           test -f "${icds[0]}"
           export VK_DRIVER_FILES="${icds[0]}"
           export XDG_RUNTIME_DIR="$RUNNER_TEMP"
-          ctest --test-dir build/conan/engine/release -C Release -L '^legacy$' \
+          ctest --test-dir build/engine/release -C Release -L '^legacy$' \
             --no-tests=error --verbose --output-junit "$RUNNER_TEMP/legacy-tests.xml"
           python - "$RUNNER_TEMP/legacy-tests.xml" <<'PY'
           import sys

@@ -7,7 +7,7 @@
 class DisplayManager
 {
   public:
-    DisplayManager() = default;
+    DisplayManager();
     ~DisplayManager();
 
     // 禁止拷贝和移动
@@ -20,6 +20,9 @@ class DisplayManager
     void displayFrame(void *surface, const HardwareImage& source, HardwareExecutorVulkan& producer);
 
   private:
+    struct PresentProfile;
+    std::unique_ptr<PresentProfile> presentProfile;
+
     // Vulkan 核心资源
     VkSurfaceKHR vkSurface{VK_NULL_HANDLE};
     VkSwapchainKHR swapChain{VK_NULL_HANDLE};

@@ -13,6 +13,7 @@ option(HORIZON_BUILD_TRACE_MODE_TESTS "Build local Ocarina GPU trace-mode compar
 option(HORIZON_BUILD_WARP32_TESTS "Register local Ocarina GPU warp32 tests" OFF)
 option(HORIZON_ENABLE_HARDCODE_SHADERS "Compile and use generated Helicon hardcoded shader cache" OFF)
 option(HORIZON_ENABLE_TRACY "Enable Tracy profiler instrumentation" ON)
+option(HORIZON_INSTALL_PACKAGE "Install Horizon and generate a CMake package" ${PROJECT_IS_TOP_LEVEL})
 
 if(NOT HORIZON_BUILD_ENGINE AND
    (HORIZON_BUILD_TOOLS OR HORIZON_BUILD_EXAMPLES OR HORIZON_BUILD_OCARINA))

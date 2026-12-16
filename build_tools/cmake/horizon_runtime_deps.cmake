@@ -26,7 +26,7 @@ function(horizon_copy_runtime_files target_name)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${ARGN} "$<TARGET_FILE_DIR:${target_name}>"
         COMMAND_EXPAND_LISTS VERBATIM
-        COMMENT "Copying Conan runtime files to ${target_name}")
+        COMMENT "Copying pinned-SDK runtime files to ${target_name}")
 endfunction()
 
 function(horizon_install_slang_runtime target_name)
