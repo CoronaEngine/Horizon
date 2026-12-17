@@ -23,7 +23,7 @@ inline NativeAS::TriangleRange triangle_range(size_t vertices, size_t triangles)
 inline std::vector<NativeTrace::Instance> instances(const NativeAS &mesh, std::span<const float4x4> transforms) {
     std::vector<NativeTrace::Instance> result;
     for (const auto &transform : transforms)
-        result.push_back({mesh, bridge::as_ktm(transform), uint32_t(result.size())});
+        result.push_back({mesh, bridge::as_ktm(transform)});
     return result;
 }
 

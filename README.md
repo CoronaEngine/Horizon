@@ -26,8 +26,10 @@ gpu.commit().wait();
 - **分支与参数**　每次调用先用 `variant()` 求值主机分支，按当前程序的变体选择或复用原生管线。再用 `encode()` 打包本次参数。遍历全部 `parts` 可处理超过单次工作组数量限制的网格。
 - **缓冲区**　用 `HardwareBuffer::deviceLocal` 分配设备存储。参数可直接传原生缓冲区。用 `Buffer<T>::view()` 按元素切片，用 `ByteBuffer::view()` 按字节切片。`DynamicBuffer<T>` 描述精度和 AOS 或 SOA 布局，主机编解码交给 `HostDynamicBuffer<T>`。用 `StoragePrecisionPolicy` 指定存储精度，`ComputePipeline<>::capabilities().shaderFloat16` 表示原生半精度能力。
 - **计数与绑定表**　`CountedBuffer` 使用载荷末尾的 4 字节对齐计数器，首次追加前由应用清零。已满时 `push_back` 返回 `UINT32_MAX`。绑定表删槽会压紧索引。再次编码前须恢复捕获时的槽位数量或重新构建 Kernel。
-- **图像**　用 `HardwareImage::Usage` 指定访问用途，通过 `viewInfo()` 和 `transferByteSize()` 查询当前视图。`sample()` 和 `read_native()` 要求图像支持采样。`read()` 优先通过存储视图读取。只有 `uint` 或 `uint2` 写入需要保留同一纹素的其他通道时，才由调用方提供可容纳 `TextureDesc::write_lock_count` 个 `uint32_t` 的共享存储缓冲区，首次使用前清零。计算传给 `code.texture_locks`，光栅传给 `program.parameters(locks)`。
-- **传输与同步**　将 `copyTo`、`dispatch` 和绘制命令排入同一个 `HardwareExecutor`。需要在 CPU 读取结果时，先提交并等待完成，再调用映射缓冲区的 `copyToData`。主机任务和异常由应用调度，跨执行器依赖使用 `wait(&producer)`。
+- **设备能力**　`ComputePipeline<>::capabilities()` 返回设备本地堆总字节数 `deviceLocalMemoryBytes` 和各表实际容量 `bindlessCapacity`。用 `RuntimeShaderLayout` 的集合编号索引容量，2D 和 3D 纹理共用采样表。用 `HardwareImage::supportsFormat(format, usage, linearFiltering)` 查询二维格式支持。
+- **图像**　默认使用最近点采样和重复寻址。需要线性过滤和镜像重复时，请在 `CreateInfo` 中设置 `linearFiltering` 和 `mirroredRepeat`。用 `HardwareImage::Usage` 指定访问用途，通过 `viewInfo()` 和 `transferByteSize()` 查询当前视图。`sample()` 和 `read_native()` 要求图像支持采样。`read()` 优先通过存储视图读取。只有 `uint` 或 `uint2` 写入需要保留同一纹素的其他通道时，才由调用方提供可容纳 `TextureDesc::write_lock_count` 个 `uint32_t` 的共享存储缓冲区，首次使用前清零。计算传给 `code.texture_locks`，光栅传给 `program.parameters(locks)`。
+- **传输与同步**　将 `buffer.fill(byte, offset, size)`、`copyTo` 和着色器命令排入同一个 `HardwareExecutor`。缓冲区填充和复制省略长度时处理剩余字节，显式长度为零时不执行。不同格式的非压缩颜色图像仅在单像素字节数相同时支持按位复制。需要在 CPU 读取结果时，先提交并等待完成，再调用映射缓冲区的 `copyToData`。主机任务和异常由应用调度，跨执行器依赖使用 `wait(&producer)`。
+- **光追**　未指定实例 ID 时使用输入序号，显式零仍为零。索引三元组之间有填充时，设置 `TriangleRange::triangleStride` 为记录的字节步幅。设备支持 `accelerationStructureCompaction` 时，可在静态构建时启用 `allowCompaction`，该构建命令只可入队一次。执行 `gpu.commit().wait()` 后再排入 `gpu << scene.compact()`。更新或压缩后已有绑定保留原场景，使用新版本时需重新绑定。
 - **光栅与显示**　`compile_raster` 提供顶点和片元着色器。图形状态、`RasterPipeline<>` 和 `HardwareDisplayer` 由应用创建。参见[光栅示例](examples/OcarinaRasterization/README.md)。
 
 旧的设备、队列和资源工厂接口已移除。已有代码请将 `subview()` 改为 `view()`，将 `load2/3/4` 改为 `load<N>`，将 `List` 和 `create_list` 改为直接构造 `CountedBuffer`。升级时请使用干净的安装目录，重新编译调用方。

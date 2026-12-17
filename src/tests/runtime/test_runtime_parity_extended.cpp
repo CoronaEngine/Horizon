@@ -157,7 +157,7 @@ void test_accept_all_triangle_queries(bool software) {
     auto shader = compile_kernel(query, ComputePipeline<>::capabilities(), "runtime-parity-accept-all-triangle-queries");
     vector<TriangleHit> hits(rays.size());
     vector<uint> visible(rays.size());
-    gpu << HardwareBuffer(vector<unsigned char>(hits.size() * sizeof(TriangleHit), 0xcd), storage).copyTo(output);
+    gpu << output.fill(0xcd);
     auto run = [&](const auto &pipeline) {
         const auto args = shader.encode(uint(rays.size()), inputs, output, visibility);
         for (const auto &part : args.parts)

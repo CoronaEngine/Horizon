@@ -12,7 +12,7 @@ struct CopyBufferCommand : public CommandRecordVulkan
     VkDeviceSize size{0};
 
     CopyBufferCommand(ResourceManager::BufferHardwareWrap &src, ResourceManager::BufferHardwareWrap &dst,
-                      VkDeviceSize srcOffset = 0, VkDeviceSize dstOffset = 0, VkDeviceSize size = 0);
+                      VkDeviceSize srcOffset = 0, VkDeviceSize dstOffset = 0, VkDeviceSize size = VK_WHOLE_SIZE);
 
     ExecutorType getExecutorType() override;
     void commitCommand(HardwareExecutorVulkan &hardwareExecutor) override;
@@ -39,9 +39,6 @@ struct CopyImageCommand : public CommandRecordVulkan
     ExecutorType getExecutorType() override;
     void commitCommand(HardwareExecutorVulkan &hardwareExecutor) override;
     void resolveResourceUses(ResourceAccessList&) override;
-
-private:
-    bool valid() const;
 };
 
 struct CopyBufferToImageCommand : public CommandRecordVulkan

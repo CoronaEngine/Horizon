@@ -81,6 +81,10 @@ void ResourceManager::initResourceManager(DeviceManager &device, VkInstance inst
     // 首先查询并缓存物理设备属性，避免后续重复查询
     cachedIndexingProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT;
 
+    cachedIndexingProperties.pNext = &deviceIds;
+    queueFamilies.resize(device.getQueueFamilyNumber());
+    std::iota(queueFamilies.begin(), queueFamilies.end(), 0u);
+
     VkPhysicalDeviceProperties2 deviceProperties2{};
     deviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     deviceProperties2.pNext = &cachedIndexingProperties;
@@ -412,6 +416,13 @@ void ResourceManager::createBindlessDescriptorSet()
     addQueues(device->transferQueues);
 }
 
+static void setQueueFamilies(auto& info, std::span<const uint32_t> families)
+{
+    info.sharingMode = families.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+    info.queueFamilyIndexCount = static_cast<uint32_t>(families.size());
+    info.pQueueFamilyIndices = families.data();
+}
+
 void ResourceManager::createExternalBufferMemoryPool()
 {
 #if _WIN32 || _WIN64
@@ -428,25 +439,7 @@ void ResourceManager::createExternalBufferMemoryPool()
     bufferInfo.size = 0x10000; // 64KB 测试大小
     bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-    // 配置队列族共享模式
-    std::vector<uint32_t> queueFamilyIndices;
-    const uint32_t queueFamilyCount = device->getQueueFamilyNumber();
-
-    if (queueFamilyCount > 1)
-    {
-        // 多队列族：使用并发模式，允许跨队列共享
-        queueFamilyIndices.resize(queueFamilyCount);
-        std::iota(queueFamilyIndices.begin(), queueFamilyIndices.end(), 0u);
-
-        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-        bufferInfo.queueFamilyIndexCount = static_cast<uint32_t>(queueFamilyIndices.size());
-        bufferInfo.pQueueFamilyIndices = queueFamilyIndices.data();
-    }
-    else
-    {
-        // 单队列族：使用独占模式以获得更好的性能
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    }
+    setQueueFamilies(bufferInfo, queueFamilies);
 
     // 配置外部内存支持
     VkExternalMemoryBufferCreateInfo externalMemoryInfo{};
@@ -472,9 +465,9 @@ void ResourceManager::createExternalBufferMemoryPool()
         return;
     }
 
-    VkExportMemoryAllocateInfo exportMemoryInfo{};
-    exportMemoryInfo.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_KHR;
-    exportMemoryInfo.handleTypes = EXTERNAL_MEMORY_HANDLE_TYPE;
+    // VMA retains the allocation chain for the lifetime of the pool.
+    static VkExportMemoryAllocateInfo exportMemoryInfo{
+        VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, nullptr, EXTERNAL_MEMORY_HANDLE_TYPE};
 
     VmaPoolCreateInfo poolInfo{};
     poolInfo.memoryTypeIndex = memoryTypeIndex;
@@ -494,16 +487,6 @@ void ResourceManager::createExternalBufferMemoryPool()
         return;
     }
 
-    // CFW_LOG_DEBUG(
-    //     "[ResourceManager] External memory pool created:\n"
-    //     "  Memory Type Index: {}\n"
-    //     "  Handle Type: 0x{:X}\n"
-    //     "  Queue Sharing Mode: {}\n"
-    //     "  Queue Family Count: {}",
-    //     memoryTypeIndex,
-    //     EXTERNAL_MEMORY_HANDLE_TYPE,
-    //     (bufferInfo.sharingMode == VK_SHARING_MODE_CONCURRENT ? "CONCURRENT" : "EXCLUSIVE"),
-    //     queueFamilyCount);
 }
 
 ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 imageSize,
@@ -564,25 +547,7 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
     imageInfo.usage = imageUsage;
     imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 
-    // 配置队列族共享模式
-    std::vector<uint32_t> queueFamilyIndices;
-    const uint32_t queueFamilyCount = device->getQueueFamilyNumber();
-
-    if (queueFamilyCount > 1)
-    {
-        // 多队列族：使用并发模式
-        queueFamilyIndices.resize(queueFamilyCount);
-        std::iota(queueFamilyIndices.begin(), queueFamilyIndices.end(), 0u);
-
-        imageInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-        imageInfo.queueFamilyIndexCount = static_cast<uint32_t>(queueFamilyIndices.size());
-        imageInfo.pQueueFamilyIndices = queueFamilyIndices.data();
-    }
-    else
-    {
-        // 单队列族：使用独占模式以获得更好性能
-        imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    }
+    setQueueFamilies(imageInfo, queueFamilies);
 
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE; // 优先使用设备本地内存
@@ -598,10 +563,6 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
 
     // 创建图像视图
     resultImage.imageView = createImageView(resultImage);
-
-    deviceMemorySize += resultImage.imageAllocInfo.size;
-    // CFW_LOG_DEBUG("Image created: {}x{} Format: 0x{:X} Layers: {} Mips: {} Size: {:.2f} MB",
-    //               imageSize.x, imageSize.y, static_cast<uint32_t>(imageFormat), arrayLayers, mipLevels, (resultImage.imageAllocInfo.size / 1024.0 / 1024.0));
 
     return resultImage;
 }
@@ -799,23 +760,7 @@ ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t eleme
     bufferInfo.size = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? (totalSize + 3) & ~uint64_t(3) : totalSize;
     bufferInfo.usage = usage;
 
-    // 配置队列族共享模式
-    std::vector<uint32_t> queueFamilyIndices;
-    const uint32_t queueFamilyCount = device->getQueueFamilyNumber();
-
-    if (queueFamilyCount > 1)
-    {
-        queueFamilyIndices.resize(queueFamilyCount);
-        std::iota(queueFamilyIndices.begin(), queueFamilyIndices.end(), 0u);
-
-        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-        bufferInfo.queueFamilyIndexCount = static_cast<uint32_t>(queueFamilyIndices.size());
-        bufferInfo.pQueueFamilyIndices = queueFamilyIndices.data();
-    }
-    else
-    {
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    }
+    setQueueFamilies(bufferInfo, queueFamilies);
 
     // 配置外部内存支持
     VkExternalMemoryBufferCreateInfo externalMemoryInfo{};
@@ -915,7 +860,11 @@ void ResourceManager::createDedicatedBuffer(const VkBufferCreateInfo &bufferInfo
                                                &resultBuffer.bufferAlloc,
                                                &resultBuffer.bufferAllocInfo);
 
-    if (result != VK_SUCCESS)
+    if (result == VK_SUCCESS)
+    {
+        resultBuffer.exportBufferBytes = bufferInfo.size;
+    }
+    else
     {
         CFW_LOG_WARNING("[ResourceManager] Dedicated exportable buffer failed (result={}), "
                         "falling back to non-exportable buffer.",
@@ -1066,7 +1015,8 @@ void ResourceManager::reclaimRetiredResources(bool force)
     }
 }
 
-ResourceManager::ExternalMemoryHandle ResourceManager::exportBufferMemory(BufferHardwareWrap &sourceBuffer)
+ResourceManager::ExternalMemoryHandle ResourceManager::exportBufferMemory(
+    BufferHardwareWrap& sourceBuffer, HardwareBuffer::VulkanImportInfo* info)
 {
     // 验证源缓冲区有效性
     if (sourceBuffer.bufferHandle == VK_NULL_HANDLE || sourceBuffer.bufferAlloc == VK_NULL_HANDLE)
@@ -1079,7 +1029,8 @@ ResourceManager::ExternalMemoryHandle ResourceManager::exportBufferMemory(Buffer
     ExternalMemoryHandle memHandle{};
 
 #if _WIN32 || _WIN64
-    // Windows 平台：导出为 Win32 句柄
+    if (info && !sourceBuffer.exportBufferBytes)
+        throw std::invalid_argument("Buffer metadata requires a dedicated exportable allocation");
     coronaHardwareCheck(vmaGetMemoryWin32Handle2(vmaAllocator,
                                                  sourceBuffer.bufferAlloc,
                                                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
@@ -1092,6 +1043,18 @@ ResourceManager::ExternalMemoryHandle ResourceManager::exportBufferMemory(Buffer
             "Exported memory handle is invalid: "
             "received null or invalid handle from VMA");
     }
+    if (sourceBuffer.exportBufferBytes) {
+        sourceBuffer.externalSharing = queueFamilies.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        if (info) {
+            const auto& allocation = sourceBuffer.bufferAllocInfo;
+            *info = {sourceBuffer.exportBufferBytes, allocation.size, allocation.memoryType,
+                     sourceBuffer.bufferUsage, queueFamilies};
+            std::ranges::copy(deviceIds.deviceUUID, info->deviceUUID.begin());
+            std::ranges::copy(deviceIds.driverUUID, info->driverUUID.begin());
+        }
+    }
+#else
+    throw std::runtime_error("External buffer export is only implemented on Windows.");
 #endif
 
     return memHandle;
@@ -1138,11 +1101,8 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
     bufferInfo.usage = bufferUsage;
     bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (imported) {
-        VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids};
-        vkGetPhysicalDeviceProperties2(device->getPhysicalDevice(), &props);
-        if (!std::ranges::equal(imported->deviceUUID, ids.deviceUUID) ||
-            !std::ranges::equal(imported->driverUUID, ids.driverUUID))
+        if (!std::ranges::equal(imported->deviceUUID, deviceIds.deviceUUID) ||
+            !std::ranges::equal(imported->driverUUID, deviceIds.driverUUID))
             throw std::invalid_argument("External buffer GPU or driver UUID mismatch");
         if (!logicalSize || logicalSize > bufferInfo.size || bufferInfo.size > allocSize || !bufferUsage ||
             imported->memoryTypeIndex >= 32 || imported->queueFamilies.size() > device->getQueueFamilyNumber())
@@ -1153,11 +1113,7 @@ ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const Ex
                 std::ranges::find(families.first(i), families[i]) != families.first(i).end())
                 throw std::invalid_argument("Invalid external buffer queue family");
         }
-        if (imported->queueFamilies.size() > 1) {
-            bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-            bufferInfo.queueFamilyIndexCount = static_cast<uint32_t>(imported->queueFamilies.size());
-            bufferInfo.pQueueFamilyIndices = imported->queueFamilies.data();
-        }
+        setQueueFamilies(bufferInfo, families);
         importedBuffer.externalSharing = bufferInfo.sharingMode;
     }
     bufferInfo.pNext = nullptr;
@@ -1280,24 +1236,7 @@ ResourceManager::BufferHardwareWrap ResourceManager::importHostBuffer(void *host
     externalMemoryInfo.pNext = nullptr;
     bufferInfo.pNext = &externalMemoryInfo;
 
-    // P0 修复：与 createBuffer 保持一致，多队列族时使用 CONCURRENT 模式
-    // 跨设备传输场景下 host buffer 可能在 transfer/graphics 不同队列族间使用
-    std::vector<uint32_t> queueFamilyIndices;
-    const uint32_t queueFamilyCount = device->getQueueFamilyNumber();
-
-    if (queueFamilyCount > 1)
-    {
-        queueFamilyIndices.resize(queueFamilyCount);
-        std::iota(queueFamilyIndices.begin(), queueFamilyIndices.end(), 0u);
-
-        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-        bufferInfo.queueFamilyIndexCount = static_cast<uint32_t>(queueFamilyIndices.size());
-        bufferInfo.pQueueFamilyIndices = queueFamilyIndices.data();
-    }
-    else
-    {
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    }
+    setQueueFamilies(bufferInfo, queueFamilies);
 
     VkImportMemoryHostPointerInfoEXT importInfo{};
     importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;

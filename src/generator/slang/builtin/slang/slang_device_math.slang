@@ -832,11 +832,20 @@ OC_STORAGE_IMAGES OC_STORAGE_FORMAT globallycoherent RWTexture2D<uint4> g_bindle
 [allow("parameterBindingsOverlap")]
 OC_STORAGE_IMAGES OC_STORAGE_FORMAT globallycoherent RWTexture3D<uint4> g_bindless_uint_surf3d[];
 
-// Captured and dispatch texture descriptors are uniform. Native access uses
-// typed texels; the legacy checked surfaces interpret x as a byte offset.
+// Sampled float views zero-fill missing channels, including alpha.
+float4 oc_sample_components(float4 value, uint storage) {
+    // BYTE1/2, UINT1/2, FLOAT1/2, UNORM1/2, HALF1 and USHORT1.
+    if ((storage < 9u && storage % 3u != 2u) ||
+        (storage >= 10u && storage <= 12u) || storage == 14u)
+        value.w = 0.0f;
+    return value;
+}
+
+// Captured and dispatch texture descriptors are uniform.
 float4 oc_tex2d_read_native_float4(OCTextureDesc desc, int2 p) {
     if (oc_is_null_texture(desc)) return float4(0);
-    return g_bindless_tex2d[uint(desc.tex_index)].Load(int3(p, 0));
+    float4 value = g_bindless_tex2d[uint(desc.tex_index)].Load(int3(p, 0));
+    return oc_sample_components(value, desc.pixel_storage);
 }
 float2 oc_tex2d_read_native_float2(OCTextureDesc desc, int2 p) {
     return oc_tex2d_read_native_float4(desc, p).xy;
@@ -875,16 +884,6 @@ void oc_tex2d_write_native(OCTextureDesc desc, int2 p, uint value) {
     oc_tex2d_write_native(desc, p, uint4(value, 0u, 0u, 0u));
 }
 
-// Generic EDSL samples zero-fill missing components, including alpha.
-// Keep native typed loads and gathers unchanged.
-float4 oc_sample_components(float4 value, uint storage) {
-    // BYTE1/2, UINT1/2, FLOAT1/2, UNORM1/2, HALF1 and USHORT1.
-    if ((storage < 9u && storage % 3u != 2u) ||
-        (storage >= 10u && storage <= 12u) || storage == 14u)
-        value.w = 0.0f;
-    return value;
-}
-
 OCTextureDesc oc_sampled_slot(uint packed) {
     uint64_t index = packed == ~0u ? ~uint64_t(0) : uint64_t(packed & OC_DESCRIPTOR_MASK);
     OCTextureDesc desc = {index, ~uint64_t(0), packed >> OC_DESCRIPTOR_BITS, 0u};
@@ -910,7 +909,8 @@ float4 oc_load_texel(OCTextureDesc desc, uint2 p) {
     if (oc_has_surface(desc))
         return g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p];
     if (oc_is_null_texture(desc)) return float4(0);
-    return g_bindless_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int3(p, 0));
+    float4 value = g_bindless_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int3(p, 0));
+    return oc_sample_components(value, desc.pixel_storage);
 }
 
 float4 oc_load_texel(OCTextureDesc desc, uint3 p) {
@@ -920,7 +920,8 @@ float4 oc_load_texel(OCTextureDesc desc, uint3 p) {
     // Block-compressed depth-one textures are represented by 2D views.
     if (desc.pixel_storage == 17u || desc.pixel_storage == 18u)
         return oc_load_texel(desc, p.xy);
-    return g_bindless_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int4(p, 0));
+    float4 value = g_bindless_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int4(p, 0));
+    return oc_sample_components(value, desc.pixel_storage);
 }
 
 void oc_store_texel(OCTextureDesc desc, uint2 p, float4 value) {

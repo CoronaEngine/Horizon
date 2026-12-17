@@ -27,7 +27,7 @@ void test_counted_buffer(HardwareExecutor &gpu, HardwareBuffer &storage, Argumen
     const CountedBuffer<uint, mode> layout{ByteBuffer{storage, 0, list_bytes}};
     require(layout.capacity() == capacity, "capacity includes the counter or misses a slot");
     constexpr auto counter_offset = capacity * sizeof(uint);
-    HardwareBuffer zero(std::array{0u}, usage);
+    const auto clear = storage.fill(0, counter_offset, sizeof(uint));
     HardwareBuffer guard(std::array{sentinel}, usage);
     HardwareBuffer slots(attempts, sizeof(uint), usage);
     HardwareBuffer observed(capacity, sizeof(uint), usage);
@@ -92,18 +92,18 @@ void test_counted_buffer(HardwareExecutor &gpu, HardwareBuffer &storage, Argumen
                 "payload mismatch or overwrite outside the appended range");
     };
 
-    gpu << zero.copyTo(storage, 0, counter_offset, sizeof(uint));
+    gpu << clear;
     check_append(capacity, 1000u);
-    gpu << zero.copyTo(storage, 0, counter_offset, sizeof(uint));
+    gpu << clear;
     check_append(attempts, 3000u);
-    gpu << zero.copyTo(storage, 0, counter_offset, sizeof(uint));
+    gpu << clear;
     gpu.commit().wait();
     gpu << storage.copyTo(readback);
     gpu.commit().wait();
     require(readback.copyToData(words) && words[capacity] == 0u, "immediate clear did not reset the counter");
     // Reuse the first slot and ensure clearing the counter preserved the tail.
     check_append(1u, 7000u);
-    gpu << zero.copyTo(storage, 0, counter_offset, sizeof(uint));
+    gpu << clear;
     gpu << storage.copyTo(readback);
     gpu.commit().wait();
     require(readback.copyToData(words) && words[capacity] == 0u, "queued clear did not reset the counter");

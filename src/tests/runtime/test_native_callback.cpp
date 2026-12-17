@@ -85,7 +85,7 @@ int main() {
     std::promise<void> recorded, released;
     auto pending = std::async(std::launch::async, [&] {
         HardwareExecutor gpu;
-        gpu << HardwareBuffer(vector<uint>(count), storage).copyTo(destination)
+        gpu << destination.fill(0)
             << source.copyTo(destination)
             << last_word.copyTo(destination, 0, (count - 1u) * sizeof(uint), sizeof(uint));
         recorded.set_value();

@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 
 #include "core/image/image.h"
@@ -141,30 +142,58 @@ int test_texture_param(HardwareExecutor &gpu) {
 
 int test_host_image_sampler(HardwareExecutor &gpu) {
     std::cout << "=== test_host_image_sampler ===" << std::endl;
-    const float4 pixels[]{make_float4(0.25f), make_float4(0.75f)};
+    const float2 pixels[]{make_float2(0.25f, 0.5f), make_float2(0.75f, 1.f)};
     auto image = Image::from_data(pixels, make_uint2(2u, 1u));
+    // Horizon defaults to point filtering and repeat. Select linear filtering
+    // and mirrored repeat explicitly for the original EDSL sampling behavior.
+    HardwareImage point(2u, 1u, HardwareImage::Format::RG32_FLOAT);
     HardwareImage linear(HardwareImage::CreateInfo{
-        .width = 2u, .height = 1u, .format = HardwareImage::Format::RGBA32_FLOAT,
+        .width = 2u, .height = 1u, .format = HardwareImage::Format::RG32_FLOAT,
         .usage = HardwareImage::Usage::SampledStorageImage, .linearFiltering = true, .mirroredRepeat = true});
-    HardwareImage point(HardwareImage::CreateInfo{
-        .width = 2u, .height = 1u, .format = HardwareImage::Format::RGBA32_FLOAT, .depth = 1u});
-    gpu << linear.copyFrom(image.pixel_ptr()) << point.copyFrom(image.pixel_ptr());
-    const Texture2D mirrored{linear};
-    const Texture3D wrapped{point};
+    HardwareImage volume(HardwareImage::CreateInfo{
+        .width = 2u, .height = 1u, .format = HardwareImage::Format::RG32_FLOAT, .depth = 1u});
+    gpu << linear.copyFrom(image.pixel_ptr()) << point.copyFrom(image.pixel_ptr())
+        << volume.copyFrom(image.pixel_ptr());
+    const Texture2D mirrored{linear}, wrapped{point};
+    const Texture3D wrapped3d{volume};
+    const auto red = make_float4(0.25f, 0.f, 0.f, 0.f);
+    const auto rgba = make_float4(0.25f, 0.5f, 0.75f, 0.125f);
+    HardwareImage one(1, 1, HardwareImage::Format::R32_FLOAT);
+    HardwareImage four(1, 1, HardwareImage::Format::RGBA32_FLOAT);
+    gpu << one.copyFrom(&red.x) << four.copyFrom(&rgba);
+    const Texture2D single{one}, color{four};
 
-    // The two texel centers are at u=0.25 and u=0.75. At 1.25, mirror
-    // selects the second texel and wrap selects the first.
-    HardwareBuffer results(4u, sizeof(float4), storage_buffer);
+    // Texel centers are at 0.25 and 0.75. A negative coordinate also
+    // distinguishes mirrored repeat from clamping to the nearest edge.
+    const auto first = make_float4(0.25f, 0.5f, 0.f, 0.f);
+    const auto second = make_float4(0.75f, 1.f, 0.f, 0.f);
+    const float4 expected[]{second, first, make_float4(0.375f, 0.625f, 0.f, 0.f), first,
+                            second, first, first, second, second, first, first,
+                            red, red, red, rgba, rgba, rgba};
+    float4 actual[std::size(expected)]{};
+    HardwareBuffer results(std::size(expected), sizeof(float4), storage_buffer);
     Buffer<float4> output{results};
     Kernel sample = [&] {
         output.write(0u, mirrored.sample(4, 1.25f, 0.5f).as_vec4());
-        output.write(1u, wrapped.sample(4, 1.25f, 0.5f, 0.5f).as_vec4());
+        output.write(1u, wrapped.sample(4, 1.25f, 0.5f).as_vec4());
         output.write(2u, mirrored.sample(4, 0.375f, 0.5f).as_vec4());
-        output.write(3u, wrapped.sample(4, 0.375f, 0.5f, 0.5f).as_vec4());
+        output.write(3u, wrapped.sample(4, 0.375f, 0.5f).as_vec4());
+        output.write(4u, mirrored.sample(4, -0.75f, 0.5f).as_vec4());
+        output.write(5u, wrapped.sample(4, -0.75f, 0.5f).as_vec4());
+        output.write(6u, wrapped.read<float4>(0u, 0u));
+        output.write(7u, mirrored.read_native<float4>(make_uint2(1u, 0u)));
+        output.write(8u, wrapped3d.read<float4>(1u, 0u, 0u));
+        output.write(9u, wrapped3d.sample(4, 1.25f, 0.5f, 0.5f).as_vec4());
+        output.write(10u, wrapped3d.sample(4, 0.375f, 0.5f, 0.5f).as_vec4());
+        output.write(11u, single.sample(4, 0.5f, 0.5f).as_vec4());
+        output.write(12u, single.read<float4>(0u, 0u));
+        output.write(13u, single.read_native<float4>(make_uint2(0u, 0u)));
+        output.write(14u, color.sample(4, 0.5f, 0.5f).as_vec4());
+        output.write(15u, color.read<float4>(0u, 0u));
+        output.write(16u, color.read_native<float4>(make_uint2(0u, 0u)));
     };
     auto shader = compile_kernel(sample, ComputePipeline<>::capabilities(), "test_host_image_sampler");
     const ComputePipeline<> pipeline{shader.variant().compute};
-    float4 actual[4]{};
     const auto args = shader.encode(1u);
     for (const auto &part : args.parts)
         gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
@@ -172,14 +201,13 @@ int test_host_image_sampler(HardwareExecutor &gpu) {
     gpu.commit().wait();
     if (!results.copyToData(actual))
         throw std::runtime_error("Texture test readback failed");
-    const float4 expected[]{pixels[1], pixels[0], make_float4(0.375f), pixels[0]};
     int failures = 0;
     if (linear.viewInfo().usage != HardwareImage::Usage::SampledStorageImage ||
         point.viewInfo().usage != HardwareImage::Usage::SampledImage) {
         std::cerr << "  FAIL [host_image_sampler] host image access was ignored" << std::endl;
         ++failures;
     }
-    for (uint i = 0; i < 4u; ++i) {
+    for (uint i = 0; i < std::size(expected); ++i) {
         if (!equal_float4(actual[i], expected[i])) {
             log_pixel_mismatch("host_image_sampler", i, 0u, actual[i], expected[i]);
             ++failures;

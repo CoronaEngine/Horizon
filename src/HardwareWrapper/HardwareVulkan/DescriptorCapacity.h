@@ -10,7 +10,7 @@ namespace horizon::detail {
 
 struct DescriptorCapacity
 {
-    static constexpr std::uint32_t preferred = 10000u;
+    static constexpr std::uint32_t preferred = 100000u; // Shared by 2D and 3D resources in each table.
     static constexpr std::uint32_t tableCount = 3u;
     static constexpr std::uint32_t poolHeadroom = 2u;
 
@@ -44,19 +44,21 @@ struct DescriptorCapacity
     const auto aggregateBudget = nonzeroMin({props.maxUpdateAfterBindDescriptorsInAllPools,
                                              props.maxPerStageUpdateAfterBindResources},
                                             DescriptorCapacity::preferred * scale) / scale;
-    const auto capacity = [=](std::uint64_t perStage, std::uint64_t perSet)
+    const auto capacity = [=](std::initializer_list<std::uint64_t> limits)
     {
-        return static_cast<std::uint32_t>(
-            nonzeroMin({perStage, perSet, aggregateBudget}, DescriptorCapacity::preferred));
+        return static_cast<std::uint32_t>(std::min(aggregateBudget, std::min(limits)));
     };
 
+    // A combined image sampler consumes one slot of both types.
     return {aggregateBudget,
-            {capacity(props.maxPerStageDescriptorUpdateAfterBindSampledImages,
-                      props.maxDescriptorSetUpdateAfterBindSampledImages),
-             capacity(props.maxPerStageDescriptorUpdateAfterBindStorageBuffers,
-                      props.maxDescriptorSetUpdateAfterBindStorageBuffers),
-             capacity(props.maxPerStageDescriptorUpdateAfterBindStorageImages,
-                      props.maxDescriptorSetUpdateAfterBindStorageImages)}};
+            {capacity({props.maxPerStageDescriptorUpdateAfterBindSampledImages,
+                       props.maxDescriptorSetUpdateAfterBindSampledImages,
+                       props.maxPerStageDescriptorUpdateAfterBindSamplers,
+                       props.maxDescriptorSetUpdateAfterBindSamplers}),
+             capacity({props.maxPerStageDescriptorUpdateAfterBindStorageBuffers,
+                       props.maxDescriptorSetUpdateAfterBindStorageBuffers}),
+             capacity({props.maxPerStageDescriptorUpdateAfterBindStorageImages,
+                       props.maxDescriptorSetUpdateAfterBindStorageImages})}};
 }
 
 } // namespace horizon::detail

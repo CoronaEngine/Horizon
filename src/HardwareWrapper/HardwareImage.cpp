@@ -92,7 +92,7 @@ ImageFormatInfo convertImageFormat(HardwareImage::Format format)
         return {VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 1.0f, true};
 
     default:
-        return {VK_FORMAT_R8G8B8A8_UNORM, 4, false};
+        return {VK_FORMAT_UNDEFINED, 0, false};
     }
 }
 
@@ -160,6 +160,30 @@ void releaseImage(ResourceManager::ImageHardwareWrap* image)
 }
 }
 
+bool HardwareImage::supportsFormat(Format format, Usage usage, bool linearFiltering)
+{
+    const auto [vkFormat, bytes, compressed] = convertImageFormat(format);
+    if (vkFormat == VK_FORMAT_UNDEFINED || usage < Usage::SampledImage || usage > Usage::SampledStorageImage)
+        return false;
+    const auto& device = getHardwareContext().getMainDevice()->deviceManager;
+    if (compressed) {
+        const auto& features = device.getFeaturesUtils().featuresChain.core();
+        const bool astc = format == Format::ASTC_4x4_UNORM || format == Format::ASTC_4x4_SRGB;
+        if (usage != Usage::SampledImage || !(astc ? features.textureCompressionASTC_LDR : features.textureCompressionBC))
+            return false;
+    }
+    VkFormatProperties props{};
+    vkGetPhysicalDeviceFormatProperties(device.getPhysicalDevice(), vkFormat, &props);
+    VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (linearFiltering) required |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if (usage == Usage::DepthImage) required |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    else if (!compressed) required |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if (usage == Usage::StorageImage || usage == Usage::SampledStorageImage)
+        required |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    return (props.optimalTilingFeatures & required) == required;
+}
+
 HardwareImage::HardwareImage(const CreateInfo& createInfo)
 {
     if (!createInfo.width || !createInfo.height)
@@ -170,6 +194,7 @@ HardwareImage::HardwareImage(const CreateInfo& createInfo)
     if (createInfo.cube && (createInfo.width != createInfo.height || createInfo.arrayLayers != 6))
         throw std::invalid_argument("A cubemap requires six square faces");
     const auto [vkFormat, pixelSize, isCompressed] = convertImageFormat(createInfo.format);
+    if (vkFormat == VK_FORMAT_UNDEFINED) throw std::invalid_argument("Unknown image format");
     auto usage = convertImageUsage(createInfo.usage, isCompressed);
     if (createInfo.depth) {
         if (createInfo.cube || createInfo.arrayLayers != 1 || createInfo.usage == Usage::DepthImage)

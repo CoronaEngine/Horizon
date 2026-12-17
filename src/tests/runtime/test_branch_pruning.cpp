@@ -193,7 +193,7 @@ int main() {
     // After all combinations, check that a bare return skips the final write.
     for (uint combination = 0u; combination <= 64u; ++combination) {
         host_early = combination == 64u;
-        if (host_early) gpu << HardwareBuffer(vector<uint>(count, 0u), storage).copyTo(output);
+        if (host_early) gpu << output.fill(0);
         host_boost = (combination & 1u) != 0u;
         host_nested = (combination & 2u) != 0u;
         host_extra = (combination & 4u) != 0u;

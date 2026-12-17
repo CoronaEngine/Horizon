@@ -57,6 +57,8 @@ class DeviceManager
         PFN_vkGetAccelerationStructureBuildSizesKHR buildSizes{};
         PFN_vkGetAccelerationStructureDeviceAddressKHR addressAS{};
         PFN_vkCmdBuildAccelerationStructuresKHR buildAS{};
+        PFN_vkCmdWriteAccelerationStructuresPropertiesKHR writeASProperties{};
+        PFN_vkCmdCopyAccelerationStructureKHR copyAS{};
         PFN_vkCreateRayTracingPipelinesKHR createRayPipelines{};
         PFN_vkGetRayTracingShaderGroupHandlesKHR rayGroupHandles{};
         PFN_vkCmdTraceRaysKHR traceRays{};

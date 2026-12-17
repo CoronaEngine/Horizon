@@ -156,15 +156,18 @@ public:
 
     explicit operator bool() const;
 
-    ExternalHandle exportBufferMemory();
+    // Win32 caller closes the handle. Optional metadata requires a dedicated allocation.
+    // Its queueFamilies view remains valid for the lifetime of the exporting device.
+    [[nodiscard]] ExternalHandle exportBufferMemory(VulkanImportInfo* info = nullptr);
 
     [[nodiscard]] HardwareExecutor::Descriptor storeReadDescriptor() const;
     [[nodiscard]] HardwareExecutor::Descriptor storeWriteDescriptor() const;
     [[nodiscard]] HardwareExecutor::Descriptor storeReadWriteDescriptor() const;
 
-    // 流式拷贝命令（用于 HardwareExecutor << ）
+    // Byte ranges. Omitting size uses the remaining source bytes. An explicit zero does nothing.
+    [[nodiscard]] HardwareExecutor::Command fill(uint8_t value, uint64_t offset = 0, uint64_t size = UINT64_MAX) const;
     [[nodiscard]] HardwareExecutor::Command copyTo(const HardwareBuffer& dst, uint64_t srcOffset = 0,
-                                                   uint64_t dstOffset = 0, uint64_t size = 0) const;
+                                                   uint64_t dstOffset = 0, uint64_t size = UINT64_MAX) const;
     [[nodiscard]] HardwareExecutor::Command copyTo(const HardwareImage& dst, uint64_t bufferOffset = 0,
                                                    uint32_t imageLayer = 0, uint32_t imageMip = 0) const;
 
@@ -235,6 +238,9 @@ public:
         bool mirroredRepeat{}; // Mirror U/V/W at texture boundaries, including filtered edge taps.
     };
 
+    // Checks 2D format support including transfers, attachments and optional linear sampling.
+    [[nodiscard]] static bool supportsFormat(Format format, Usage usage = Usage::SampledImage, bool linearFiltering = false);
+
     HardwareImage() = default;
     HardwareImage(uint32_t width, uint32_t height, Format format, Usage usage = Usage::SampledImage, int arrayLayers = 1);
     HardwareImage(const CreateInfo& createInfo);
@@ -256,7 +262,7 @@ public:
     /// Default is (0, 0, 0, 1).  For transparent render targets, use (0, 0, 0, 0).
     void setClearColor(float r, float g, float b, float a);
 
-    // 流式拷贝命令（用于 HardwareExecutor << ）
+    // Bitwise copy between identical formats or uncompressed color formats of equal pixel size.
     [[nodiscard]] HardwareExecutor::Command copyTo(const HardwareImage& dst, uint32_t srcLayer = 0,
                                                    uint32_t dstLayer = 0, uint32_t srcMip = 0, uint32_t dstMip = 0) const;
     [[nodiscard]] HardwareExecutor::Command copyTo(const HardwareBuffer& dst, uint32_t imageLayer = 0,
@@ -340,6 +346,9 @@ public:
         bool accelerationStructure{}, rayQuery{}, rayTracingPipeline{};
         uint32_t maxRayDispatchInvocationCount{};
         ktm::uvec3 maxRayDimensions{};
+        bool accelerationStructureCompaction{};
+        uint64_t deviceLocalMemoryBytes{}; // Sum of device-local heaps, including shared memory on UMA.
+        std::array<uint32_t, RuntimeShaderLayout::tableCount> bindlessCapacity{}; // Indexed by the set constants.
 
         // Same validation as RayTracePipeline::dispatch. A zero axis skips the dispatch.
         void validateRayDispatch(ktm::uvec3 dimensions) const;
@@ -529,14 +538,17 @@ struct RayTracePipeline
             // Byte offsets to the first float3 position and to the first triangle index.
             uint64_t vertexOffset{}, indexOffset{};
             uint32_t vertexStride{}, vertexCount{}, indexCount{}, indexBytes{4};
-            bool preferFastBuild{}, opaque{true}, noDuplicateAnyHit{};
+            bool preferFastBuild{}, opaque{true}, noDuplicateAnyHit{}, allowCompaction{};
+            uint32_t triangleStride{}; // Bytes between index triples, zero for tightly packed indices.
         };
         // Replace this handle and capture inputs for a triangle BLAS or an instance TLAS.
         [[nodiscard]] HardwareExecutor::Command build(const HardwareBuffer& vertices, const HardwareBuffer& indices,
                                                       uint32_t positionOffset = 0);
-        [[nodiscard]] HardwareExecutor::Command build(std::span<const Instance> instances);
-        [[nodiscard]] HardwareExecutor::Command build(std::span<const Instance> instances, bool allowUpdate,
-                                                      bool preferFastBuild = false);
+        [[nodiscard]] HardwareExecutor::Command build(std::span<const Instance> instances, bool allowUpdate = false,
+                                                      bool preferFastBuild = false, bool allowCompaction = false);
+        // Static builds with allowCompaction are single-use. After commit().wait(), queue a smaller copy.
+        // Existing handles and TLAS references keep the original. Zero savings returns a no-op.
+        [[nodiscard]] HardwareExecutor::Command compact(uint64_t* savedBytes = nullptr);
         // Refit from a retained, update-enabled TLAS into a new allocation.
         [[nodiscard]] HardwareExecutor::Command update(std::span<const Instance> instances, const AccelerationStructure& source);
         [[nodiscard]] HardwareExecutor::Command build(const HardwareBuffer& vertices, const HardwareBuffer& indices,
@@ -549,7 +561,7 @@ struct RayTracePipeline
         friend class HardwareExecutor::Command;
         friend struct BindingSnapshot;
         HardwareExecutor::Command buildInstances(std::span<const Instance> instances, bool allowUpdate,
-                                                bool preferFastBuild, const AccelerationStructure* source);
+                                                bool preferFastBuild, bool allowCompaction, const AccelerationStructure* source);
         struct Impl;
         std::shared_ptr<Impl> impl_;
     };
@@ -557,7 +569,7 @@ struct RayTracePipeline
     struct Instance {
         AccelerationStructure geometry;
         ktm::fmat4x4 transform = ktm::fmat4x4::from_eye();
-        uint32_t id = 0;
+        uint32_t id = UINT32_MAX; // Default to the instance's position in the input span.
         uint8_t mask = 0xff;
         bool disableFaceCulling{};
     };

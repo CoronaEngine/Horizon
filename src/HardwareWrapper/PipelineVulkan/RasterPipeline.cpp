@@ -538,18 +538,16 @@ HardwareExecutor::Command::Impl::Draw::Draw(
         throw std::invalid_argument("Invalid depth extent or clear depth");
     if (push.size() != shader.pushBytes || uniforms.size() != shader.uniformBytes)
         throw std::invalid_argument("Raster parameter size differs from the runtime shader layout");
-    if (info.indexCount) {
-        const auto indexBytes = (uint64_t(info.firstIndex) + info.indexCount) * (info.index32 ? 4u : 2u);
-        if (!info.indices || !(ResourceManager::get(info.indices)->bufferUsage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) ||
-            indexBytes > info.indices.getElementSize() * info.indices.getElementCount())
-            throw std::invalid_argument("Invalid indexed draw range or index buffer usage");
-        if (!shader.vertexAttributes.empty() && (!info.vertices ||
-            !(ResourceManager::get(info.vertices)->bufferUsage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
-            info.vertices.getElementCount() * info.vertices.getElementSize() < shader.vertexStride))
-            throw std::invalid_argument("Indexed draw requires a valid vertex stream");
-    }
+    const auto indexBytes = (uint64_t(info.firstIndex) + info.indexCount) * (info.index32 ? 4u : 2u);
+    if (!info.indices || !(ResourceManager::get(info.indices)->bufferUsage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) ||
+        indexBytes > info.indices.getElementSize() * info.indices.getElementCount())
+        throw std::invalid_argument("Invalid indexed draw range or index buffer usage");
+    if (!shader.vertexAttributes.empty() && (!info.vertices ||
+        !(ResourceManager::get(info.vertices)->bufferUsage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
+        info.vertices.getElementCount() * info.vertices.getElementSize() < shader.vertexStride))
+        throw std::invalid_argument("Indexed draw requires a valid vertex stream");
     indexed = info;
-    drawCount = info.indexCount ? 1u : 0u;
+    drawCount = 1u;
     std::ranges::copy(info.clearColor, clearValues.front().color.float32);
     if (info.depth) clearValues.back().depthStencil.depth = info.clearDepth;
     meshPushConstants = copyParameterBytes(reinterpret_cast<const uint8_t*>(push.data()), push.size());
@@ -741,7 +739,7 @@ void HardwareExecutor::Command::Impl::Draw::resolveResourceUses(ResourceAccessLi
 {
     constexpr auto shaderStages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     if (bindings) bindings->resolveResourceUses(result);
-    if (indexed && indexed->indexCount) {
+    if (indexed) {
         if (!pipeline->runtime->vertexAttributes.empty())
             result.buffer(*ResourceManager::get(indexed->vertices), VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT,
                           VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
@@ -817,7 +815,7 @@ void HardwareExecutor::Command::Impl::Draw::commitCommand(HardwareExecutorVulkan
         vkCmdPushConstants(commandBuffer, pipelineLayout, stages, 0,
                            static_cast<uint32_t>(meshPushConstants.size()), meshPushConstants.data());
     }
-    if (indexed && indexed->indexCount) {
+    if (indexed) {
         VkRect2D clip{{0, 0}, info.renderArea.extent};
         vkCmdSetScissor(commandBuffer, 0, 1, &clip);
         if (!pipeline->runtime->vertexAttributes.empty()) {
@@ -902,6 +900,7 @@ HardwareExecutor::Command RasterPipeline<VS, FS>::drawIndexed(
 {
     const auto& backend = Impl::checked(impl_).backend;
     if (!backend->usesVertexInputs()) throw std::logic_error("drawIndexed() requires runtime raster shaders");
+    if (!info.indexCount) return HardwareExecutor::Command(nullptr);
     return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::Draw>(
         backend, info, push, bindings, uniform, arguments, argumentAddressOffset, pointers));
 }

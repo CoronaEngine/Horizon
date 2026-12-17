@@ -34,9 +34,12 @@ CopyBufferCommand::CopyBufferCommand(ResourceManager::BufferHardwareWrap &src, R
     const auto dstSize = uint64_t(dst.elementCount) * dst.elementSize;
     if (srcOffset > srcSize || dstOffset > dstSize)
         throw std::out_of_range("Buffer copy offset exceeds the buffer size");
-    if (this->size == 0) this->size = srcSize - srcOffset;
-    if (this->size == 0 || this->size > srcSize - srcOffset || this->size > dstSize - dstOffset)
+    if (this->size == VK_WHOLE_SIZE) this->size = srcSize - srcOffset;
+    if (!this->size) return;
+    if (this->size > srcSize - srcOffset || this->size > dstSize - dstOffset)
         throw std::out_of_range("Buffer copy range exceeds the buffer size");
+    if (!(src.bufferUsage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) || !(dst.bufferUsage & VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+        throw std::invalid_argument("Buffer copy requires transfer source and destination usage");
     if (src.bufferHandle == dst.bufferHandle &&
         srcOffset < dstOffset + this->size && dstOffset < srcOffset + this->size)
         throw std::invalid_argument("Overlapping buffer copy ranges are not supported");
@@ -74,6 +77,24 @@ CopyImageCommand::CopyImageCommand(ResourceManager::ImageHardwareWrap &srcImg,
       srcMip(srcMipValue),
       dstMip(dstMipValue)
 {
+    if (srcLayer >= srcImage.arrayLayers || dstLayer >= dstImage.arrayLayers ||
+        srcMip >= srcImage.mipLevels || dstMip >= dstImage.mipLevels)
+        throw std::out_of_range("Image copy subresource is out of range");
+    if (srcImage.imageHandle == dstImage.imageHandle &&
+        srcImage.baseArrayLayer + srcLayer == dstImage.baseArrayLayer + dstLayer &&
+        srcImage.baseMipLevel + srcMip == dstImage.baseMipLevel + dstMip)
+        throw std::invalid_argument("Image copy subresources overlap");
+    // Cross-format copies preserve the bits of each uncompressed color texel.
+    if (srcImage.imageFormat != dstImage.imageFormat &&
+        (srcImage.compressed || dstImage.compressed || srcImage.pixelSize != dstImage.pixelSize ||
+         srcImage.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || dstImage.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT))
+        throw std::invalid_argument("Image copy formats are not compatible");
+    if (srcImage.compressed) {
+        const auto src = srcImage.extent(srcMip), dst = dstImage.extent(dstMip);
+        if ((src.width != dst.width && std::min(src.width, dst.width) % 4) ||
+            (src.height != dst.height && std::min(src.height, dst.height) % 4))
+            throw std::invalid_argument("Compressed image copy would cut a block");
+    }
 }
 
 CommandRecordVulkan::ExecutorType CopyImageCommand::getExecutorType()
@@ -81,17 +102,8 @@ CommandRecordVulkan::ExecutorType CopyImageCommand::getExecutorType()
     return CommandRecordVulkan::ExecutorType::Transfer;
 }
 
-bool CopyImageCommand::valid() const
-{
-    return srcImage.imageFormat == dstImage.imageFormat &&
-           srcLayer < srcImage.arrayLayers && dstLayer < dstImage.arrayLayers &&
-           srcMip < srcImage.mipLevels && dstMip < dstImage.mipLevels;
-}
-
 void CopyImageCommand::commitCommand(HardwareExecutorVulkan &hardwareExecutor)
 {
-    if (!valid()) return;
-
     VkImageCopy region{};
     region.srcSubresource = {srcImage.aspectMask, srcImage.baseMipLevel + srcMip, srcImage.baseArrayLayer + srcLayer, 1};
     region.dstSubresource = {dstImage.aspectMask, dstImage.baseMipLevel + dstMip, dstImage.baseArrayLayer + dstLayer, 1};
@@ -127,8 +139,6 @@ void CopyImageCommand::commitCommand(HardwareExecutorVulkan &hardwareExecutor)
 
 void CopyImageCommand::resolveResourceUses(ResourceAccessList& result)
 {
-    if (!valid()) return;
-
     result.image(srcImage, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, {srcImage.aspectMask, srcImage.baseMipLevel + srcMip, 1, srcImage.baseArrayLayer + srcLayer, 1});
     result.image(dstImage, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -153,6 +163,8 @@ CopyBufferToImageCommand::CopyBufferToImageCommand(ResourceManager::BufferHardwa
     : srcBuffer(srcBuf), dstImage(dstImg), mipLevel(mip), imageLayer(layer),
       layerCount(layers ? layers : dstImg.arrayLayers), bufferOffset(offset)
 {
+    if (!(srcBuffer.bufferUsage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT))
+        throw std::invalid_argument("Buffer must support transfer source usage");
     validateBufferImageRegion(srcBuffer, dstImage, mipLevel, imageLayer, layerCount, bufferOffset);
 }
 
@@ -197,6 +209,8 @@ CopyImageToBufferCommand::CopyImageToBufferCommand(ResourceManager::ImageHardwar
     : srcImage(srcImg), dstBuffer(dstBuf), mipLevel(mip), imageLayer(layer),
       layerCount(layers ? layers : srcImg.arrayLayers), bufferOffset(offset)
 {
+    if (!(dstBuffer.bufferUsage & VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+        throw std::invalid_argument("Buffer must support transfer destination usage");
     validateBufferImageRegion(dstBuffer, srcImage, mipLevel, imageLayer, layerCount, bufferOffset);
 }
 

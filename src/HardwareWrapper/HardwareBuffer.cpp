@@ -193,11 +193,11 @@ uint64_t HardwareBuffer::getElementSize() const
     return requireBuffer(impl_).elementSize;
 }
 
-HardwareBuffer::ExternalHandle HardwareBuffer::exportBufferMemory()
+HardwareBuffer::ExternalHandle HardwareBuffer::exportBufferMemory(VulkanImportInfo* info)
 {
     ExternalHandle winHandle{};
     auto& buffer = requireBuffer(impl_);
-    ResourceManager::ExternalMemoryHandle memory_handle = buffer.resourceManager->exportBufferMemory(buffer);
+    ResourceManager::ExternalMemoryHandle memory_handle = buffer.resourceManager->exportBufferMemory(buffer, info);
 #if _WIN32 || _WIN64
     winHandle.handle = memory_handle.handle;
 #else

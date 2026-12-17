@@ -2,6 +2,7 @@
 #include "dsl/dsl.h"
 #include "dsl/compiler/compute.h"
 #include <Horizon.h>
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 
@@ -100,19 +101,25 @@ void test_command_order_and_byte_fill() {
     vector<uchar> host(17u, 0x11u);
     HardwareExecutor gpu;
     gpu << bytes.createDeviceLocal(storage, host.data(), host.size(), sizeof(uchar))
-        << HardwareBuffer(vector<uchar>(13u, 0xabu), storage).copyTo(bytes, 0u, 0u, 13u)
+        << bytes.fill(0xabu, 0u, 13u)
         << bytes.copyTo(readback);
     gpu.commit().wait();
     require(readback.copyToData(host), "failed to read readback");
     for (uint i = 0; i < 17u; ++i)
         require(host[i] == (i < 13u ? 0xabu : 0x11u), "byte fill corrupted its tail");
-    gpu << HardwareBuffer(vector<uchar>(5u, 0x5cu), storage).copyTo(bytes, 0u, 3u, 5u)
-        << bytes.copyTo(readback);
+    gpu << bytes.fill(0x5cu, 3u, 6u) << bytes.fill(0x9au, 15u)
+        << bytes.fill(0u, 0u, 0u) << readback.copyTo(bytes, 0u, 0u, 0u)
+        << bytes.copyTo(readback, 0u, 0u, 3u) << bytes.copyTo(readback, 3u, 3u)
+        << bytes.copyTo(readback, 17u);
     gpu.commit().wait();
-    require(readback.copyToData(host), "failed to read readback");
-    for (uint i = 0; i < 17u; ++i)
-        require(host[i] == (i >= 3u && i < 8u ? 0x5cu : i < 13u ? 0xabu : 0x11u),
-                "byte fill ignored its view offset");
+    auto expected = host;
+    std::fill_n(expected.begin() + 3, 6, 0x5cu);
+    std::fill(expected.begin() + 15, expected.end(), 0x9au);
+    require(readback.copyToData(host) && host == expected, "byte fill or copy ignored its range");
+    try {
+        gpu << bytes.fill(0u, 16u, 2u);
+        require(false, "out-of-range byte fill was accepted");
+    } catch (const std::out_of_range &) {}
 
     auto output = HardwareBuffer::deviceLocal(1u, sizeof(uint), storage);
     Kernel kernel = [](BufferVar<uint> out, Uint value) { out.write(0u, value); };
@@ -400,7 +407,7 @@ void test_narrow_indirect_tail() {
     const auto point = make_float3(2.f, 3.f, 4.f);
     array<float4, 2> result{};
     HardwareExecutor gpu;
-    gpu << HardwareBuffer(vector<uchar>(sizeof(result), 0xcdu), storage).copyTo(output);
+    gpu << output.fill(0xcdu);
     for (bool flag : {false, true}) {
         const auto args = shader.encode(1u, output, matrix, point, flag);
         for (const auto &part : args.parts)
@@ -556,7 +563,7 @@ void test_texture_transfer_order(HardwareImage::CreateInfo info) {
     // The first transfer must finish reading source_a before the byte fill.
     // No readback or host callback separates these GPU transfer commands.
     gpu << source_a.copyTo(first);
-    gpu << HardwareBuffer(overwritten, storage).copyTo(source_a);
+    gpu << source_a.fill(0x5au);
     gpu << source_a.copyTo(second);
     gpu << first.copyTo(first_readback) << second.copyTo(second_readback);
     gpu.commit().wait();
@@ -573,6 +580,23 @@ void test_texture_transfer_order(HardwareImage::CreateInfo info) {
     require(second_readback.copyToData(second_host), "failed to read second_readback");
     require_pixels(first_host, b, "texture upload after an image copy lost its result");
     require_pixels(second_host, a, "image copy was overtaken by a source-image overwrite");
+
+    info.format = HardwareImage::Format::RGBA32_FLOAT;
+    HardwareImage floats(info);
+    gpu << first.copyTo(floats) << floats.copyTo(second_readback);
+    gpu.commit().wait();
+    require(second_readback.copyToData(second_host), "failed to read cross-format copy");
+    require_pixels(second_host, b, "cross-format image copy changed the underlying bits");
+
+    HardwareImage narrow(1, 1, HardwareImage::Format::R32_UINT);
+    try {
+        gpu << first.copyTo(narrow);
+        require(false, "image copy accepted incompatible texel sizes");
+    } catch (const std::invalid_argument &) {}
+    try {
+        gpu << first.copyTo(second, 0, 0, 1);
+        require(false, "image copy accepted an invalid source mip");
+    } catch (const std::out_of_range &) {}
 }
 
 void test_nonuniform_bindless_textures() {

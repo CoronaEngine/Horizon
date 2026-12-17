@@ -53,7 +53,7 @@ int main() {
         // Each branch writes target() directly; position()/target() become an
         // inout OcarinaVertexOutput/OcarinaFragmentOutput branch parameter.
         $if(host_red) {
-            target() = make_float4(1.f, uv.y * 0.25f, 0.05f, 1.f);
+            target() = make_float4(1.f, uv.y * 0.25f, 0.f, 0.5f);
         }
         $else {
             target() = make_float4(uv.x * 0.25f, 0.05f, 1.f, 1.f);
@@ -103,11 +103,25 @@ int main() {
             check(pixel[0] < 8u && pixel[1] < 8u && pixel[2] < 8u,
                   "vertex true branch should move the triangle offscreen");
         else if (branch.red)
-            check(pixel[0] > 200u && pixel[2] < 64u, "fragment true branch should render red");
+            check(pixel[0] > 245u && pixel[2] < 64u && pixel[3] >= 127u && pixel[3] <= 128u,
+                  "explicit opaque blending should preserve red and its alpha");
         else
             check(pixel[2] > 200u && pixel[0] < 64u, "fragment false branch should render blue");
     }
     check(pipelines.size() == 3u, "revisited host conditions must reuse the linked shader");
+
+    // The default pipeline blends the same half-alpha red over blue.
+    Pipeline blended(code.variant());
+    auto background = triangle;
+    background.clearColor = {0.f, 0.f, 1.f, 1.f};
+    auto empty = triangle;
+    empty.indexCount = 0u;
+    gpu << blended.drawIndexed(background) << blended.drawIndexed(empty) << color.copyTo(readback);
+    gpu.commit().wait();
+    check(readback.copyToData(pixels), "render target readback failed");
+    const auto *mixed = center();
+    check(mixed[0] >= 127u && mixed[0] <= 128u && mixed[2] >= 127u && mixed[2] <= 128u &&
+          mixed[3] == 255u, "default alpha blending must survive a zero-index draw with clear enabled");
 
     // Exercise two resource kinds whose host Type::size() is zero. The fragment
     // must see both the direct byte buffer and the bindless table.

@@ -1079,6 +1079,79 @@ void test_present_retry()
            "retry presents again and submits the suffix without repeating the prefix");
 }
 
+void test_resource_capabilities()
+{
+    using Format = HardwareImage::Format;
+    using Usage = HardwareImage::Usage;
+    const auto caps = ComputePipeline<>::capabilities();
+    const auto capacity = caps.bindlessCapacity[RuntimeShaderLayout::sampledImageSet];
+    auto& manager = getHardwareContext().getMainDevice()->resourceManager;
+    for (uint32_t i = 0; i < RuntimeShaderLayout::tableCount; ++i)
+        expect(caps.bindlessCapacity[i] && caps.bindlessCapacity[i] == manager.bindlessDescriptors[i].capacity,
+               "reported capacity must match each allocated table");
+
+    // Keep more than the former 10k limit live without allocating 10k separate images.
+    const auto count = std::min(capacity, 10001u);
+    std::vector<HardwareImage> views;
+    std::vector<bool> seen(capacity);
+    for (uint32_t i = 0; i < count;) {
+        HardwareImage array(1, 1, Format::RGBA8_UNORM, Usage::SampledImage, 256);
+        for (uint32_t layer = 0; layer < 256 && i < count; ++layer, ++i) {
+            auto& view = views.emplace_back(array[layer]);
+            const auto index = manager.storeSampledDescriptor(*ResourceManager::get(view));
+            expect(uint32_t(index) < capacity && !seen[index], "sampled descriptors must occupy distinct in-range slots");
+            seen[index] = true;
+        }
+    }
+    expect(caps.deviceLocalMemoryBytes &&
+           ComputePipeline<>::capabilities().deviceLocalMemoryBytes == caps.deviceLocalMemoryBytes,
+           "creating images must not change the device-local heap total");
+    expect(HardwareImage::supportsFormat(Format::RGBA8_UNORM, Usage::SampledImage, true) &&
+           !HardwareImage::supportsFormat(Format::RGBA8_UINT, Usage::SampledImage, true) &&
+           !HardwareImage::supportsFormat(Format::BC7_UNORM, Usage::StorageImage),
+           "format support must distinguish linear sampling and storage");
+    std::cout << "Device-local bytes " << caps.deviceLocalMemoryBytes << ", sampled views " << views.size() << '\n';
+    for (const auto format : {Format::BC7_UNORM, Format::BC7_SRGB}) {
+        if (!HardwareImage::supportsFormat(format, Usage::SampledImage, true)) continue;
+        HardwareImage image(HardwareImage::CreateInfo{4, 4, format, Usage::SampledImage, 1, 1, false, true});
+        std::array<uint32_t, 4> block{0x40, 42, 8, 15}, actual{};
+        HardwareBuffer output(actual, HardwareBuffer::Usage::StorageBuffer);
+        HardwareExecutor gpu;
+        (gpu << image.copyFrom(block.data()) << image.copyTo(output)).commit().wait();
+        expect(output.copyToData(actual) && block == actual, "BC7 block round trip");
+    }
+}
+
+#ifdef _WIN32
+void test_external_buffer()
+{
+    const std::array<uint8_t, 7> input{1, 7, 9, 3, 0, 2, 8};
+    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+    if (!ResourceManager::get(source)->exportBufferBytes) {
+        std::cout << "Dedicated external memory unavailable on this device\n";
+        return;
+    }
+    HardwareBuffer::VulkanImportInfo info;
+    const auto handle = source.exportBufferMemory(&info);
+    std::unique_ptr<void, decltype(&CloseHandle)> owner(handle.handle, &CloseHandle);
+    expect(info.bufferBytes == 8 && info.allocationBytes >= info.bufferBytes,
+           "export must distinguish the padded buffer from the backing allocation");
+    auto wrong = info;
+    wrong.driverUUID[0] ^= 1;
+    expect(throws<std::invalid_argument>([&] { HardwareBuffer invalid(handle, input.size(), 1, wrong); }),
+           "import must reject mismatched external driver metadata");
+    HardwareBuffer imported(handle, input.size(), 1, info);
+    owner.reset();
+    std::array<uint8_t, 7> actual{};
+    HardwareBuffer output(actual, HardwareBuffer::Usage::StorageBuffer);
+    HardwareExecutor gpu;
+    (gpu << source.releaseToExternal()).commit().wait();
+    (gpu << imported.acquireFromExternal() << imported.copyTo(output) << imported.releaseToExternal()).commit().wait();
+    (gpu << source.acquireFromExternal()).commit().wait();
+    expect(output.copyToData(actual) && actual == input, "export/import must preserve the original bytes");
+}
+#endif
+
 void test_gpu()
 {
     std::cerr << "GPU: initializing buffers\n";
@@ -1390,6 +1463,10 @@ int main(int argc, char** argv)
                 std::cout << "Mesh pipeline GPU checks passed\n";
                 return 0;
             }
+            test_resource_capabilities();
+#ifdef _WIN32
+            test_external_buffer();
+#endif
             test_gpu();
             test_present_retry();
             test_indirect_draws(false);

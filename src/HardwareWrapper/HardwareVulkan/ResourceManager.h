@@ -79,7 +79,8 @@ struct ResourceManager
     void destroyBuffer(BufferHardwareWrap &buffer);
 
     // External memory operations
-    [[nodiscard]] ExternalMemoryHandle exportBufferMemory(BufferHardwareWrap &sourceBuffer);
+    [[nodiscard]] ExternalMemoryHandle exportBufferMemory(
+        BufferHardwareWrap& sourceBuffer, HardwareBuffer::VulkanImportInfo* info = nullptr);
     [[nodiscard]] BufferHardwareWrap importBufferMemory(const ExternalMemoryHandle &memHandle,
                                                         uint32_t elementCount,
                                                         uint32_t elementSize,
@@ -116,6 +117,7 @@ struct ResourceManager
     [[nodiscard]] VkShaderModule createShaderModule(const std::vector<unsigned int> &code);
 
 
+    [[nodiscard]] uint64_t deviceLocalMemoryBytes() const { return deviceMemorySize; }
     BindlessDescriptorSet bindlessDescriptors[RuntimeShaderLayout::tableCount];
     
   private:
@@ -182,6 +184,8 @@ struct ResourceManager
     DeviceManager *device{nullptr};
 
     // 缓存的物理设备属性，避免重复查询
+    std::vector<uint32_t> queueFamilies;
+    VkPhysicalDeviceIDProperties deviceIds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties cachedDeviceProperties{};
     VkPhysicalDeviceDescriptorIndexingProperties cachedIndexingProperties{};
 };
@@ -197,6 +201,7 @@ struct HardwareBuffer::Impl
 
     VmaAllocation bufferAlloc{VK_NULL_HANDLE};
     VmaAllocationInfo bufferAllocInfo{};
+    VkDeviceSize exportBufferBytes{}; // Nonzero only for exportable, dedicated allocations.
     bool hostImportedManualBind{false};
     std::optional<VkSharingMode> externalSharing;
 

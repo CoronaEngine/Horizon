@@ -187,6 +187,8 @@ void HardwareContext::prepareFeaturesChain()
         features.multiDrawIndirect = VK_TRUE;
         features.drawIndirectFirstInstance = VK_TRUE;
         features.samplerAnisotropy = VK_TRUE;
+        features.textureCompressionBC = VK_TRUE;
+        features.textureCompressionASTC_LDR = VK_TRUE;
         features.shaderInt16 = VK_TRUE;
         // DeviceManager intersects these requests with the selected GPU's features.
         features.shaderInt64 = VK_TRUE;
@@ -234,6 +236,7 @@ void HardwareContext::prepareFeaturesChain()
         features12.descriptorBindingVariableDescriptorCount = VK_TRUE;
         features12.descriptorIndexing = VK_TRUE;
         features12.timelineSemaphore = VK_TRUE;
+        features12.hostQueryReset = VK_TRUE;
 
         VkPhysicalDeviceVulkan13Features features13{};
         features13.shaderDemoteToHelperInvocation = VK_TRUE;

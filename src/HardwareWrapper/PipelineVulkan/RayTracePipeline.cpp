@@ -1,6 +1,7 @@
 #include "PipelineSnapshot.h"
 
 #include <array>
+#include <atomic>
 #include <cstring>
 
 namespace {
@@ -46,6 +47,19 @@ VkDeviceSize alignUp(VkDeviceSize value, VkDeviceSize alignment)
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
+void buildBarrier(VkCommandBuffer cb, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkAccessFlags2 dstAccess)
+{
+    VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = srcStage;
+    barrier.srcAccessMask = srcAccess;
+    barrier.dstStageMask = buildStage;
+    barrier.dstAccessMask = dstAccess;
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.memoryBarrierCount = 1;
+    dependency.pMemoryBarriers = &barrier;
+    vkCmdPipelineBarrier2(cb, &dependency);
+}
+
 // Private GPU allocations have the same access tracking and release path as ordinary buffers.
 struct RayBuffer {
     Buffer value{};
@@ -66,6 +80,7 @@ struct RayBuffer {
 template<class... Stages>
 struct RayTracePipeline<Stages...>::AccelerationStructure::Impl {
     VkAccelerationStructureKHR handle{};
+    VkQueryPool compactedSize{};
     VkDeviceAddress address{};
     VkAccelerationStructureTypeKHR type{};
     bool updateAllowed{};
@@ -74,9 +89,26 @@ struct RayTracePipeline<Stages...>::AccelerationStructure::Impl {
     RayBuffer storage;
     std::vector<AccelerationStructure> geometries;
 
+    void allocate(VkAccelerationStructureTypeKHR kind, VkDeviceSize bytes)
+    {
+        type = kind;
+        storage.allocate(bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+        auto& device = *storage.value.device;
+        const auto& caps = device.getFeaturesUtils();
+        VkAccelerationStructureCreateInfoKHR create{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        create.buffer = storage.value.bufferHandle;
+        create.size = bytes;
+        create.type = type;
+        coronaHardwareCheck(caps.createAS(device.getLogicalDevice(), &create, nullptr, &handle));
+        VkAccelerationStructureDeviceAddressInfoKHR location{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+        location.accelerationStructure = handle;
+        address = caps.addressAS(device.getLogicalDevice(), &location);
+    }
+
     ~Impl() {
         if (handle) {
             auto& device = *storage.value.device;
+            if (compactedSize) vkDestroyQueryPool(device.getLogicalDevice(), compactedSize, nullptr);
             device.getFeaturesUtils().destroyAS(device.getLogicalDevice(), handle, nullptr);
         }
     }
@@ -111,41 +143,53 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
     std::shared_ptr<Ray::AccelerationStructure::Impl> target = std::make_shared<Ray::AccelerationStructure::Impl>();
     HardwareBuffer vertices, indices;
     Ray::AccelerationStructure source;
-    RayBuffer instances, scratch;
+    RayBuffer input, scratch;
+    VkDeviceSize indexOffset{};
+    uint32_t triangleStride{};
+    bool compactCopy{};
+    std::atomic_bool queued{};
     VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
     VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     VkAccelerationStructureBuildRangeInfoKHR range{};
 
-    Entry queueEntry(std::shared_ptr<HardwareExecutor::Command::Impl> owner) override { return RecordedCommand(*this, std::move(owner)); }
+    Entry queueEntry(std::shared_ptr<HardwareExecutor::Command::Impl> owner) override
+    {
+        // Rebuilding the source could invalidate the size used by a queued compact copy.
+        if (target->compactedSize && queued.exchange(true, std::memory_order_relaxed))
+            throw std::logic_error("A build with compaction enabled can only be queued once");
+        return RecordedCommand(*this, std::move(owner));
+    }
     ExecutorType getExecutorType() override { return ExecutorType::Compute; }
 
-    void allocate(VkAccelerationStructureTypeKHR type, uint32_t count)
+    void allocate(VkAccelerationStructureTypeKHR type, uint32_t count, bool allowCompaction)
     {
         const auto& caps = accelerationDevice();
         const auto device = getHardwareContext().getMainDevice()->deviceManager.getLogicalDevice();
-        target->type = type;
+        if (allowCompaction && !ComputePipeline<>::capabilities().accelerationStructureCompaction)
+            throw std::runtime_error("Device does not support acceleration structure compaction");
         range.primitiveCount = count;
         info.type = type;
         info.flags = target->preferFastBuild
             ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
             : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
         if (target->updateAllowed) info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+        if (allowCompaction) info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
         info.mode = source.impl_ ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         if (source.impl_) info.srcAccelerationStructure = source.impl_->handle;
         info.geometryCount = 1;
         info.pGeometries = &geometry;
         VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         caps.buildSizes(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &count, &sizes);
-        target->storage.allocate(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
-        VkAccelerationStructureCreateInfoKHR create{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-        create.buffer = target->storage.value.bufferHandle;
-        create.size = sizes.accelerationStructureSize;
-        create.type = type;
-        coronaHardwareCheck(caps.createAS(device, &create, nullptr, &target->handle));
+        target->allocate(type, sizes.accelerationStructureSize);
         info.dstAccelerationStructure = target->handle;
-        VkAccelerationStructureDeviceAddressInfoKHR location{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
-        location.accelerationStructure = target->handle;
-        target->address = caps.addressAS(device, &location);
+        if (allowCompaction) {
+            VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            query.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+            query.queryCount = 1;
+            coronaHardwareCheck(vkCreateQueryPool(device, &query, nullptr, &target->compactedSize));
+            // An unsubmitted or failed build must leave the query unavailable.
+            vkResetQueryPool(device, target->compactedSize, 0, 1);
+        }
         const auto scratchBytes = source.impl_ ? sizes.updateScratchSize : sizes.buildScratchSize;
         if (scratchBytes) {
             const auto alignment = caps.accelerationStructureProperties.minAccelerationStructureScratchOffsetAlignment;
@@ -161,17 +205,51 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
         if (scratch.value.bufferHandle) uses.buffer(scratch.value, buildStage, asRead | asWrite);
         if (vertices) {
             uses.buffer(*ResourceManager::get(vertices), buildStage, VK_ACCESS_2_SHADER_READ_BIT);
-            uses.buffer(*ResourceManager::get(indices), buildStage, VK_ACCESS_2_SHADER_READ_BIT);
+            if (triangleStride) {
+                uses.buffer(*ResourceManager::get(indices), VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                uses.buffer(input.value, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            } else uses.buffer(*ResourceManager::get(indices), buildStage, VK_ACCESS_2_SHADER_READ_BIT);
         } else {
-            if (instances.value.bufferHandle) uses.buffer(instances.value, buildStage, VK_ACCESS_2_SHADER_READ_BIT);
             for (const auto& child : target->geometries) uses.buffer(child.impl_->storage.value, buildStage, asRead);
         }
+        if (input.value.bufferHandle) uses.buffer(input.value, buildStage, VK_ACCESS_2_SHADER_READ_BIT);
     }
 
     void commitCommand(HardwareExecutorVulkan& executor) override
     {
+        const auto cb = executor.currentRecordQueue->commandBuffer;
+        const auto& caps = accelerationDevice();
+        if (compactCopy) {
+            VkCopyAccelerationStructureInfoKHR copy{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+            copy.src = source.impl_->handle;
+            copy.dst = target->handle;
+            copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+            caps.copyAS(cb, &copy);
+            return;
+        }
+        if (triangleStride) {
+            // Pack on the same queue so preceding uploads and GPU writes are visible.
+            const auto src = ResourceManager::get(indices)->bufferHandle;
+            const VkDeviceSize bytes = geometry.geometry.triangles.indexType == VK_INDEX_TYPE_UINT16 ? 6 : 12;
+            std::array<VkBufferCopy, 256> regions;
+            for (uint32_t first = 0; first < range.primitiveCount;) {
+                const auto n = std::min<uint32_t>(range.primitiveCount - first, regions.size());
+                for (uint32_t i = 0; i < n; ++i) {
+                    const VkDeviceSize triangle = first + i;
+                    regions[i] = {indexOffset + triangle * triangleStride, triangle * bytes, bytes};
+                }
+                vkCmdCopyBuffer(cb, src, input.value.bufferHandle, n, regions.data());
+                first += n;
+            }
+            buildBarrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+        }
         const auto* ranges = &range;
-        accelerationDevice().buildAS(executor.currentRecordQueue->commandBuffer, 1, &info, &ranges);
+        caps.buildAS(cb, 1, &info, &ranges);
+        if (target->compactedSize) {
+            buildBarrier(cb, buildStage, asWrite, asRead);
+            caps.writeASProperties(cb, 1, &target->handle, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+                                   target->compactedSize, 0);
+        }
     }
 };
 
@@ -196,14 +274,20 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::bu
     if (!vertices || !indices || !range.vertexCount || !range.indexCount || range.indexCount % 3 ||
         (range.indexBytes != 2 && range.indexBytes != 4) || range.indexOffset % range.indexBytes ||
         range.vertexStride < 12 || range.vertexStride % 4 || range.vertexOffset % 4 ||
-        !(v->bufferUsage & buildInput) || !(i->bufferUsage & buildInput))
+        !(v->bufferUsage & buildInput))
         throw std::invalid_argument("Triangle builds require float3 positions and triangle-list uint16 or uint32 indices");
+    const auto count = range.indexCount / 3;
+    const auto tripleBytes = 3 * range.indexBytes;
+    const auto stride = range.triangleStride ? range.triangleStride : tripleBytes;
+    if (stride < tripleBytes || stride % range.indexBytes)
+        throw std::invalid_argument("Triangle stride must contain three aligned indices");
+    const auto indexUsage = stride == tripleBytes ? buildInput : VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (!(i->bufferUsage & indexUsage)) throw std::invalid_argument("Index buffer lacks the required build or copy usage");
     const auto vbSize = uint64_t(v->elementCount) * v->elementSize;
     const auto ibSize = uint64_t(i->elementCount) * i->elementSize;
     if (range.vertexOffset > vbSize || uint64_t(range.vertexCount - 1) * range.vertexStride + 12 > vbSize - range.vertexOffset ||
-        range.indexOffset > ibSize || uint64_t(range.indexCount) * range.indexBytes > ibSize - range.indexOffset)
+        range.indexOffset > ibSize || uint64_t(count - 1) * stride + tripleBytes > ibSize - range.indexOffset)
         throw std::out_of_range("Triangle build range exceeds its buffer");
-    const auto count = range.indexCount / 3;
     if (count > caps.accelerationStructureProperties.maxPrimitiveCount) throw std::length_error("Too many ray tracing triangles");
     auto build = std::make_shared<HardwareExecutor::Command::Impl::BuildAS>();
     build->vertices = vertices;
@@ -219,23 +303,49 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::bu
     triangles.vertexStride = range.vertexStride;
     triangles.maxVertex = range.vertexCount - 1;
     triangles.indexType = range.indexBytes == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-    triangles.indexData.deviceAddress = ResourceManager::addressOf(indices) + range.indexOffset;
-    build->allocate(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, count);
+    if (stride != tripleBytes) {
+        build->indexOffset = range.indexOffset;
+        build->triangleStride = stride;
+        build->input.allocate(uint64_t(count) * tripleBytes, buildInput | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        triangles.indexData.deviceAddress = address(build->input.value);
+    } else triangles.indexData.deviceAddress = ResourceManager::addressOf(indices) + range.indexOffset;
+    build->allocate(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, count, range.allowCompaction);
     impl_ = build->target;
     return HardwareExecutor::Command(std::move(build));
 }
 
 template<class... Stages>
-HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::build(std::span<const Instance> instances)
+HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::compact(uint64_t* savedBytes)
 {
-    return buildInstances(instances, false, false, nullptr);
+    if (!impl_ || !impl_->compactedSize)
+        throw std::invalid_argument("Compaction requires a static build with allowCompaction enabled");
+    VkDeviceSize bytes{};
+    const auto device = impl_->storage.value.device->getLogicalDevice();
+    const auto status = vkGetQueryPoolResults(device, impl_->compactedSize, 0, 1, sizeof(bytes), &bytes,
+                                              sizeof(bytes), VK_QUERY_RESULT_64_BIT);
+    if (status == VK_NOT_READY) throw std::logic_error("Wait for the acceleration structure build before compacting");
+    coronaHardwareCheck(status);
+    const auto previous = impl_->storage.value.elementSize;
+    if (!bytes || bytes >= previous) {
+        if (savedBytes) *savedBytes = 0;
+        return HardwareExecutor::Command(nullptr);
+    }
+    auto copy = std::make_shared<HardwareExecutor::Command::Impl::BuildAS>();
+    copy->compactCopy = true;
+    copy->source = *this;
+    copy->target->allocate(impl_->type, bytes);
+    copy->target->geometries = impl_->geometries;
+    impl_ = copy->target;
+    if (savedBytes) *savedBytes = previous - bytes;
+    return HardwareExecutor::Command(std::move(copy));
 }
 
 template<class... Stages>
 HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::build(
-    std::span<const Instance> instances, bool allowUpdate, bool preferFastBuild)
+    std::span<const Instance> instances, bool allowUpdate, bool preferFastBuild, bool allowCompaction)
 {
-    return buildInstances(instances, allowUpdate, preferFastBuild, nullptr);
+    if (allowUpdate && allowCompaction) throw std::invalid_argument("Compaction requires a static TLAS");
+    return buildInstances(instances, allowUpdate, preferFastBuild, allowCompaction, nullptr);
 }
 
 template<class... Stages>
@@ -244,12 +354,13 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::up
 {
     if (!source.impl_ || !source.impl_->updateAllowed || source.impl_->instanceCount != instances.size())
         throw std::invalid_argument("Refitting requires an update-enabled TLAS with the same instance count");
-    return buildInstances(instances, true, source.impl_->preferFastBuild, &source);
+    return buildInstances(instances, true, source.impl_->preferFastBuild, false, &source);
 }
 
 template<class... Stages>
 HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::buildInstances(
-    std::span<const Instance> instances, bool allowUpdate, bool preferFastBuild, const AccelerationStructure* source)
+    std::span<const Instance> instances, bool allowUpdate, bool preferFastBuild, bool allowCompaction,
+    const AccelerationStructure* source)
 {
     const auto& caps = accelerationDevice();
     if (instances.size() > caps.accelerationStructureProperties.maxInstanceCount ||
@@ -267,11 +378,12 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::bu
     for (const auto& instance : instances) {
         if (!instance.geometry.impl_ || instance.geometry.impl_->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
             throw std::invalid_argument("Instance geometry must reference a BLAS");
-        if (instance.id > 0xffffff) throw std::out_of_range("Instance ID exceeds 24 bits");
+        const auto id = instance.id == UINT32_MAX ? uint32_t(native.size()) : instance.id;
+        if (id > 0xffffff) throw std::out_of_range("Instance ID exceeds 24 bits");
         auto& item = native.emplace_back();
         for (int row = 0; row < 3; ++row)
             for (int col = 0; col < 4; ++col) item.transform.matrix[row][col] = instance.transform[col][row];
-        item.instanceCustomIndex = instance.id;
+        item.instanceCustomIndex = id;
         item.mask = instance.mask;
         if (instance.disableFaceCulling) item.flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         item.accelerationStructureReference = instance.geometry.impl_->address;
@@ -283,10 +395,10 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::bu
     data.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
     // Vulkan also requires a valid input address for zero active primitives.
     const size_t bytes = std::max<size_t>(native.size(), 1) * sizeof(VkAccelerationStructureInstanceKHR);
-    build->instances.allocate(bytes, buildInput, true);
-    if (!native.empty()) build->instances.value.resourceManager->writeMapped(build->instances.value, native.data(), bytes);
-    data.data.deviceAddress = address(build->instances.value);
-    build->allocate(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, static_cast<uint32_t>(instances.size()));
+    build->input.allocate(bytes, buildInput, true);
+    if (!native.empty()) build->input.value.resourceManager->writeMapped(build->input.value, native.data(), bytes);
+    data.data.deviceAddress = address(build->input.value);
+    build->allocate(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, static_cast<uint32_t>(instances.size()), allowCompaction);
     impl_ = build->target;
     return HardwareExecutor::Command(std::move(build));
 }

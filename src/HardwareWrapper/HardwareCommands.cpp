@@ -1,8 +1,61 @@
 #include "Horizon.h"
 #include "HardwareWrapper/HardwareVulkan/HardwareExecutorVulkan.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceAccess.h"
 #include "HardwareWrapper/HardwareVulkan/ResourceCommand.h"
 #include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 #include <optional>
+
+struct HardwareExecutor::Command::Impl::FillBuffer final : HardwareExecutor::Command::Impl, CommandRecordVulkan
+{
+    HardwareBuffer dst, edges;
+    uint64_t offset, size;
+    uint32_t pattern;
+
+    FillBuffer(const HardwareBuffer& buffer, uint8_t value, uint64_t offset, uint64_t size)
+        : dst(buffer), offset(offset), size(size), pattern(value * 0x01010101u)
+    {
+        if (!(ResourceManager::get(dst)->bufferUsage & VK_BUFFER_USAGE_TRANSFER_DST_BIT))
+            throw std::invalid_argument("Buffer fill requires transfer destination usage");
+        if ((offset | size) % 4)
+            edges = HardwareBuffer(sizeof(pattern), HardwareBuffer::Usage::StorageBuffer, &pattern);
+    }
+
+    Entry queueEntry(std::shared_ptr<Impl> owner) override { return RecordedCommand(*this, std::move(owner)); }
+    ExecutorType getExecutorType() override { return ExecutorType::Transfer; }
+    void resolveResourceUses(ResourceAccessList& result) override
+    {
+        if (edges) result.buffer(*ResourceManager::get(edges), VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        result.buffer(*ResourceManager::get(dst), VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
+    void commitCommand(HardwareExecutorVulkan& executor) override
+    {
+        const auto cmd = executor.currentRecordQueue->commandBuffer;
+        const auto target = ResourceManager::get(dst)->bufferHandle;
+        // Fill whole words on the GPU. Both unaligned ends share one staged word.
+        const auto head = std::min(size, (4 - offset % 4) % 4);
+        const auto tail = (size - head) % 4;
+        const auto body = size - head - tail;
+        if (body) vkCmdFillBuffer(cmd, target, offset + head, body, pattern);
+        if (edges) {
+            VkBufferCopy regions[2];
+            uint32_t count = 0;
+            if (head) regions[count++] = {0, offset, head};
+            if (tail) regions[count++] = {0, offset + head + body, tail};
+            vkCmdCopyBuffer(cmd, ResourceManager::get(edges)->bufferHandle, target, count, regions);
+        }
+    }
+};
+
+HardwareExecutor::Command HardwareBuffer::fill(uint8_t value, uint64_t offset, uint64_t size) const
+{
+    if (!size) return HardwareExecutor::Command(nullptr);
+    const auto capacity = getElementCount() * getElementSize();
+    if (offset > capacity || (size != UINT64_MAX && size > capacity - offset))
+        throw std::out_of_range("Buffer fill range exceeds the buffer size");
+    if (size == UINT64_MAX) size = capacity - offset;
+    if (!size) return HardwareExecutor::Command(nullptr);
+    return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::FillBuffer>(*this, value, offset, size));
+}
 
 // ================= Buffer 到 Buffer 拷贝命令实现 =================
 struct HardwareExecutor::Command::Impl::BufferToBuffer final : HardwareExecutor::Command::Impl
@@ -28,6 +81,7 @@ struct HardwareExecutor::Command::Impl::BufferToBuffer final : HardwareExecutor:
             if (!src || !dst) return RecordedCommand{};
             command.emplace(*src, *dst, srcOffset, dstOffset, size);
         }
+        if (!command->size) return RecordedCommand{};
         return RecordedCommand(*command, std::move(owner));
     }
 };
@@ -63,6 +117,7 @@ struct HardwareExecutor::Command::Impl::BufferToImage final : HardwareExecutor::
 HardwareExecutor::Command HardwareBuffer::copyTo(const HardwareBuffer& dst, uint64_t srcOffset,
                                                  uint64_t dstOffset, uint64_t size) const
 {
+    if (!size) return HardwareExecutor::Command(nullptr);
     auto copy = std::make_shared<HardwareExecutor::Command::Impl::BufferToBuffer>(*this, dst);
     copy->srcOffset = srcOffset;
     copy->dstOffset = dstOffset;
@@ -170,7 +225,7 @@ struct HardwareExecutor::Command::Impl::ExternalBufferTransfer final : HardwareE
     {
         const auto* resource = ResourceManager::get(buffer);
         if (!resource || !resource->externalSharing)
-            throw std::invalid_argument("Ownership transfer requires an imported Vulkan buffer");
+            throw std::invalid_argument("Ownership transfer requires an imported or exported Vulkan buffer");
     }
     Entry queueEntry(std::shared_ptr<Impl> owner) override { return RecordedCommand(*this, std::move(owner)); }
     ExecutorType getExecutorType() override { return ExecutorType::Transfer; }

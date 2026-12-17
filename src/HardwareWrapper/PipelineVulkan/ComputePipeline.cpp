@@ -42,13 +42,17 @@ void ComputePipeline<CS>::Capabilities::validateRayDispatch(ktm::uvec3 dims) con
 template<class CS>
 auto ComputePipeline<CS>::capabilities() -> Capabilities
 {
-    const auto& device = getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils();
+    const auto& main = *getHardwareContext().getMainDevice();
+    const auto& device = main.deviceManager.getFeaturesUtils();
     const auto& limits = device.supportedProperties.properties.limits;
     const auto& features = device.featuresChain;
     const auto& fp = device.floatControls;
     const auto& subgroup = device.subgroup;
     const auto ops = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ? subgroup.supportedOperations : 0u;
     Capabilities result;
+    result.deviceLocalMemoryBytes = main.resourceManager.deviceLocalMemoryBytes();
+    for (unsigned i = 0; i < RuntimeShaderLayout::tableCount; ++i)
+        result.bindlessCapacity[i] = main.resourceManager.bindlessDescriptors[i].capacity;
     for (unsigned i = 0; i < 3; ++i) {
         result.maxGroupCount[i] = limits.maxComputeWorkGroupCount[i];
         result.maxGroupSize[i] = limits.maxComputeWorkGroupSize[i];
@@ -84,6 +88,8 @@ auto ComputePipeline<CS>::capabilities() -> Capabilities
     result.independentFloat32Rounding =
         fp.roundingModeIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
     result.accelerationStructure = device.accelerationStructure;
+    result.accelerationStructureCompaction = device.accelerationStructure && features.vulkan12().hostQueryReset &&
+                                             device.writeASProperties && device.copyAS;
     result.rayQuery = device.rayQuery;
     result.rayTracingPipeline = device.rayTrace;
     result.maxRayDispatchInvocationCount = device.rayTracingPipelineProperties.maxRayDispatchInvocationCount;

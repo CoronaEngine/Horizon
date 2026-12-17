@@ -176,38 +176,66 @@ void test_padded_indices_and_instance_growth(bool software) {
                             make_float3(0.5f, -0.5f, 0.5f), make_float3(-0.5f, 0.5f, 0.5f),
                             make_float3(0.5f, 0.5f, 0.5f)};
     array<uint4, 3> padded{make_uint4(0u), make_uint4(0u, 1u, 3u, 999u), make_uint4(0u, 3u, 2u, 999u)};
-    std::vector<Triangle> packed;
-    for (auto t : padded) packed.emplace_back(t.x, t.y, t.z);
-    const std::array transforms{make_float4x4(1.f), transform::translation<H>(10.f, 0.f, 0.f)};
+    const std::array transforms{make_float4x4(1.f), transform::translation<H>(10.f, 0.f, 0.f),
+                                transform::translation<H>(20.f, 0.f, 0.f)};
     HardwareExecutor gpu;
     Accel scene;
     if (software) {
-        const auto geometry = build_software_mesh(std::span{vertices}.subspan(1), std::span{packed}.subspan(1));
+        std::vector<Triangle> packed;
+        for (auto t : std::span{padded}.subspan(1)) packed.emplace_back(t.x, t.y, t.z);
+        const auto geometry = build_software_mesh(std::span{vertices}.subspan(1), packed);
         const auto layout = test::software_scene(geometry, transforms);
         scene = Accel{layout, HardwareBuffer(layout.bytes, test::storage),
                       std::array{HardwareBuffer(geometry.bytes, test::storage)}};
     } else {
-        HardwareBuffer vb(vertices, test::storage), ib(packed, test::storage);
+        HardwareBuffer vb(vertices, test::storage), ib;
+        gpu << ib.createDeviceLocal(test::storage, padded.data(), padded.size(), sizeof(uint4));
         auto range = test::triangle_range(4, 2);
         range.vertexOffset = sizeof(float3);
-        range.indexOffset = sizeof(Triangle);
+        range.indexOffset = sizeof(uint4);
+        range.triangleStride = sizeof(uint4);
         test::NativeAS first, second, tlas;
-        gpu << first.build(vb, ib, range) << second.build(vb, ib, range);
+        gpu << first.build(vb, ib, range);
+        range.triangleStride = 8;
+        bool rejected = false;
+        try { (void)second.build(vb, ib, range); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        expect(rejected, "accepted overlapping index triples");
+        range.triangleStride = 24;
+        rejected = false;
+        try { (void)second.build(vb, ib, range); }
+        catch (const std::out_of_range &) { rejected = true; }
+        expect(rejected, "accepted a triangle beyond the index buffer");
+
+        const std::array<uint16_t, 7> shorts{0, 1, 3, 999, 0, 3, 2};
+        // A copy source can feed the packing path without direct build-input usage.
+        const HardwareBuffer source(shorts, HardwareBuffer::Usage::UniformBuffer);
+        range.indexBytes = sizeof(uint16_t);
+        range.indexOffset = 0;
+        range.triangleStride = 0;
+        rejected = false;
+        try { (void)second.build(vb, source, range); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        expect(rejected, "accepted a direct index stream without build-input usage");
+        range.triangleStride = 4 * sizeof(uint16_t);
+        gpu << second.build(vb, source, range);
         auto items = test::instances(first, transforms);
         gpu << tlas.build(std::span{items}.first(1), true);
         items[1].geometry = second;
+        items[2].id = 0; // An explicit zero must override the default instance ordinal.
         gpu << tlas.build(items, true);
         scene = Accel{tlas};
     }
     Kernel kernel = [&scene](BufferVar<TriangleHit> out) {
         Float x = cast<float>(dispatch_id()) * 10.f;
-        auto ray = make_ray(make_float3(x + .2f, -.1f, 5.f), make_float3(0.f, 0.f, -1.f));
+        // Only the second triangle exercises the gap between index triples.
+        auto ray = make_ray(make_float3(x - .1f, .2f, 5.f), make_float3(0.f, 0.f, -1.f));
         out.write(dispatch_id(), scene.trace_closest(ray));
     };
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "padded-mesh");
-    HardwareBuffer output(2, sizeof(TriangleHit), test::storage);
+    HardwareBuffer output(3, sizeof(TriangleHit), test::storage);
     auto run = [&](const auto &pipeline) {
-        const auto args = shader.encode(2u, output);
+        const auto args = shader.encode(3u, output);
         for (const auto &part : args.parts)
             gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
                                      args.arguments, args.address_offset, args.pointers);
@@ -215,11 +243,11 @@ void test_padded_indices_and_instance_growth(bool software) {
     const auto &variant = shader.variant();
     if (shader.execution_mode() == ShaderExecutionMode::RayTracingPipeline) run(RayTracePipeline<>(variant.rays));
     else run(ComputePipeline<>(variant.compute));
-    array<TriangleHit, 2> hits{};
+    array<TriangleHit, 3> hits{};
     gpu.commit().wait();
     expect(output.copyToData(hits), "failed to read output");
     for (uint i = 0; i < hits.size(); ++i)
-        expect_hit(hits[i], i, 0u, make_float2(.3f), "padded vertex/index range or instance ID");
+        expect_hit(hits[i], !software && i == 2 ? 0u : i, 1u, make_float2(.3f, .4f), "padded vertex/index range or instance ID");
 }
 
 }// namespace

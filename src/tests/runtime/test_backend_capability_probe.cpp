@@ -151,13 +151,54 @@ void probe_fast_build(bool software) {
         const auto layout = test::software_scene(geometry, transforms);
         accel = Accel{layout, HardwareBuffer(layout.bytes, storage),
                       std::array{HardwareBuffer(geometry.bytes, storage)}};
+    } else if (!ComputePipeline<>::capabilities().accelerationStructureCompaction) {
+        auto range = test::triangle_range(points.size(), triangle.size());
+        range.preferFastBuild = true;
+        gpu << mesh.build(HardwareBuffer(points, storage), HardwareBuffer(triangle, storage), range)
+            << tlas.build(test::instances(mesh, transforms), false, true);
+        accel = Accel{tlas};
     } else {
-        auto range = test::triangle_range(3, 1);
+        // Extra geometry beyond t_max gives drivers room to compact both structures.
+        std::vector<float3> vertices;
+        std::vector<Triangle> triangles;
+        for (uint i = 0; i < 128; ++i) {
+            for (auto v : triangle_at(2.f + 2.f * i)) vertices.push_back(v);
+            triangles.emplace_back(3 * i, 3 * i + 1, 3 * i + 2);
+        }
+        auto range = test::triangle_range(vertices.size(), triangles.size());
         range.preferFastBuild = true;
         range.opaque = false;
-        gpu << mesh.build(HardwareBuffer(points, storage), HardwareBuffer(triangle, storage), range);
-        gpu << tlas.build(test::instances(mesh, transforms), false, true);
+        range.allowCompaction = true;
+        const auto build = mesh.build(HardwareBuffer(vertices, storage), HardwareBuffer(triangles, storage), range);
+        gpu << build;
+        bool rejected = false;
+        try { (void)mesh.compact(); }
+        catch (const std::logic_error &) { rejected = true; }
+        require(rejected, "compaction accepted a queued build");
+        gpu.commit().wait();
+
+        uint64_t blas_saved = UINT64_MAX, tlas_saved = UINT64_MAX;
+        gpu << mesh.compact(&blas_saved);
+        rejected = false;
+        try { gpu << build; }
+        catch (const std::logic_error &) { rejected = true; }
+        require(rejected, "replayed a build after querying its compacted size");
+        auto items = test::instances(mesh, transforms);
+        for (uint i = 1; i < 128; ++i)
+            items.push_back({mesh, bridge::as_ktm(transform::translation<H>(10.f * i, 0.f, 0.f))});
+        rejected = false;
+        try { (void)tlas.build(items, true, true, true); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        require(rejected, "compaction accepted an update-enabled TLAS");
+        gpu << tlas.build(items, false, true, true);
+        gpu.commit().wait();
+        const Accel original{tlas};
+        gpu << tlas.compact(&tlas_saved);
+        require(blas_saved != UINT64_MAX && tlas_saved != UINT64_MAX, "missing compaction result");
+        std::cout << "CAPABILITY_COMPACTION blas_saved=" << blas_saved << " tlas_saved=" << tlas_saved << std::endl;
         accel = Accel{tlas};
+        check_ray(gpu, accel, 0.f, 3.f, true, "compacted-fast-build");
+        check_ray(gpu, original, 0.f, 3.f, true, "original-after-compaction");
     }
     check_ray(gpu, accel, 0.f, 3.f, true, "fast-build");
     transforms[0] = transform::translation<H>(4.f, 0.f, 0.f);
@@ -212,7 +253,7 @@ void probe_mesh_rebuild(bool software) {
 
 void probe_same_batch_accel(bool software) {
     HardwareExecutor gpu;
-    HardwareBuffer output(vector<uint4>(4, make_uint4(0xcdcdcdcdu)), storage);
+    HardwareBuffer output(vector<uint4>(5, make_uint4(0xcdcdcdcdu)), storage);
     const auto points = triangle_at(2.f);
     std::array transforms{make_float4x4(1.f)};
     Accel accel;
@@ -250,6 +291,12 @@ void probe_same_batch_accel(bool software) {
     check_mode(explicit_shader);
     require(captured_shader.execution_mode() == explicit_shader.execution_mode(), "inconsistent trace modes");
     auto run = [&](const auto &captured_pipeline, const auto &explicit_pipeline) {
+        const auto original = explicit_shader.encode(1u, accel, output, 4u, 37u, 0.f);
+        auto dispatch_explicit = [&](const auto &args) {
+            for (const auto &part : args.parts)
+                gpu << explicit_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                                  args.arguments, args.address_offset, args.pointers);
+        };
         uint token = 17u;
         float x = 0.f;
         for (uint slot : {0u, 2u}) {
@@ -272,11 +319,10 @@ void probe_same_batch_accel(bool software) {
             for (const auto &part : captured_args.parts)
                 gpu << captured_pipeline.dispatch(part.groups, part.push, captured_args.bindings, captured_args.uniform,
                                                   captured_args.arguments, captured_args.address_offset, captured_args.pointers);
-            const auto explicit_args = explicit_shader.encode(1u, accel, output, slot + 1u, token, x);
-            for (const auto &part : explicit_args.parts)
-                gpu << explicit_pipeline.dispatch(part.groups, part.push, explicit_args.bindings, explicit_args.uniform,
-                                                  explicit_args.arguments, explicit_args.address_offset, explicit_args.pointers);
+            dispatch_explicit(explicit_shader.encode(1u, accel, output, slot + 1u, token, x));
         }
+        // Binding the old arguments after refitting must still hit the original location.
+        dispatch_explicit(original);
     };
     const auto &captured_variant = captured_shader.variant();
     const auto &explicit_variant = explicit_shader.variant();
@@ -284,7 +330,7 @@ void probe_same_batch_accel(bool software) {
         run(RayTracePipeline<>(captured_variant.rays), RayTracePipeline<>(explicit_variant.rays));
     else
         run(ComputePipeline<>(captured_variant.compute), ComputePipeline<>(explicit_variant.compute));
-    array<uint4, 4> result{};
+    array<uint4, 5> result{};
     gpu.commit().wait();
     require(output.copyToData(result), "failed to read output");
     for (uint i = 0; i < result.size(); ++i) {
