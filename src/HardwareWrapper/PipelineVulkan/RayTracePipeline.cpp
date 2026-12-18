@@ -60,13 +60,15 @@ void buildBarrier(VkCommandBuffer cb, VkPipelineStageFlags2 srcStage, VkAccessFl
     vkCmdPipelineBarrier2(cb, &dependency);
 }
 
-// Private GPU allocations have the same access tracking and release path as ordinary buffers.
+// All allocations participate in the same access tracking. By default their
+// destruction is deferred until the recorded queue timelines have completed.
+template<ResourceManager::BufferRetirement retirement = ResourceManager::BufferRetirement::QueueTimelines>
 struct RayBuffer {
     Buffer value{};
     RayBuffer() = default;
     RayBuffer(const RayBuffer&) = delete;
     RayBuffer& operator=(const RayBuffer&) = delete;
-    ~RayBuffer() { if (value.bufferHandle) value.resourceManager->destroyBuffer(value); }
+    ~RayBuffer() { if (value.bufferHandle) value.resourceManager->destroyBuffer(value, retirement); }
 
     void allocate(VkDeviceSize bytes, VkBufferUsageFlags usage, bool mapped = false)
     {
@@ -86,7 +88,7 @@ struct RayTracePipeline<Stages...>::AccelerationStructure::Impl {
     bool updateAllowed{};
     bool preferFastBuild{};
     uint32_t instanceCount{};
-    RayBuffer storage;
+    RayBuffer<> storage;
     std::vector<AccelerationStructure> geometries;
 
     void allocate(VkAccelerationStructureTypeKHR kind, VkDeviceSize bytes)
@@ -143,7 +145,7 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
     std::shared_ptr<Ray::AccelerationStructure::Impl> target = std::make_shared<Ray::AccelerationStructure::Impl>();
     HardwareBuffer vertices, indices;
     Ray::AccelerationStructure source;
-    RayBuffer input, scratch;
+    RayBuffer<> input, scratch;
     VkDeviceSize indexOffset{};
     uint32_t triangleStride{};
     bool compactCopy{};
@@ -411,7 +413,10 @@ struct RayTracePipelineVulkan {
     VkDescriptorSetLayout sceneLayout{};
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
-    RayBuffer sbt;
+    // Each Trace command retains this backend through GPU completion. Release
+    // its private SBT alongside the pipeline, before DLL teardown can stop the
+    // retirement worker and leave the validation layer tracking a live buffer.
+    RayBuffer<ResourceManager::BufferRetirement::LastCommand> sbt;
     std::array<VkStridedDeviceAddressRegionKHR, 4> regions{};
     bool usesScene{};
     bool runtime{};

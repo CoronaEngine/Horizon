@@ -899,7 +899,7 @@ void ResourceManager::createNonExportableBuffer(const VkBufferCreateInfo &buffer
     coronaHardwareCheck(vmaCreateBuffer(vmaAllocator, &bufferInfo, &allocInfo, &resultBuffer.bufferHandle, &resultBuffer.bufferAlloc, &resultBuffer.bufferAllocInfo));
 }
 
-void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer)
+void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement retirement)
 {
     if (buffer.bufferHandle == VK_NULL_HANDLE || vmaAllocator == VK_NULL_HANDLE) {
         retireDescriptorIndex(storageBufferBinding, buffer.bindlessIndex);
@@ -917,18 +917,12 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer)
     buffer.hostImportedManualBind = false;
     retireDescriptorIndex(storageBufferBinding, buffer.bindlessIndex);
 
-    if (!retireQueue_ || device == nullptr ||
-        device->getLogicalDevice() == VK_NULL_HANDLE) {
-        if (entry.hostImported) {
-            vkDestroyBuffer(device->getLogicalDevice(), entry.buffer, nullptr);
-            vmaFreeMemory(vmaAllocator, entry.allocation);
-        } else {
-            vmaDestroyBuffer(vmaAllocator, entry.buffer, entry.allocation);
-        }
-        return;
+    if (retirement == BufferRetirement::LastCommand) {
+        // As in reclaimRetiredResources(), avoid touching VMA on a lost device.
+        if (retireQueue_ && retireQueue_->deviceLost.load(std::memory_order_relaxed)) return;
+    } else if (retireQueue_ && device && device->getLogicalDevice() != VK_NULL_HANDLE) {
+        captureQueueTimelines(entry.semaphores, entry.values);
     }
-
-    captureQueueTimelines(entry.semaphores, entry.values);
     if (entry.semaphores.empty()) {
         if (entry.hostImported) {
             vkDestroyBuffer(device->getLogicalDevice(), entry.buffer, nullptr);

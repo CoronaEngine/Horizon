@@ -1531,11 +1531,12 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
 void AstToSlangSource::_emit_statements(span<const Statement *const> statements) noexcept {
     for (const Statement *stmt : statements) {
         if (!_should_emit_statement(stmt)) continue;
-        // Every void entry point ends with an explicit `return;` node. A raster
-        // entry turns it into `return oc_output;`; a compute entry needs no
-        // statement at all, so drop it here.
+        // Kernel appends a bare return to the entry body. Only that final
+        // compute return is redundant. A return ending a nested scope still
+        // exits the function, as does an earlier return in the entry body.
         if (stmt->tag() == Statement::Tag::RETURN &&
             static_cast<const ReturnStmt *>(stmt)->expression() == nullptr &&
+            current_function().is_kernel() && stmt == current_function().body()->statements().back() &&
             !is_raster_entry(current_function()) && !pruned_emitting_branch_) {
             continue;
         }

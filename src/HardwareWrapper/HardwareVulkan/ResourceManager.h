@@ -76,7 +76,10 @@ struct ResourceManager
                                                   bool hostVisibleMapped = true,
                                                   bool useDedicated = false,
                                                   bool privateUpload = false);
-    void destroyBuffer(BufferHardwareWrap &buffer);
+    // LastCommand is reserved for private allocations retained by every
+    // recorded command that uses them until its submission completes.
+    enum class BufferRetirement { QueueTimelines, LastCommand };
+    void destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement retirement = BufferRetirement::QueueTimelines);
 
     // External memory operations
     [[nodiscard]] ExternalMemoryHandle exportBufferMemory(
