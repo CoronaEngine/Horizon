@@ -126,6 +126,24 @@ int main() {
     check(contains(emitted.source, "break;"), "missing break statement");
     check(contains(emitted.source, "continue;"), "missing continue statement");
 
+    // The dispatch guard and the implicit trailing return must not satisfy
+    // either check. Use distinct literals to locate the user statements.
+    Kernel early_returns = [](BufferVar<uint32_t> output) {
+        $if(dispatch_id() == 10101u) {
+            $return();
+        }
+        output.write(0u, 10102u, false);
+        $return();
+        output.write(0u, 10103u, false);
+    };
+    const auto source = AstToSlangSource::generate(*early_returns.function(), context, false, false).source;
+    const auto condition = source.find("10101u");
+    const auto first_write = source.find("10102u", condition);
+    const auto last_write = source.find("10103u", first_write);
+    check(last_write != string::npos, "missing early-return test statements");
+    check(source.find("return", condition) < source.find('}', condition), "lost return at end of if branch");
+    check(source.find("return", first_write) < last_write, "lost early return in the kernel body");
+
     // The RAII guards record the branches exactly once: the first if owns an
     // else branch that holds the else-if if, whose own else branch holds the
     // final assignment.
