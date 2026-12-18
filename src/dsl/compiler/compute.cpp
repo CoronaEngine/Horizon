@@ -159,6 +159,10 @@ shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabil
     return kernel;
 }
 
+const KernelVariant *static_variant(const KernelCode &kernel) noexcept {
+    return kernel.pruned ? nullptr : &kernel.variants.begin()->second;
+}
+
 const KernelVariant &select_variant(KernelCode &kernel) {
     if (!kernel.pruned) return kernel.variants.begin()->second;
     vector<bool> conditions;

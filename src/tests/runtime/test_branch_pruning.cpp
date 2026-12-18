@@ -167,6 +167,10 @@ int main() {
 
     kernel.function()->set_block_dim(64u);
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "branch-pruning-test");
+    if (shader.static_variant()) {
+        std::cerr << "host conditions must remain unresolved until dispatch" << std::endl;
+        failures = true;
+    }
     shader.set(scale, 4u);
     vector<uint> actual(count);
     std::map<string, ComputePipeline<>> pipelines;

@@ -211,6 +211,28 @@ void test_access_index()
     expect(barriers.bufferBarriers.size() == 1 &&
            (barriers.bufferBarriers.front().srcAccessMask & VK_ACCESS_2_TRANSFER_READ_BIT),
            "the last binding must retain its own access history after coalescing");
+
+    // Grow the submission history across disjoint commands, then revisit
+    // every handle through an alias. Readers and writers must stay distinct.
+    ResourceBarrierPlanner growing;
+    for (size_t first = 0; first < buffers.size(); first += 8) {
+        list.clear();
+        for (size_t i = first; i < buffers.size() && i < first + 8; ++i)
+            list.buffer(buffers[i], compute, i % 2 ? read : write);
+        growing.plan(list, barriers, false);
+        expect(barriers.bufferBarriers.empty(), "different buffer handles never depend on each other");
+    }
+    ResourceManager::BufferHardwareWrap view{};
+    for (size_t i = buffers.size(); i-- > 0;) {
+        view.bufferHandle = buffers[i].bufferHandle;
+        list.clear();
+        list.buffer(view, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        growing.plan(list, barriers, i == 0);
+        expect(barriers.bufferBarriers.size() == 1 && barriers.bufferBarriers.front().buffer == view.bufferHandle &&
+               barriers.bufferBarriers.front().srcStageMask == compute &&
+               barriers.bufferBarriers.front().srcAccessMask == (i % 2 ? read : write),
+               "buffer history survives collisions and growth across commands");
+    }
 }
 
 void test_queue_completion()

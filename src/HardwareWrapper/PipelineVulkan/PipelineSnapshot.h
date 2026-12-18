@@ -48,6 +48,8 @@ struct BindingSnapshot
         VkAccessFlags2 access;
     };
     std::vector<RuntimeUse> runtimeUses;
+    struct BufferTable;
+    std::vector<std::shared_ptr<const BufferTable>> bufferTables;
     VkPipelineStageFlags2 runtimeStages{};
     using Scene = RayTracePipeline<>::AccelerationStructure;
     std::vector<std::pair<Scene, VkPipelineStageFlags2>> scenes;

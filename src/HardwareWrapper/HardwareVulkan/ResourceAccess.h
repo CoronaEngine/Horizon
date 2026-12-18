@@ -23,6 +23,7 @@ struct ResourceAccessList
     std::vector<ResolvedResourceUse> uses;
     void clear();
     bool hasImages() const { return imageCount != 0; }
+    size_t bufferCount() const { return uses.size() - imageCount; }
     bool singleImageUse(const ResolvedResourceUse& use) const;
     void buffer(ResourceManager::BufferHardwareWrap& value, VkPipelineStageFlags2 stages, VkAccessFlags2 access);
     void image(ResourceManager::ImageHardwareWrap& value, VkPipelineStageFlags2 stages, VkAccessFlags2 access,
@@ -62,7 +63,16 @@ private:
         VkPipelineStageFlags2 writerStages{}, readerStages{}, visibleReadStages{};
         VkAccessFlags2 writerAccess{}, readerAccess{};
     };
-    std::unordered_map<VkBuffer, AccessState> buffers;
+    // A submission only adds keys. Keep histories contiguous instead of
+    // allocating and freeing one hash node per bindless buffer every frame.
+    struct BufferHistory {
+        VkBuffer handle;
+        AccessState state;
+    };
+    std::vector<BufferHistory> buffers;
+    std::vector<size_t> bufferSlots; // Index plus one. Zero is an empty slot.
+    void reserveBuffers(size_t count);
+    AccessState& bufferState(VkBuffer handle);
     using ImageKey = std::tuple<VkImage, VkImageAspectFlags, uint32_t, uint32_t>;
     std::map<ImageKey, AccessState> images;
     // Initial reads of a multi-mip/layer texture apply until a subresource gets its own history.

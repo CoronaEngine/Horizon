@@ -3,6 +3,7 @@
 #include "parameters.h"
 #include "core/image/image_base.h"
 #include "dsl/types/soa.h"
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -245,6 +246,9 @@ class BindlessArray {
         BindlessArrayDesc record{};
         std::vector<BufferSlot> buffers;
         std::vector<detail::ImageBinding> images2d, images3d;
+        mutable std::mutex tableMutex;
+        mutable std::optional<HardwareExecutor::Descriptor> table;
+        [[nodiscard]] HardwareExecutor::Descriptor buffer_table() const;
         void encode(detail::Parameters &params, detail::Target target, uint32_t offset) const;
     };
     std::shared_ptr<Slots> slots_ = std::make_shared<Slots>();
@@ -257,6 +261,7 @@ public:
     size_t emplace(const detail::BufferArgument<T> &buffer) {
         check_capacity(slots_->buffers.size());
         slots_->buffers.emplace_back(buffer.range_);
+        slots_->table.reset();
         return slots_->buffers.size() - 1u;
     }
     size_t emplace(const HardwareBuffer &buffer) { return emplace(ByteBuffer{buffer}); }
@@ -265,7 +270,10 @@ public:
     template<typename T>
     void set_buffer(size_t index, const detail::BufferArgument<T> &buffer) {
         auto &slot = slots_->buffers.at(index);
+        if (slot.range.buffer == buffer.range_.buffer && slot.range.offset == buffer.range_.offset &&
+            slot.range.bytes == buffer.range_.bytes) return;
         slot = BufferSlot{buffer.range_};
+        slots_->table.reset();
     }
     void set_buffer(size_t index, const HardwareBuffer &buffer) { set_buffer(index, ByteBuffer{buffer}); }
     template<typename T>

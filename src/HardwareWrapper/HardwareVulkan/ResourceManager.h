@@ -72,6 +72,7 @@ struct ResourceManager
     // Buffer operations
     enum class MappedBuffer { Upload, Readback, Parameters };
     [[nodiscard]] BufferHardwareWrap createMappedBuffer(uint32_t bytes, MappedBuffer kind);
+    [[nodiscard]] BufferHardwareWrap createPrivateDeviceBuffer(uint32_t count, uint32_t stride, VkBufferUsageFlags usage);
     [[nodiscard]] BufferHardwareWrap createBuffer(uint32_t elementCount,
                                                   uint32_t elementSize,
                                                   VkBufferUsageFlags usage,
@@ -209,7 +210,7 @@ struct HardwareBuffer::Impl
     VmaAllocationInfo bufferAllocInfo{};
     VkDeviceSize exportBufferBytes{}; // Nonzero only for exportable, dedicated allocations.
     bool hostImportedManualBind{false};
-    bool privateTransfer{false};
+    bool privateAllocation{false};
     std::optional<VkSharingMode> externalSharing;
 
     int32_t bindlessIndex{-1};

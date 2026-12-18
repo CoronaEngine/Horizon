@@ -4,6 +4,7 @@
 #include <Horizon.h>
 #include <algorithm>
 #include <cmath>
+#include <future>
 #include <iostream>
 
 using namespace ocarina;
@@ -83,7 +84,10 @@ void test_argument_lifetimes() {
             result.write(0u, a.read(0u) + b.read(0u));
         };
         auto program = compile_kernel(read, ComputePipeline<>::capabilities(), "retained-buffer-slices");
-        const ComputePipeline<> pipeline(program.variant().compute);
+        const auto *variant = program.static_variant();
+        require(variant && variant == &program.variant(), "preparation selected a different static variant");
+        const ComputePipeline<> pipeline(variant->compute);
+        pipeline.prepare();
         input = {};
         const auto args = program.encode(1u, output);
         for (const auto &part : args.parts)
@@ -125,6 +129,7 @@ void test_command_order_and_byte_fill() {
     Kernel kernel = [](BufferVar<uint> out, Uint value) { out.write(0u, value); };
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "backend-parity-command-order");
     const ComputePipeline<> pipeline(shader.variant().compute);
+    auto preparing = std::async(std::launch::async, [&pipeline] { pipeline.prepare(); });
     array<uint, 7> results{};
     HardwareBuffer staging(results, storage);
     for (uint i = 0; i < results.size(); ++i) {
@@ -135,6 +140,8 @@ void test_command_order_and_byte_fill() {
         gpu << output.copyTo(staging, 0u, i * sizeof(uint), sizeof(uint));
     }
     gpu.commit().wait();
+    preparing.get();
+    pipeline.prepare();
     require(staging.copyToData(results), "failed to read the command-order results");
     for (uint i = 0; i < results.size(); ++i)
         require(results[i] == 101u + i, "queued dispatch reused another dispatch's arguments");

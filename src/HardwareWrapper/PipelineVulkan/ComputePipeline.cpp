@@ -109,6 +109,14 @@ ComputePipeline<CS>::ComputePipeline(RuntimeShader shader) : impl_(std::make_uni
 }
 
 template<class CS>
+void ComputePipeline<CS>::prepare() const
+{
+    auto& backend = Impl::checked(impl_).backend;
+    if (!backend->runtime) throw std::logic_error("Explicit preparation requires a runtime compute shader");
+    backend->prepare();
+}
+
+template<class CS>
 HardwareExecutor::Command ComputePipeline<CS>::dispatch(
     ktm::uvec3 groups, std::span<const std::byte> push, std::span<const Binding> bindings,
     std::span<const std::byte> uniform, std::span<const std::byte> arguments,
@@ -253,6 +261,11 @@ void ComputePipelineVulkan::bindAuto(const EmbeddedShader::AutoBindEntry& entry)
     bindings.bindAuto({pushConstant.get(), shaderCode.shaderResources.pushConstantSize}, {tempUBO.get(), uboSize}, entry);
 }
 
+void ComputePipelineVulkan::prepare()
+{
+    std::call_once(initialization, [this] { createComputePipeline(); });
+}
+
 void ComputePipelineVulkan::createComputePipeline()
 {
     const auto mainDevice = getHardwareContext().getMainDevice();
@@ -345,7 +358,7 @@ void HardwareExecutor::Command::Impl::Dispatch::resolveResourceUses(ResourceAcce
 
 void HardwareExecutor::Command::Impl::Dispatch::commitCommand(HardwareExecutorVulkan& executor)
 {
-    std::call_once(backend->initialization, [this] { backend->createComputePipeline(); });
+    backend->prepare();
     const auto commandBuffer = executor.currentRecordQueue->commandBuffer;
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipeline);
     if (!backend->runtime) {

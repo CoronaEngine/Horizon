@@ -820,7 +820,7 @@ ResourceManager::BufferHardwareWrap ResourceManager::createMappedBuffer(uint32_t
     if (!bytes) return buffer;
     buffer.bufferUsage = parameters ? RetireQueue::parameterUsage :
                          readback ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    buffer.privateTransfer = true;
+    buffer.privateAllocation = true;
 
     // Only the physical buffer is rounded. Copy validation, flushes and the
     // public view always use the caller's byte count, even when reusing a slot.
@@ -866,6 +866,34 @@ ResourceManager::BufferHardwareWrap ResourceManager::createMappedBuffer(uint32_t
     return buffer;
 }
 
+static VkDeviceSize bufferAllocationSize(VkDeviceSize bytes, VkBufferUsageFlags usage)
+{
+    // A packed uint16 index stream may end halfway through a shader word.
+    return (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? (bytes + 3) & ~VkDeviceSize(3) : bytes;
+}
+
+ResourceManager::BufferHardwareWrap ResourceManager::createPrivateDeviceBuffer(
+    uint32_t count, uint32_t stride, VkBufferUsageFlags usage)
+{
+    BufferHardwareWrap buffer{};
+    buffer.device = device;
+    buffer.resourceManager = this;
+    buffer.elementCount = count;
+    buffer.elementSize = stride;
+    buffer.bufferUsage = usage;
+    buffer.privateAllocation = true;
+    if (!count || !stride) return buffer;
+
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = bufferAllocationSize(VkDeviceSize(count) * stride, usage);
+    info.usage = usage;
+    setQueueFamilies(info, queueFamilies);
+    VmaAllocationCreateInfo allocation{};
+    allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    createNonExportableBuffer(info, allocation, buffer);
+    return buffer;
+}
+
 ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t elementCount,
                                                                   uint32_t elementSize,
                                                                   VkBufferUsageFlags usage,
@@ -896,8 +924,7 @@ ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t eleme
 
     VkBufferCreateInfo bufferInfo{};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    // A packed uint16 index stream may end halfway through a shader word.
-    bufferInfo.size = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? (totalSize + 3) & ~uint64_t(3) : totalSize;
+    bufferInfo.size = bufferAllocationSize(totalSize, usage);
     bufferInfo.usage = usage;
 
     setQueueFamilies(bufferInfo, queueFamilies);
@@ -1051,7 +1078,7 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement
     entry.allocation = buffer.bufferAlloc;
     entry.hostImported = buffer.hostImportedManualBind;
     if (retirement == BufferRetirement::QueueTimelines && buffer.uploadCapacity &&
-        buffer.privateTransfer && !entry.hostImported && !buffer.exportBufferBytes &&
+        buffer.privateAllocation && !entry.hostImported && !buffer.exportBufferBytes &&
         !buffer.externalSharing && buffer.bindlessIndex < 0 &&
         (buffer.bufferUsage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT ||
          buffer.bufferUsage == RetireQueue::parameterUsage)) {

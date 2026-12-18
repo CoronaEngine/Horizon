@@ -152,13 +152,41 @@ MemoryBlock BindlessArray::memory_block() const {
     return block;
 }
 
+HardwareExecutor::Descriptor BindlessArray::Slots::buffer_table() const {
+    // Concurrent dispatch encoders may share a stable slot version. Edits,
+    // like vector mutations, require external synchronization.
+    std::lock_guard lock(tableMutex);
+    if (!table) {
+        if (buffers.size() > UINT32_MAX / sizeof(ByteBufferDesc))
+            throw std::length_error("Bindless buffer table exceeds the public buffer size limit");
+        detail::Bytes records(buffers.size() * sizeof(ByteBufferDesc));
+        std::vector<HardwareExecutor::Descriptor::BufferPatch> patches;
+        patches.reserve(buffers.size());
+        uint32_t offset = 0;
+        for (const auto &entry : buffers) {
+            if (entry.descriptor) {
+                const ByteBufferDesc record{0, detail::checked_dimension(entry.range.offset), entry.range.bytes};
+                std::memcpy(records.data() + offset, &record, sizeof(record));
+                patches.push_back({*entry.descriptor, offset});
+            }
+            offset += sizeof(ByteBufferDesc);
+        }
+        table = HardwareExecutor::Descriptor::bufferTable(std::move(records), std::move(patches));
+    }
+    return *table;
+}
+
 // Capture slot versions when packing an invocation. Each descriptor retained by
 // the resulting Horizon command remains valid if a later edit replaces the slot.
 void BindlessArray::Slots::encode(detail::Parameters &params, detail::Target target, uint32_t offset) const {
     using detail::Target;
     static_assert(sizeof(ByteBufferDesc) == 24 && sizeof(TextureDesc) == 24 && sizeof(BindlessArrayDesc) == 24);
-    params.bindings.reserve(params.bindings.size() + buffers.size() + images2d.size() + images3d.size());
-    if (!buffers.empty()) {
+    // Keep small tables inline with the rest of the per-dispatch arguments.
+    const bool share = buffers.size() >= 16;
+    params.bindings.reserve(params.bindings.size() + (share ? 1 : buffers.size()) + images2d.size() + images3d.size());
+    if (share) {
+        params.bindings.push_back({buffer_table(), target, offset});
+    } else if (!buffers.empty()) {
         auto start = params.allocate(buffers.size(), sizeof(ByteBufferDesc));
         params.pointers.push_back({target, offset, start});
         for (const auto &entry : buffers) {
@@ -223,7 +251,12 @@ void erase_slot(auto &entries, size_t index) {
 }
 }// namespace
 
-void BindlessArray::remove_buffer(size_t index) { erase_slot(slots_->buffers, index); }
+void BindlessArray::remove_buffer(size_t index) {
+    if (index < slots_->buffers.size()) {
+        erase_slot(slots_->buffers, index);
+        slots_->table.reset();
+    }
+}
 void BindlessArray::remove_texture2d(size_t index) { erase_slot(slots_->images2d, index); }
 void BindlessArray::remove_texture3d(size_t index) { erase_slot(slots_->images3d, index); }
 

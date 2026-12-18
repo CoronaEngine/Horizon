@@ -115,6 +115,7 @@ std::shared_ptr<SlangShaderCompiler> shader_compiler(const TargetCapabilities &c
 std::shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabilities &caps,
                                          ShaderCompileOptions options, const string &name);
 const KernelVariant &select_variant(KernelCode &code);
+const KernelVariant *static_variant(const KernelCode &code) noexcept;
 ShaderExecutionMode execution_mode(const KernelCode &code);
 const UniformLayout &kernel_uniforms(const KernelCode &code);
 DispatchArguments encode_dispatches(const KernelCode &code, ShaderArgumentPack &pack, uint3 dim,
@@ -164,6 +165,12 @@ public:
     HardwareBuffer texture_locks;
 
     KernelProgram() = default;
+    // Returns a borrowed variant only when compilation fully resolved it.
+    // Never evaluate a host condition speculatively during preparation.
+    [[nodiscard]] const KernelVariant *static_variant() const & noexcept {
+        return code_ ? detail::static_variant(*code_) : nullptr;
+    }
+    const KernelVariant *static_variant() const && = delete;
     [[nodiscard]] ShaderCompileOptions requested_options() const noexcept { return options_; }
     [[nodiscard]] ShaderExecutionMode execution_mode() const {
         if (!code_) throw std::logic_error("Uninitialized kernel");

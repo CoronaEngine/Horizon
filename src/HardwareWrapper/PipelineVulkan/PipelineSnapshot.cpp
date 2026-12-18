@@ -71,11 +71,42 @@ int32_t descriptorIndex(const PipelineBinding& binding)
 }
 }
 
+struct BindingSnapshot::BufferTable
+{
+    struct Entry {
+        HardwareBuffer buffer;
+        uint32_t offset;
+        VkAccessFlags2 access;
+    };
+    std::vector<Entry> entries;
+    std::vector<std::byte> records;
+    HardwareBuffer storage;
+    std::once_flag initialized;
+
+    void prepare()
+    {
+        std::call_once(initialized, [&] {
+            for (const auto& entry : entries) {
+                const auto address = ResourceManager::addressOf(entry.buffer);
+                std::memcpy(records.data() + entry.offset, &address, sizeof(address));
+            }
+            auto upload = HardwareBuffer::parameterUpload(static_cast<uint32_t>(records.size()));
+            if (!upload.copyFromData(records.data(), records.size()))
+                throw std::runtime_error("Cannot upload runtime buffer table");
+            storage = std::move(upload);
+            std::vector<std::byte>().swap(records);
+        });
+    }
+};
+
 struct HardwareExecutor::Descriptor::Impl
 {
     PipelineResource resource;
     Use use;
     std::optional<BindingSnapshot::Scene> scene;
+    std::shared_ptr<BindingSnapshot::BufferTable> table;
+
+    explicit Impl(std::shared_ptr<BindingSnapshot::BufferTable> value) : use(Use::Read), table(std::move(value)) {}
 
     explicit Impl(const BindingSnapshot::Scene& value) : use(Use::Read), scene(value) {}
 
@@ -97,6 +128,30 @@ struct HardwareExecutor::Descriptor::Impl
         return Descriptor(std::make_shared<const Impl>(std::move(resource), use));
     }
 };
+
+Descriptor HardwareExecutor::Descriptor::bufferTable(std::vector<std::byte> records, std::vector<BufferPatch> patches)
+{
+    if (records.empty() || records.size() > UINT32_MAX)
+        throw std::invalid_argument("Invalid buffer table extent");
+    auto table = std::make_shared<BindingSnapshot::BufferTable>();
+    table->entries.reserve(patches.size());
+    if (!std::ranges::is_sorted(patches, {}, &BufferPatch::offset))
+        std::ranges::sort(patches, {}, &BufferPatch::offset);
+    size_t end = 0;
+    for (const auto& patch : patches) {
+        const auto& native = patch.buffer.impl_;
+        if (!native || native->scene || native->table || !std::holds_alternative<HardwareBuffer>(native->resource))
+            throw std::invalid_argument("An address record requires a buffer descriptor");
+        if (patch.offset > records.size() || sizeof(VkDeviceAddress) > records.size() - patch.offset)
+            throw std::out_of_range("Buffer address exceeds table extent");
+        if (patch.offset < end)
+            throw std::invalid_argument("Buffer table address patches overlap");
+        end = patch.offset + sizeof(VkDeviceAddress);
+        table->entries.emplace_back(std::get<HardwareBuffer>(native->resource), patch.offset, shaderAccess(native->use));
+    }
+    table->records = std::move(records);
+    return Descriptor(std::make_shared<const Impl>(std::move(table)));
+}
 
 Descriptor PipelineBinding::sceneDescriptor(const BindingSnapshot::Scene& scene)
 {
@@ -121,7 +176,7 @@ PipelineBinding::PipelineBinding(PipelineResource resource, EmbeddedShader::Ast:
 PipelineBinding::PipelineBinding(Descriptor::Impl descriptor)
     : resource(std::move(descriptor.resource))
 {
-    if (descriptor.scene) throw std::invalid_argument("Scene descriptors require a runtime shader binding");
+    if (descriptor.scene || descriptor.table) throw std::invalid_argument("Indirect descriptors require a runtime shader binding");
     using Use = Descriptor::Use;
     table = std::holds_alternative<HardwareBuffer>(resource) ? RuntimeShaderLayout::storageBufferSet
           : descriptor.use == Use::Sampled ? RuntimeShaderLayout::sampledImageSet : RuntimeShaderLayout::storageImageSet;
@@ -493,6 +548,17 @@ void BindingSnapshot::captureRuntime(VkPipelineStageFlags2 stages, std::vector<u
             throw std::invalid_argument("Descriptor tag overlaps the index or is not narrow");
         const auto& native = resource.descriptor.impl_;
         if (!native) throw std::invalid_argument("Cannot bind an empty descriptor");
+        if (native->table) {
+            if (resource.narrowIndex || resource.bufferOffset)
+                throw std::invalid_argument("Buffer tables require a full address without offsets");
+            // KeepAlive can refer to an address saved by an earlier dispatch.
+            // Keep its storage and access dependencies even without a patch.
+            native->table->prepare();
+            if (resource.target != Target::KeepAlive)
+                patch(resource.target, resource.offset, ResourceManager::addressOf(native->table->storage));
+            bufferTables.push_back(native->table);
+            continue;
+        }
         if (native->scene) {
             if (resource.narrowIndex || resource.bufferOffset)
                 throw std::invalid_argument("Scene bindings require a full address without offsets");
@@ -540,9 +606,17 @@ void BindingSnapshot::captureRuntime(VkPipelineStageFlags2 stages, std::vector<u
 
 void BindingSnapshot::resolveResourceUses(ResourceAccessList& result) const
 {
-    const auto expected = runtimeUses.size() + values.size();
+    auto expected = runtimeUses.size() + values.size();
+    for (const auto& table : bufferTables) expected += table->entries.size() + 1;
     if (expected > 8) result.uses.reserve(result.uses.size() + expected);
     if (!scenes.empty()) resolveScenes(result);
+    // A reusable address table does not make its contents read-only. Preserve
+    // alias merging and the actual stages of each dispatch, including replay.
+    for (const auto& table : bufferTables) {
+        result.buffer(*ResourceManager::get(table->storage), runtimeStages, VK_ACCESS_2_SHADER_READ_BIT);
+        for (const auto& entry : table->entries)
+            result.buffer(*ResourceManager::get(entry.buffer), runtimeStages, entry.access);
+    }
     const auto resolve = [&](const PipelineResource& resource, VkPipelineStageFlags2 stages, VkAccessFlags2 access) {
         if (const auto* buffer = std::get_if<HardwareBuffer>(&resource))
             result.buffer(*ResourceManager::get(*buffer), stages, access);

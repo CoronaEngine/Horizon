@@ -120,7 +120,11 @@ void test_private_transfers() {
     require_invalid([] { (void)HardwareBuffer::readback(0); }, "accepted an empty readback");
 
     HardwareExecutor gpu;
-    auto device = HardwareBuffer::deviceLocal(5, word, storage);
+    auto device = HardwareBuffer::privateDeviceLocal(5, word, storage);
+    require(device.getElementCount() == 5 && device.getElementSize() == word,
+            "private device buffer lost its dimensions");
+    require_invalid([&] { (void)device.exportBufferMemory(); }, "exported a private device buffer");
+    (void)device.storeReadWriteDescriptor();
     auto result = HardwareBuffer::readback(bytes);
     {
         auto source = expected;

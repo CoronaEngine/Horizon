@@ -67,6 +67,12 @@ public:
         // Read, Write and ReadWrite use storage descriptors. Sampled reads an image through a sampler.
         enum class Use : uint8_t { Read, Write, ReadWrite, Sampled };
 
+        // A host snapshot of address records for runtime shaders. The first
+        // dispatch uploads the records. Each dispatch tracks all referenced
+        // buffers with the access specified by their descriptors.
+        struct BufferPatch;
+        [[nodiscard]] static Descriptor bufferTable(std::vector<std::byte> records, std::vector<BufferPatch> patches);
+
     private:
         friend struct HardwareBuffer;
         friend struct HardwareImage;
@@ -97,6 +103,12 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+
+struct HardwareExecutor::Descriptor::BufferPatch
+{
+    Descriptor buffer;
+    uint32_t offset; // Byte offset of the 64-bit address in the table.
+};
 
 // ================= 对外封装：HardwareBuffer =================
 struct HardwareBuffer
@@ -131,6 +143,9 @@ public:
 
     friend bool operator==(const HardwareBuffer&, const HardwareBuffer&) = default;
     static HardwareBuffer deviceLocal(uint32_t count, uint32_t stride, Usage usage);
+    // Device-local storage for use within one Vulkan device. Allows suballocation
+    // and retains normal shader and transfer usage, but cannot be exported.
+    [[nodiscard]] static HardwareBuffer privateDeviceLocal(uint32_t count, uint32_t stride, Usage usage);
     // Private, mapped transfer buffers. Upload snapshots data before returning.
     // Wait for the GPU copy before calling copyToData on a readback buffer.
     // Both require a nonzero byte count and cannot be exported or bound to shaders.
@@ -336,6 +351,10 @@ public:
         uint32_t pushBytes{}, uniformBytes{};
     };
     explicit ComputePipeline(RuntimeShader shader);
+
+    // Prepare an immutable runtime shader without recording a dispatch. Concurrent
+    // preparation and first use share a single Vulkan pipeline.
+    void prepare() const;
 
     struct Capabilities {
         ktm::uvec3 maxGroupCount{}, maxGroupSize{};

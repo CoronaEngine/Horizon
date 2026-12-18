@@ -20,6 +20,7 @@ struct ComputePipelineVulkan
     explicit ComputePipelineVulkan(EmbeddedShader::ShaderCodeModule module);
     explicit ComputePipelineVulkan(ComputePipeline<>::RuntimeShader shader);
     bool runtime{};
+    void prepare();
 
     // Direct-access methods: bypass string lookup, use pre-resolved metadata
     void setPushConstantDirect(uint64_t byteOffset, const void *data, size_t size, int32_t bindType);

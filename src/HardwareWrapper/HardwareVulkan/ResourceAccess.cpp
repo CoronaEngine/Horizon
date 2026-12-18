@@ -7,6 +7,13 @@
 namespace {
 constexpr size_t memoryBarrierThreshold = 16;
 
+// Vulkan handles may share many low bits due to alignment.
+size_t handleBucket(uint64_t bits, size_t mask)
+{
+    bits = (bits ^ (bits >> 32)) * 0x9e3779b97f4a7c15ULL;
+    return size_t(bits ^ (bits >> 32)) & mask;
+}
+
 // GENERAL is valid for both color output and shader access. An overlapping
 // attachment and another concrete role still require feedback-loop support.
 bool incompatibleImageUses(VkImageLayout a, VkAccessFlags2 accessA, VkImageLayout b, VkAccessFlags2 accessB)
@@ -52,9 +59,7 @@ size_t ResourceAccessList::bucket(const ResolvedResourceUse& use) const
 {
     // Views of one image must probe from the same bucket, even when they
     // cover different ranges. Mix aligned handles before masking low bits.
-    uint64_t bits = use.image ? uint64_t(use.image->imageHandle) : uint64_t(use.buffer);
-    bits = (bits ^ (bits >> 32)) * 0x9e3779b97f4a7c15ULL;
-    return size_t(bits ^ (bits >> 32)) & (slots.size() - 1);
+    return handleBucket(use.image ? uint64_t(use.image->imageHandle) : uint64_t(use.buffer), slots.size() - 1);
 }
 
 void ResourceAccessList::add(const ResolvedResourceUse& use)
@@ -189,6 +194,40 @@ bool ResourceBarrierPlanner::dependency(AccessState& state, VkPipelineStageFlags
     return needed;
 }
 
+void ResourceBarrierPlanner::reserveBuffers(size_t count)
+{
+    if (count <= bufferSlots.size() / 2) return;
+    const auto capacity = std::bit_ceil(std::max<size_t>(8, count));
+    buffers.reserve(capacity);
+    bufferSlots.assign(2 * capacity, 0);
+    const auto mask = bufferSlots.size() - 1;
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        auto pos = handleBucket(uint64_t(buffers[i].handle), mask);
+        while (bufferSlots[pos]) pos = (pos + 1) & mask;
+        bufferSlots[pos] = i + 1;
+    }
+}
+
+ResourceBarrierPlanner::AccessState& ResourceBarrierPlanner::bufferState(VkBuffer handle)
+{
+    const auto mask = bufferSlots.size() - 1;
+    auto pos = handleBucket(uint64_t(handle), mask);
+    while (const auto index = bufferSlots[pos]) {
+        auto& entry = buffers[index - 1];
+        if (entry.handle == handle) return entry.state;
+        pos = (pos + 1) & mask;
+    }
+    // Multiple commands can introduce disjoint sets. Grow on a miss only,
+    // so repeated references to a full table don't force a rehash.
+    if (buffers.size() == bufferSlots.size() / 2) {
+        reserveBuffers(buffers.size() + 1);
+        return bufferState(handle);
+    }
+    buffers.push_back({handle, {}});
+    bufferSlots[pos] = buffers.size();
+    return buffers.back().state;
+}
+
 void ResourceBarrierPlanner::plan(const ResourceAccessList& accesses, ResourceBarriers& result, bool finalCommand)
 {
     result.clear();
@@ -196,6 +235,7 @@ void ResourceBarrierPlanner::plan(const ResourceAccessList& accesses, ResourceBa
     // The first resource access also orders earlier submissions on this queue.
     const bool firstAccess = boundary;
     const bool isolated = firstAccess && finalCommand;
+    if (!isolated) reserveBuffers(accesses.bufferCount());
     if (firstAccess)
     {
         VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -236,7 +276,7 @@ void ResourceBarrierPlanner::plan(const ResourceAccessList& accesses, ResourceBa
             if (isolated) continue; // The boundary barrier covers all prior accesses.
             VkPipelineStageFlags2 sourceStages{};
             VkAccessFlags2 sourceAccess{};
-            if (dependency(buffers[use.buffer], stages, access, sourceStages, sourceAccess))
+            if (dependency(bufferState(use.buffer), stages, access, sourceStages, sourceAccess))
             {
                 const auto acceleration = (access | sourceAccess) & (VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
                                                                      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);

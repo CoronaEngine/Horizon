@@ -119,6 +119,14 @@ HardwareBuffer HardwareBuffer::deviceLocal(uint32_t count, uint32_t stride, Usag
     return result;
 }
 
+HardwareBuffer HardwareBuffer::privateDeviceLocal(uint32_t count, uint32_t stride, Usage usage)
+{
+    HardwareBuffer result;
+    auto& manager = getHardwareContext().getMainDevice()->resourceManager;
+    result.impl_.reset(new Impl(manager.createPrivateDeviceBuffer(count, stride, convertBufferUsage(usage))), releaseBuffer);
+    return result;
+}
+
 HardwareBuffer::HardwareBuffer(uint32_t bufferSize, uint32_t elementSize, Usage usage, const void* data, bool useDedicated)
 {
     auto& manager = getHardwareContext().getMainDevice()->resourceManager;
@@ -220,8 +228,8 @@ HardwareBuffer::ExternalHandle HardwareBuffer::exportBufferMemory(VulkanImportIn
 {
     ExternalHandle winHandle{};
     auto& buffer = requireBuffer(impl_);
-    if (buffer.privateTransfer)
-        throw std::invalid_argument("Private transfer buffers cannot be exported");
+    if (buffer.privateAllocation)
+        throw std::invalid_argument("Private buffers cannot be exported");
     ResourceManager::ExternalMemoryHandle memory_handle = buffer.resourceManager->exportBufferMemory(buffer, info);
 #if _WIN32 || _WIN64
     winHandle.handle = memory_handle.handle;

@@ -261,14 +261,21 @@ int test_buffer_from_subview(HardwareExecutor &gpu) {
     return failures;
 }
 
-int test_deferred_bindless_views(HardwareExecutor &gpu) {
+int test_deferred_bindless_views(HardwareExecutor &gpu, uint padding) {
     const array<uint, 4> input{7u, 13u, 19u, 23u};
-    array<uint, 2> actual{};
+    array<uint, 3> actual{};
     HardwareBuffer output(static_cast<uint32_t>(actual.size()), sizeof(uint), HardwareBuffer::Usage::StorageBuffer);
     BindlessArray bindless;
     {
         HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
+        // Exercise both the inline and shared address tables, including aliases.
+        for (uint i = 0; i < padding; ++i) bindless.emplace(source);
         const auto slot = bindless.emplace(Buffer<uint>{source, 1u, 1u});
+        try {
+            const auto desc = source.storeReadDescriptor();
+            (void)HardwareExecutor::Descriptor::bufferTable(std::vector<std::byte>(16), {{desc, 4}, {desc, 0}});
+            return 1;
+        } catch (const std::invalid_argument &) {}
         // Check the index before validating a replacement. A rejected update
         // must leave the original descriptor and view available for dispatch.
         const auto transfer = HardwareBuffer::readback(sizeof(uint));
@@ -285,11 +292,25 @@ int test_deferred_bindless_views(HardwareExecutor &gpu) {
         };
         auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "bindless-buffer-view-lifetime");
         const ComputePipeline<> shader_pipeline(shader.variant().compute);
-        for (const auto args = shader.encode(1u, output, 0u); const auto &part : args.parts) {
+        for (const auto args = shader.encode(1u, output, 2u); const auto &part : args.parts) {
             gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
                                             args.arguments, args.address_offset, args.pointers);
         }
+        gpu.commit();
+        // Reuse the first snapshot and replace its view while the first
+        // submission still owns it. Neither dispatch may see the new offset.
+        auto original = shader.encode(1u, output, 0u);
+        // A retained table declares indirect accesses without patching any
+        // parameter block, even if its descriptor dies before submission.
+        original.bindings.push_back({HardwareExecutor::Descriptor::bufferTable(
+                                         std::vector<std::byte>(8), {{source.storeReadDescriptor(), 0}}),
+                                     ComputePipeline<>::Target::KeepAlive, UINT32_MAX});
         bindless.set_buffer(slot, Buffer<uint>{source, 3u, 1u});
+        // Encoding freezes the old version, even if its upload happens later.
+        for (const auto &part : original.parts) {
+            gpu << shader_pipeline.dispatch(part.groups, part.push, original.bindings, original.uniform,
+                                            original.arguments, original.address_offset, original.pointers);
+        }
         for (const auto args = shader.encode(1u, output, 1u); const auto &part : args.parts) {
             gpu << shader_pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
                                             args.arguments, args.address_offset, args.pointers);
@@ -305,7 +326,7 @@ int test_deferred_bindless_views(HardwareExecutor &gpu) {
     // Both slot versions and the source buffer must survive until submission completes.
     gpu.commit().wait();
     if (!output.copyToData(actual)) throw std::runtime_error("Failed to read output");
-    return actual[0] != input[1] || actual[1] != input[3];
+    return actual[0] != input[1] || actual[1] != input[3] || actual[2] != input[1];
 }
 
 }// namespace
@@ -320,7 +341,8 @@ int main() {
     total_failures += test_bindless_buffer_capture(gpu);
     total_failures += test_bindless_buffer_param(gpu);
     total_failures += test_buffer_from_subview(gpu);
-    total_failures += test_deferred_bindless_views(gpu);
+    total_failures += test_deferred_bindless_views(gpu, 0u);
+    total_failures += test_deferred_bindless_views(gpu, 31u);
 
     if (total_failures != 0) {
         std::cerr << "[test-buffer-access-modes] failed with " << total_failures << " mismatches" << std::endl;
