@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -25,6 +26,21 @@ class DeviceManager
     {
         std::shared_ptr<std::mutex> queueMutex;
         std::shared_ptr<std::atomic_uint64_t> timelineValue;
+        // Host-observed completion belongs to the physical queue, even when
+        // each submission uses a different executor. Never publish reservations.
+        std::shared_ptr<std::atomic_uint64_t> completedValue = std::make_shared<std::atomic_uint64_t>(0);
+
+        void observeCompletion(uint64_t value) const noexcept
+        {
+            auto known = completedValue->load(std::memory_order_relaxed);
+            while (known < value && !completedValue->compare_exchange_weak(
+                       known, value, std::memory_order_release, std::memory_order_relaxed)) {}
+        }
+
+        bool hasCompleted(uint64_t value) const noexcept
+        {
+            return completedValue->load(std::memory_order_acquire) >= value;
+        }
         VkSemaphore timelineSemaphore{VK_NULL_HANDLE};
         VkFence queueWaitFence{VK_NULL_HANDLE};
         uint32_t queueFamilyIndex = -1;

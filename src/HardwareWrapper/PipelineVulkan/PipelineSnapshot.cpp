@@ -24,6 +24,16 @@ namespace {
 using BindType = EmbeddedShader::ShaderCodeModule::ShaderResources::BindType;
 using Descriptor = HardwareExecutor::Descriptor;
 
+VkAccessFlags2 shaderAccess(Descriptor::Use use)
+{
+    switch (use) {
+    case Descriptor::Use::Read: case Descriptor::Use::Sampled: return VK_ACCESS_2_SHADER_READ_BIT;
+    case Descriptor::Use::Write: return VK_ACCESS_2_SHADER_WRITE_BIT;
+    case Descriptor::Use::ReadWrite: return VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    }
+    throw std::invalid_argument("Invalid shader descriptor access");
+}
+
 Descriptor::Use reflectedUse(EmbeddedShader::Ast::AccessPermissions access, bool sampled)
 {
     using Access = EmbeddedShader::Ast::AccessPermissions;
@@ -115,11 +125,7 @@ PipelineBinding::PipelineBinding(Descriptor::Impl descriptor)
     using Use = Descriptor::Use;
     table = std::holds_alternative<HardwareBuffer>(resource) ? RuntimeShaderLayout::storageBufferSet
           : descriptor.use == Use::Sampled ? RuntimeShaderLayout::sampledImageSet : RuntimeShaderLayout::storageImageSet;
-    switch (descriptor.use) {
-    case Use::Read: case Use::Sampled: access = VK_ACCESS_2_SHADER_READ_BIT; break;
-    case Use::Write: access = VK_ACCESS_2_SHADER_WRITE_BIT; break;
-    case Use::ReadWrite: access = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT; break;
-    }
+    access = shaderAccess(descriptor.use);
 }
 
 void PipelineBinding::applyFieldAccess(uint32_t set, uint32_t binding, EmbeddedShader::Ast::AccessPermissions declared, bool aliased)
@@ -480,27 +486,25 @@ void BindingSnapshot::captureRuntime(VkPipelineStageFlags2 stages, std::vector<u
 
     // Resolve each patch once. The same snapshot owns the handles and declares
     // their access to the barrier planner, including indirect/bindless resources.
-    values.reserve(resources.size() + 1);
-    const auto retain = [&](const HardwareExecutor::Descriptor& descriptor) -> PipelineBinding& {
-        auto& binding = values.emplace_back(descriptor);
-        binding.stages = stages;
-        return binding;
-    };
+    runtimeStages = stages;
+    runtimeUses.reserve(resources.size() + !bytes.empty());
     for (const auto& resource : resources) {
         if (resource.indexMask && (!resource.narrowIndex || (resource.indexMask & RuntimeShaderLayout::indexMask)))
             throw std::invalid_argument("Descriptor tag overlaps the index or is not narrow");
         const auto& native = resource.descriptor.impl_;
-        if (native && native->scene) {
+        if (!native) throw std::invalid_argument("Cannot bind an empty descriptor");
+        if (native->scene) {
             if (resource.narrowIndex || resource.bufferOffset)
                 throw std::invalid_argument("Scene bindings require a full address without offsets");
             const auto address = captureScene(*native->scene, stages);
             if (resource.target != Target::KeepAlive) patch(resource.target, resource.offset, address);
             continue;
         }
-        auto& binding = retain(resource.descriptor);
+        const auto& binding = runtimeUses.emplace_back(native->resource, shaderAccess(native->use));
         if (resource.target == Target::KeepAlive) continue;
         if (auto* buffer = std::get_if<HardwareBuffer>(&binding.resource); buffer && !resource.narrowIndex) {
-            if (resource.bufferOffset >= buffer->getElementCount() * buffer->getElementSize())
+            const auto* value = ResourceManager::get(*buffer);
+            if (resource.bufferOffset >= uint64_t(value->elementCount) * value->elementSize)
                 throw std::out_of_range("Runtime binding starts outside the buffer");
             patch(resource.target, resource.offset, ResourceManager::addressOf(*buffer) + resource.bufferOffset);
             continue;
@@ -512,8 +516,8 @@ void BindingSnapshot::captureRuntime(VkPipelineStageFlags2 stages, std::vector<u
             index = value->resourceManager->storeDescriptor(*value);
         } else {
             auto* image = ResourceManager::get(std::get<HardwareImage>(binding.resource));
-            index = binding.table == RuntimeShaderLayout::sampledImageSet ? image->resourceManager->storeSampledDescriptor(*image)
-                                       : image->resourceManager->storeDescriptor(*image);
+            index = native->use == Descriptor::Use::Sampled ? image->resourceManager->storeSampledDescriptor(*image)
+                                                            : image->resourceManager->storeDescriptor(*image);
         }
         if (static_cast<uint32_t>(index) >= RuntimeShaderLayout::indexMask)
             throw std::out_of_range("Descriptor index exceeds the runtime shader layout");
@@ -530,20 +534,24 @@ void BindingSnapshot::captureRuntime(VkPipelineStageFlags2 stages, std::vector<u
         }
         if (!upload.copyFromData(bytes.data(), bytes.size()))
             throw std::runtime_error("Runtime arguments require a mapped upload buffer");
-        retain(upload.storeReadDescriptor());
+        runtimeUses.emplace_back(std::move(upload), VK_ACCESS_2_SHADER_READ_BIT);
     } else if (!pointers.empty()) throw std::invalid_argument("Argument pointers require argument storage");
 }
 
 void BindingSnapshot::resolveResourceUses(ResourceAccessList& result) const
 {
+    const auto expected = runtimeUses.size() + values.size();
+    if (expected > 8) result.uses.reserve(result.uses.size() + expected);
     if (!scenes.empty()) resolveScenes(result);
-    for (const auto& binding : values) {
-        if (!binding.access) continue;
-        if (const auto* buffer = std::get_if<HardwareBuffer>(&binding.resource))
-            result.buffer(*ResourceManager::get(*buffer), binding.stages, binding.access);
+    const auto resolve = [&](const PipelineResource& resource, VkPipelineStageFlags2 stages, VkAccessFlags2 access) {
+        if (const auto* buffer = std::get_if<HardwareBuffer>(&resource))
+            result.buffer(*ResourceManager::get(*buffer), stages, access);
         else {
-            auto* image = ResourceManager::get(std::get<HardwareImage>(binding.resource));
-            result.image(*image, binding.stages, binding.access, VK_IMAGE_LAYOUT_GENERAL, imageViewRange(*image));
+            auto* image = ResourceManager::get(std::get<HardwareImage>(resource));
+            result.image(*image, stages, access, VK_IMAGE_LAYOUT_GENERAL, imageViewRange(*image));
         }
-    }
+    };
+    for (const auto& use : runtimeUses) resolve(use.resource, runtimeStages, use.access);
+    for (const auto& binding : values)
+        if (binding.access) resolve(binding.resource, binding.stages, binding.access);
 }

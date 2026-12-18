@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <spirv-tools/libspirv.hpp>
 
 #if defined(_MSC_VER)
@@ -74,8 +75,164 @@ EmbeddedShader::ShaderCodeModule compileBufferAccess(std::string body, uint32_t 
             std::move(result.reflections.at(ShaderLanguage::SpirV))};
 }
 
+void test_barrier_coalescing()
+{
+    // These handles are only keys in the CPU planner.
+    std::array<ResourceManager::BufferHardwareWrap, 16> buffers{};
+    for (auto& buffer : buffers) buffer.bufferHandle = reinterpret_cast<VkBuffer>(&buffer);
+    for (bool includeScene : {false, true})
+    {
+        ResourceBarrierPlanner planner;
+        ResourceBarriers barriers;
+        ResourceAccessList writes, reads;
+        for (size_t i = 0; i < 15; ++i) {
+            writes.buffer(buffers[i], VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            reads.buffer(buffers[i], VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+        }
+        if (includeScene) {
+            writes.buffer(buffers.back(), VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                          VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+            reads.buffer(buffers.back(), VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                         VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+        }
+        ResourceManager::ImageHardwareWrap image{};
+        image.imageHandle = reinterpret_cast<VkImage>(&image);
+        reads.image(image, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+        planner.plan(writes, barriers, false);
+        planner.plan(reads, barriers, false);
+        expect(barriers.imageBarriers.size() == 1 && barriers.imageBarriers.front().image == image.imageHandle &&
+               barriers.imageBarriers.front().oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+               barriers.imageBarriers.front().newLayout == VK_IMAGE_LAYOUT_GENERAL,
+               "image transitions stay separate and do not count toward the memory barrier threshold");
+        if (!includeScene) {
+            expect(barriers.memoryBarriers.empty() && barriers.bufferBarriers.size() == 15,
+                   "small batches retain individual buffer barriers");
+            auto wholeBuffers = barriers;
+            auto last = wholeBuffers.bufferBarriers.back();
+            last.buffer = buffers.back().bufferHandle;
+            wholeBuffers.bufferBarriers.push_back(last);
+            wholeBuffers.coalesceMemoryBarriers();
+            expect(wholeBuffers.bufferBarriers.empty() && wholeBuffers.memoryBarriers.size() == 1,
+                   "a full batch of buffer dependencies needs no preexisting global barrier");
+
+            barriers.memoryBarriers.push_back({VK_STRUCTURE_TYPE_MEMORY_BARRIER_2});
+            const auto expectPreserved = [&](auto change) {
+                auto guarded = barriers;
+                change(guarded);
+                guarded.coalesceMemoryBarriers();
+                expect(guarded.bufferBarriers.size() == 15 && guarded.memoryBarriers.size() == 1,
+                       "extended, ownership and partial-range barriers prevent coalescing");
+            };
+            expectPreserved([&](auto& b) { b.memoryBarriers.back().pNext = &image; });
+            expectPreserved([&](auto& b) { b.bufferBarriers.back().pNext = &image; });
+            expectPreserved([](auto& b) { b.bufferBarriers.back().srcQueueFamilyIndex = 0; });
+            expectPreserved([](auto& b) { b.bufferBarriers.back().dstQueueFamilyIndex = 1; });
+            expectPreserved([](auto& b) { b.bufferBarriers.back().offset = 4; });
+            expectPreserved([](auto& b) { b.bufferBarriers.back().size = 4; });
+            continue;
+        }
+        expect(barriers.memoryBarriers.size() == 1 && barriers.bufferBarriers.empty(),
+               "sixteen mixed dependencies coalesce at a single command boundary");
+        const auto& merged = barriers.memoryBarriers.front();
+        expect(merged.srcStageMask == (VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR) &&
+               merged.srcAccessMask == (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR) &&
+               merged.dstStageMask == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) &&
+               merged.dstAccessMask == (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT |
+                                        VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR),
+               "coalescing preserves all producer and consumer scopes");
+
+        ResourceAccessList overwrite;
+        overwrite.buffer(buffers[0], VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        planner.plan(overwrite, barriers, true);
+        expect(barriers.bufferBarriers.size() == 1 && barriers.bufferBarriers.front().buffer == buffers[0].bufferHandle &&
+               (barriers.bufferBarriers.front().srcAccessMask & VK_ACCESS_2_SHADER_READ_BIT),
+               "a later overwrite still depends on the specific buffer's readers");
+    }
+}
+
+void test_access_index()
+{
+    ResourceAccessList list;
+    std::array<ResourceManager::BufferHardwareWrap, 257> buffers{};
+    for (auto& buffer : buffers) buffer.bufferHandle = reinterpret_cast<VkBuffer>(&buffer);
+    ResourceManager::ImageHardwareWrap first{}, alias{}, second{};
+    first.imageHandle = alias.imageHandle = reinterpret_cast<VkImage>(&first);
+    second.imageHandle = reinterpret_cast<VkImage>(&second);
+    constexpr auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    constexpr auto read = VK_ACCESS_2_SHADER_READ_BIT;
+    constexpr auto write = VK_ACCESS_2_SHADER_WRITE_BIT;
+    constexpr VkImageSubresourceRange mip0{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    constexpr VkImageSubresourceRange mip1{VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, 1};
+    for (size_t count : {7, 8, 9, 257, 2, 65}) {
+        list.clear();
+        expect(!list.hasImages(), "the previous command must not leave image aliases behind");
+        for (size_t i = 0; i < count; ++i) list.buffer(buffers[i], compute, read);
+        for (size_t i = count; i > 0; --i)
+            list.buffer(buffers[i - 1], VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        expect(list.uses.size() == count, "aliases must merge across index growth");
+        for (size_t i = 0; i < count; ++i)
+            expect(list.uses[i].buffer == buffers[i].bufferHandle &&
+                   list.uses[i].stages == (compute | VK_PIPELINE_STAGE_2_TRANSFER_BIT) &&
+                   list.uses[i].access == (read | VK_ACCESS_2_TRANSFER_WRITE_BIT),
+                   "merging keeps insertion order and all access scopes");
+
+        list.image(first, compute, read, VK_IMAGE_LAYOUT_GENERAL, mip0);
+        list.image(alias, compute, write, VK_IMAGE_LAYOUT_GENERAL, mip0);
+        list.image(second, compute, read, VK_IMAGE_LAYOUT_GENERAL, mip0);
+        expect(list.hasImages() && list.uses.size() == count + 2 &&
+               list.uses[count].access == (read | write) && list.singleImageUse(list.uses[count]),
+               "equal ranges of the same image must merge across wrappers");
+        list.image(alias, compute, read, VK_IMAGE_LAYOUT_GENERAL, mip1);
+        expect(list.uses.size() == count + 3 && !list.singleImageUse(list.uses[count]) &&
+               !list.singleImageUse(list.uses.back()) && list.singleImageUse(list.uses[count + 1]),
+               "image lookup distinguishes views of one allocation from unrelated images");
+        expect(throws<std::invalid_argument>([&] {
+            list.image(alias, compute, read, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, mip0);
+        }), "indexed image aliases still reject conflicting layouts");
+    }
+
+    ResourceBarrierPlanner planner;
+    ResourceBarriers barriers;
+    list.clear();
+    for (auto& buffer : buffers) list.buffer(buffer, compute, write);
+    planner.plan(list, barriers, false);
+    list.clear();
+    for (size_t i = 0; i + 1 < buffers.size(); ++i) list.buffer(buffers[i], compute, read);
+    list.buffer(buffers.back(), VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    planner.plan(list, barriers, false);
+    expect(barriers.bufferBarriers.empty() && barriers.memoryBarriers.size() == 1 &&
+           (barriers.memoryBarriers.front().dstStageMask & VK_PIPELINE_STAGE_2_TRANSFER_BIT) &&
+           (barriers.memoryBarriers.front().dstAccessMask & VK_ACCESS_2_TRANSFER_READ_BIT),
+           "dependencies after coalescing must still extend the merged barrier");
+    list.clear();
+    list.buffer(buffers.back(), compute, write);
+    planner.plan(list, barriers, true);
+    expect(barriers.bufferBarriers.size() == 1 &&
+           (barriers.bufferBarriers.front().srcAccessMask & VK_ACCESS_2_TRANSFER_READ_BIT),
+           "the last binding must retain its own access history after coalescing");
+}
+
+void test_queue_completion()
+{
+    DeviceManager::QueueUtils queue{}, other{};
+    queue.timelineValue = std::make_shared<std::atomic_uint64_t>(99);
+    auto alias = queue;
+    expect(queue.hasCompleted(0) && !queue.hasCompleted(1), "reservations are not completions");
+    std::thread observer([alias] { alias.observeCompletion(9); });
+    queue.observeCompletion(3);
+    observer.join();
+    alias.observeCompletion(5);
+    expect(queue.hasCompleted(9) && alias.hasCompleted(9) && !queue.hasCompleted(10),
+           "completed values are monotonic and shared across physical queue aliases");
+    expect(!other.hasCompleted(1), "queue completion is isolated from unrelated queues");
+}
+
 void test_cpu()
 {
+    test_queue_completion();
+    test_access_index();
+    test_barrier_coalescing();
     DeviceFeaturesChain original;
     DeviceFeaturesChain copy = original;
     expect(original.getChainHead()->pNext != copy.getChainHead()->pNext, "copied Vulkan features own their chain");

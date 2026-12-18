@@ -56,8 +56,26 @@ HardwareBuffer HardwareBuffer::parameterUpload(uint32_t bytes)
 {
     HardwareBuffer buffer;
     auto& manager = getHardwareContext().getMainDevice()->resourceManager;
-    constexpr auto usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    buffer.impl_.reset(new Impl(manager.createBuffer(1, bytes, usage, true, true, true)), releaseBuffer);
+    buffer.impl_.reset(new Impl(manager.createMappedBuffer(bytes, ResourceManager::MappedBuffer::Parameters)), releaseBuffer);
+    return buffer;
+}
+
+HardwareBuffer HardwareBuffer::upload(uint32_t bytes, const void* data)
+{
+    if (!bytes || !data) throw std::invalid_argument("Upload requires a nonempty source");
+    HardwareBuffer buffer;
+    auto& manager = getHardwareContext().getMainDevice()->resourceManager;
+    buffer.impl_.reset(new Impl(manager.createMappedBuffer(bytes, ResourceManager::MappedBuffer::Upload)), releaseBuffer);
+    manager.writeMapped(*buffer.impl_, data, bytes);
+    return buffer;
+}
+
+HardwareBuffer HardwareBuffer::readback(uint32_t bytes)
+{
+    if (!bytes) throw std::invalid_argument("Readback requires a nonzero size");
+    HardwareBuffer buffer;
+    auto& manager = getHardwareContext().getMainDevice()->resourceManager;
+    buffer.impl_.reset(new Impl(manager.createMappedBuffer(bytes, ResourceManager::MappedBuffer::Readback)), releaseBuffer);
     return buffer;
 }
 
@@ -81,7 +99,12 @@ HardwareExecutor::Command HardwareBuffer::createDeviceLocal(Usage usage, const v
     auto destination = deviceLocal(count, stride, usage);
     HardwareExecutor::Command upload(nullptr);
     if (count) {
-        HardwareBuffer staging(count, stride, Usage::StorageBuffer, data);
+        const uint64_t bytes = uint64_t(count) * stride;
+        // The byte-oriented staging API is 32-bit. Preserve the structured
+        // buffer path for larger count/stride products.
+        auto staging = bytes <= UINT32_MAX
+            ? HardwareBuffer::upload(static_cast<uint32_t>(bytes), data)
+            : HardwareBuffer(count, stride, Usage::StorageBuffer, data);
         upload = staging.copyTo(destination);
     }
     *this = std::move(destination);
@@ -197,6 +220,8 @@ HardwareBuffer::ExternalHandle HardwareBuffer::exportBufferMemory(VulkanImportIn
 {
     ExternalHandle winHandle{};
     auto& buffer = requireBuffer(impl_);
+    if (buffer.privateTransfer)
+        throw std::invalid_argument("Private transfer buffers cannot be exported");
     ResourceManager::ExternalMemoryHandle memory_handle = buffer.resourceManager->exportBufferMemory(buffer, info);
 #if _WIN32 || _WIN64
     winHandle.handle = memory_handle.handle;

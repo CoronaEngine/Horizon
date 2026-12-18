@@ -22,16 +22,18 @@ struct ResourceAccessList
 {
     std::vector<ResolvedResourceUse> uses;
     void clear();
+    bool hasImages() const { return imageCount != 0; }
+    bool singleImageUse(const ResolvedResourceUse& use) const;
     void buffer(ResourceManager::BufferHardwareWrap& value, VkPipelineStageFlags2 stages, VkAccessFlags2 access);
     void image(ResourceManager::ImageHardwareWrap& value, VkPipelineStageFlags2 stages, VkAccessFlags2 access,
                VkImageLayout layout, VkImageSubresourceRange range);
 private:
-    std::unordered_map<VkBuffer, size_t> bufferIndices;
-    using RangeKey = std::tuple<VkImage, VkImageAspectFlags, uint32_t, uint32_t, uint32_t, uint32_t>;
-    std::map<RangeKey, size_t> imageIndices;
-    bool indexed{false};
-    void indexLargeList();
-    static RangeKey key(const ResolvedResourceUse& use);
+    // Index into uses, plus one so zero marks an empty slot. No deletions
+    // within a command. Both arrays retain their capacity across commands.
+    std::vector<size_t> slots;
+    size_t imageCount{};
+    size_t bucket(const ResolvedResourceUse& use) const;
+    void add(const ResolvedResourceUse& use);
 };
 
 struct ResourceBarriers
@@ -39,6 +41,7 @@ struct ResourceBarriers
     std::vector<VkMemoryBarrier2> memoryBarriers;
     std::vector<VkBufferMemoryBarrier2> bufferBarriers;
     std::vector<VkImageMemoryBarrier2> imageBarriers;
+    void coalesceMemoryBarriers();
     void clear()
     {
         memoryBarriers.clear();

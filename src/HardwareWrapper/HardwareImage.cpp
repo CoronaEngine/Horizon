@@ -293,6 +293,6 @@ HardwareExecutor::Command HardwareImage::copyFrom(const void *inputData, uint32_
 {
     if (!inputData || !*this) return HardwareExecutor::Command(nullptr);
     if (imageMip >= impl_->mipLevels) return HardwareExecutor::Command(nullptr);
-    HardwareBuffer stagingBuffer(uploadByteCount(*impl_, imageMip), HardwareBuffer::Usage::StorageBuffer, inputData);
+    auto stagingBuffer = HardwareBuffer::upload(uploadByteCount(*impl_, imageMip), inputData);
     return stagingBuffer.copyTo(*this, 0, imageLayer, imageMip);
 }

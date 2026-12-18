@@ -79,6 +79,7 @@ GPU_WORK = re.compile(
     r"|\b(?:Compute|Raster|RayTrace)Pipeline\s*<\s*>\s*(?!\s*::)(?:\w+|[({])"
     r"|\bmake_(?:shared|unique)\s*<\s*(?:::)?(?:Hardware(?:Buffer|Image)|(?:Compute|Raster|RayTrace)Pipeline\s*<\s*>)\s*>\s*\("
     r"|\b(?:deviceLocal|parameterUpload|createDeviceLocal|capabilities)\s*\("
+    r"|\bHardwareBuffer\s*::\s*(?:upload|readback)\s*\("
     r"|(?:\.|->)\s*(?:dispatch|drawIndexed|copyFrom|copyTo|copyFromData|copyToData|"
     r"getMappedData|flushMapped|commit|present)\s*\(|(?:\.|->)\s*wait\s*\(\s*(?:\)|&)"
 )
@@ -251,6 +252,7 @@ class EdslHardwareBoundary(unittest.TestCase):
             self.assertTrue(violations(snippet), snippet)
         for snippet in ('HardwareExecutor gpu;', 'HardwareBuffer a(4, usage);', 'HardwareImage{info};',
                         'HardwareBuffer::deviceLocal(1, 4, usage);', 'ComputePipeline<> pipeline{code};',
+                        'HardwareBuffer::upload(4, &word);', 'HardwareBuffer::readback(4);',
                         'auto command = pipe.dispatch(groups);', 'gpu.commit().wait();', 'gpu.wait(&producer);',
                         'using C = ::ComputePipeline<>; C pipeline{code};',
                         'auto b = std::make_shared<HardwareBuffer>(n, usage);',

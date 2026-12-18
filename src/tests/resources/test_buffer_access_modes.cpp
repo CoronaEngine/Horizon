@@ -269,6 +269,17 @@ int test_deferred_bindless_views(HardwareExecutor &gpu) {
     {
         HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
         const auto slot = bindless.emplace(Buffer<uint>{source, 1u, 1u});
+        // Check the index before validating a replacement. A rejected update
+        // must leave the original descriptor and view available for dispatch.
+        const auto transfer = HardwareBuffer::readback(sizeof(uint));
+        try {
+            bindless.set_buffer(slot + 1u, transfer);
+            return 1;
+        } catch (const std::out_of_range &) {}
+        try {
+            bindless.set_buffer(slot, transfer);
+            return 1;
+        } catch (const std::invalid_argument &) {}
         Kernel kernel = [&](BufferVar<uint> out, Uint index) {
             out.write(index, bindless.buffer_var<uint>(slot).read(0u));
         };

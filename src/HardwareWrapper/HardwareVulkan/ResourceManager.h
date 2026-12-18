@@ -70,6 +70,8 @@ struct ResourceManager
     void destroyImage(ImageHardwareWrap &image);
 
     // Buffer operations
+    enum class MappedBuffer { Upload, Readback, Parameters };
+    [[nodiscard]] BufferHardwareWrap createMappedBuffer(uint32_t bytes, MappedBuffer kind);
     [[nodiscard]] BufferHardwareWrap createBuffer(uint32_t elementCount,
                                                   uint32_t elementSize,
                                                   VkBufferUsageFlags usage,
@@ -130,7 +132,7 @@ struct ResourceManager
     struct RetireQueue;
     std::unique_ptr<RetireQueue> retireQueue_;
     void captureQueueTimelines(std::vector<VkSemaphore> &semaphores,
-                               std::vector<uint64_t> &values);
+                               std::vector<uint64_t> &values, bool skipCompleted = false);
     void reclaimRetiredResources(bool force = false);
     uint32_t allocateDescriptorIndex(uint32_t binding);
     void reserveDescriptorIndex(uint32_t binding, uint32_t index, int32_t automaticIndex);
@@ -201,11 +203,13 @@ struct HardwareBuffer::Impl
     VkBuffer bufferHandle{VK_NULL_HANDLE};
     VkDeviceAddress deviceAddress{};
     VkBufferUsageFlags bufferUsage{VK_BUFFER_USAGE_FLAG_BITS_MAX_ENUM};
+    uint32_t uploadCapacity{}; // Nonzero only for pool-eligible private VkBuffers.
 
     VmaAllocation bufferAlloc{VK_NULL_HANDLE};
     VmaAllocationInfo bufferAllocInfo{};
     VkDeviceSize exportBufferBytes{}; // Nonzero only for exportable, dedicated allocations.
     bool hostImportedManualBind{false};
+    bool privateTransfer{false};
     std::optional<VkSharingMode> externalSharing;
 
     int32_t bindlessIndex{-1};

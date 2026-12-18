@@ -55,7 +55,8 @@ HardwareExecutorVulkan::~HardwareExecutorVulkan()
 void HardwareExecutorVulkan::cleanupCompletedResources()
 {
     const auto pending = std::find_if(deferredReleaseQueue.begin(), deferredReleaseQueue.end(), [&](const auto& entry) {
-        if (lastCompleted.queue != entry.point.queue || lastCompleted.value < entry.point.value)
+        const auto& queue = *entry.point.queue;
+        if (!queue.hasCompleted(entry.point.value))
         {
             uint64_t completed{};
             const auto result = vkGetSemaphoreCounterValue(hardwareContext->deviceManager.getLogicalDevice(),
@@ -65,9 +66,10 @@ void HardwareExecutorVulkan::cleanupCompletedResources()
                 CFW_LOG_ERROR("Failed to query executor timeline: {}", static_cast<int>(result));
                 return true;
             }
-            lastCompleted = {entry.point.queue, completed};
+            queue.observeCompletion(completed);
+            return completed < entry.point.value;
         }
-        return entry.point.value > lastCompleted.value;
+        return false;
     });
     deferredReleaseQueue.erase(deferredReleaseQueue.begin(), pending);
 }
@@ -79,7 +81,7 @@ void HardwareExecutorVulkan::waitForAllDeferredResources()
     const auto device = hardwareContext->deviceManager.getLogicalDevice();
     const auto timeline = lastSubmission.queue->timelineSemaphore;
     coronaHardwareCheck(waitTimeline(device, timeline, lastSubmission.value));
-    lastCompleted = lastSubmission;
+    lastSubmission.queue->observeCompletion(lastSubmission.value);
     deferredReleaseQueue.clear();
 }
 
@@ -119,7 +121,8 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit(bool submitPendingWaits)
     auto& device = hardwareContext->deviceManager;
     cleanupCompletedResources();
     // Reserve before submission so every submitted command retains its resources on success.
-    deferredReleaseQueue.reserve(deferredReleaseQueue.size() + 1);
+    if (deferredReleaseQueue.size() == deferredReleaseQueue.capacity())
+        deferredReleaseQueue.reserve(std::max<size_t>(1, deferredReleaseQueue.size() * 2));
     std::vector<VkSemaphoreSubmitInfo> waits, signals;
     waits.reserve(waitSemaphores.size() + pendingWaits.size() + 2);
     signals.reserve(signalSemaphores.size() + 1);
@@ -182,10 +185,10 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit(bool submitPendingWaits)
     if (previous >= queue.commandBuffers.size())
     {
         const uint64_t recycleValue = signalValue - queue.commandBuffers.size();
-        if (lastCompleted.queue != &queue || lastCompleted.value < recycleValue)
+        if (!queue.hasCompleted(recycleValue))
         {
             coronaHardwareCheck(waitTimeline(device.logicalDevice, queue.timelineSemaphore, recycleValue));
-            lastCompleted = {&queue, recycleValue};
+            queue.observeCompletion(recycleValue);
         }
     }
 
