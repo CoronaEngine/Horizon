@@ -5,7 +5,9 @@
 #include "HardwareWrapper/HardwareContext.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -13,6 +15,7 @@
 #include <mutex>
 #include <numeric>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 #define VK_NO_PROTOTYPES
@@ -39,11 +42,17 @@ VkDeviceAddress ResourceManager::addressOf(const HardwareBuffer& handle)
 
 struct ResourceManager::RetireQueue
 {
+    static constexpr VkBufferUsageFlags parameterUsage =
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+
     struct Entry
     {
         VkBuffer buffer{VK_NULL_HANDLE};
         VmaAllocation allocation{VK_NULL_HANDLE};
         bool hostImported{false};
+        bool parameters{false};
+        uint32_t uploadCapacity{};
+        VkDeviceAddress uploadAddress{};
         std::shared_ptr<ImageAllocation> image;
         std::vector<VkSemaphore> semaphores;
         std::vector<uint64_t> values;
@@ -58,6 +67,69 @@ struct ResourceManager::RetireQueue
     std::vector<Entry> lost;
     std::jthread worker;
     std::atomic<bool> deviceLost{false};
+
+    // Keep the VkBuffer, its persistent mapping and its address together. No
+    // HardwareBuffer owner, logical range or descriptor survives a cache hit.
+    struct Upload
+    {
+        VkBuffer buffer;
+        VmaAllocation allocation;
+        VmaAllocationInfo info;
+        VkDeviceAddress address;
+    };
+    struct Bucket
+    {
+        std::array<Upload, 64> items;
+        size_t count{};
+        VkDeviceSize bytes{};
+    };
+    static constexpr uint32_t smallest = 256, largest = 4u << 20;
+    static constexpr VkDeviceSize budget = 32u << 20;
+    std::array<Bucket, std::bit_width(largest / smallest)> uploads[2];
+    VkDeviceSize cachedBytes{};
+    bool closed{};
+
+    bool takeUpload(BufferHardwareWrap &buffer, bool parameters)
+    {
+        std::lock_guard lock(mutex);
+        if (closed || deviceLost) throw std::runtime_error("Upload device unavailable");
+        auto &bucket = uploads[parameters][std::countr_zero(buffer.uploadCapacity / smallest)];
+        if (!bucket.count) return false;
+        const auto &item = bucket.items[--bucket.count];
+        bucket.bytes -= item.info.size;
+        cachedBytes -= item.info.size;
+        buffer.bufferHandle = item.buffer;
+        buffer.bufferAlloc = item.allocation;
+        buffer.bufferAllocInfo = item.info;
+        buffer.deviceAddress = item.address;
+        return true;
+    }
+
+    bool cacheUpload(const Entry &entry, const VmaAllocationInfo &info)
+    {
+        std::lock_guard lock(mutex);
+        if (closed || deviceLost) return false;
+        auto &bucket = uploads[entry.parameters][std::countr_zero(entry.uploadCapacity / smallest)];
+        // Count VMA padding too. Bound each class so large, rare uploads
+        // cannot consume the entire shared budget.
+        if (bucket.count == bucket.items.size() || info.size > largest - bucket.bytes ||
+            info.size > budget - cachedBytes) return false;
+        bucket.items[bucket.count++] = {entry.buffer, entry.allocation, info, entry.uploadAddress};
+        bucket.bytes += info.size;
+        cachedBytes += info.size;
+        return true;
+    }
+
+    void drainUploads(VmaAllocator allocator)
+    {
+        // The worker has stopped and the closed cache accepts no further entries.
+        for (auto &kind : uploads)
+            for (auto &bucket : kind)
+                while (bucket.count) {
+                    const auto &item = bucket.items[--bucket.count];
+                    if (!deviceLost) vmaDestroyBuffer(allocator, item.buffer, item.allocation);
+                }
+    }
 };
 
 ResourceManager::ImageAllocation::~ImageAllocation()
@@ -113,6 +185,10 @@ void ResourceManager::initResourceManager(DeviceManager &device, VkInstance inst
 void ResourceManager::cleanUpResourceManager()
 {
     if (retireQueue_) {
+        {
+            std::lock_guard lock(retireQueue_->mutex);
+            retireQueue_->closed = true;
+        }
         retireQueue_->worker.request_stop();
         retireQueue_->cv.notify_all();
         retireQueue_->worker = std::jthread{};
@@ -126,8 +202,10 @@ void ResourceManager::cleanUpResourceManager()
     VkDevice logicalDevice = device->getLogicalDevice();
 
     // 等待设备空闲
-    vkDeviceWaitIdle(logicalDevice);
+    if (vkDeviceWaitIdle(logicalDevice) == VK_ERROR_DEVICE_LOST && retireQueue_)
+        retireQueue_->deviceLost = true;
     reclaimRetiredResources(true);
+    if (retireQueue_) retireQueue_->drainUploads(vmaAllocator);
 
     // 清理bindless描述符相关资源
     for (auto &bindlessDesc : bindlessDescriptors)
@@ -164,16 +242,19 @@ void ResourceManager::cleanUpResourceManager()
     if (mirroredLinearSampler) vkDestroySampler(logicalDevice, std::exchange(mirroredLinearSampler, VK_NULL_HANDLE), nullptr);
 
     // 清理外部内存池（必须在 VMA allocator 之前销毁）
+    // The loss path abandons GPU allocations in reclaimRetiredResources().
+    // VMA must not tear down pools with those live allocations.
+    const bool lost = retireQueue_ && retireQueue_->deviceLost;
     if (exportBufferPool != VK_NULL_HANDLE)
     {
-        vmaDestroyPool(vmaAllocator, exportBufferPool);
+        if (!lost) vmaDestroyPool(vmaAllocator, exportBufferPool);
         exportBufferPool = VK_NULL_HANDLE;
     }
 
     // 清理 VMA 分配器
     if (vmaAllocator != VK_NULL_HANDLE)
     {
-        vmaDestroyAllocator(vmaAllocator);
+        if (!lost) vmaDestroyAllocator(vmaAllocator);
         vmaAllocator = VK_NULL_HANDLE;
     }
 
@@ -182,6 +263,7 @@ void ResourceManager::cleanUpResourceManager()
     deviceMemorySize = 0;
     hostSharedMemorySize = 0;
     multiInstanceMemorySize = 0;
+    retireQueue_.reset();
 }
 
 void ResourceManager::createVmaAllocator(VkInstance instance)
@@ -726,6 +808,64 @@ void ResourceManager::destroyImage(ImageHardwareWrap &image)
     retireQueue_->entries.push_back(std::move(entry));
 }
 
+ResourceManager::BufferHardwareWrap ResourceManager::createMappedBuffer(uint32_t bytes, MappedBuffer kind)
+{
+    const bool parameters = kind == MappedBuffer::Parameters;
+    const bool readback = kind == MappedBuffer::Readback;
+    BufferHardwareWrap buffer{};
+    buffer.device = device;
+    buffer.resourceManager = this;
+    buffer.elementCount = 1;
+    buffer.elementSize = bytes;
+    if (!bytes) return buffer;
+    buffer.bufferUsage = parameters ? RetireQueue::parameterUsage :
+                         readback ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    buffer.privateTransfer = true;
+
+    // Only the physical buffer is rounded. Copy validation, flushes and the
+    // public view always use the caller's byte count, even when reusing a slot.
+    const VkDeviceSize required = parameters ? (VkDeviceSize(bytes) + 3) & ~VkDeviceSize(3) : bytes;
+    if (!readback && required <= RetireQueue::largest) {
+        buffer.uploadCapacity = std::bit_ceil(std::max(bytes, RetireQueue::smallest));
+        if (retireQueue_->takeUpload(buffer, parameters)) return buffer;
+    }
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = buffer.uploadCapacity ? buffer.uploadCapacity : required;
+    info.usage = buffer.bufferUsage;
+    setQueueFamilies(info, queueFamilies);
+
+    VmaAllocationCreateInfo allocation{};
+    allocation.usage = parameters ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+    allocation.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                       (readback ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
+                                 : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
+    if (parameters) allocation.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+
+    auto allocate = [&] {
+        return vmaCreateBuffer(vmaAllocator, &info, &allocation, &buffer.bufferHandle,
+                               &buffer.bufferAlloc, &buffer.bufferAllocInfo);
+    };
+    auto result = allocate();
+    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST && info.size != required) {
+        // A request that fitted before pooling must still work under pressure.
+        buffer.uploadCapacity = 0;
+        info.size = required;
+        result = allocate();
+    }
+    if (result == VK_ERROR_DEVICE_LOST) retireQueue_->deviceLost = true;
+    else if (parameters && result != VK_SUCCESS)
+        return createBuffer(1, bytes, buffer.bufferUsage, true, true);
+    coronaHardwareCheck(result);
+    if (parameters && buffer.uploadCapacity) {
+        // Even without our exportable fallback, VMA may have selected a
+        // dedicated allocation. Only keep private parameter suballocations.
+        VmaAllocationInfo2 details{};
+        vmaGetAllocationInfo2(vmaAllocator, buffer.bufferAlloc, &details);
+        if (details.dedicatedMemory) buffer.uploadCapacity = 0;
+    }
+    return buffer;
+}
+
 ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t elementCount,
                                                                   uint32_t elementSize,
                                                                   VkBufferUsageFlags usage,
@@ -910,6 +1050,15 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement
     entry.buffer = buffer.bufferHandle;
     entry.allocation = buffer.bufferAlloc;
     entry.hostImported = buffer.hostImportedManualBind;
+    if (retirement == BufferRetirement::QueueTimelines && buffer.uploadCapacity &&
+        buffer.privateTransfer && !entry.hostImported && !buffer.exportBufferBytes &&
+        !buffer.externalSharing && buffer.bindlessIndex < 0 &&
+        (buffer.bufferUsage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT ||
+         buffer.bufferUsage == RetireQueue::parameterUsage)) {
+        entry.uploadCapacity = buffer.uploadCapacity;
+        entry.parameters = buffer.bufferUsage == RetireQueue::parameterUsage;
+        entry.uploadAddress = buffer.deviceAddress;
+    }
 
     buffer.bufferHandle = VK_NULL_HANDLE;
     buffer.bufferAlloc = VK_NULL_HANDLE;
@@ -917,13 +1066,17 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement
     buffer.hostImportedManualBind = false;
     retireDescriptorIndex(storageBufferBinding, buffer.bindlessIndex);
 
-    if (retirement == BufferRetirement::LastCommand) {
-        // As in reclaimRetiredResources(), avoid touching VMA on a lost device.
-        if (retireQueue_ && retireQueue_->deviceLost.load(std::memory_order_relaxed)) return;
-    } else if (retireQueue_ && device && device->getLogicalDevice() != VK_NULL_HANDLE) {
-        captureQueueTimelines(entry.semaphores, entry.values);
+    if (retireQueue_ && retireQueue_->deviceLost) return;
+    if (retirement == BufferRetirement::QueueTimelines && retireQueue_ && device &&
+        device->getLogicalDevice() != VK_NULL_HANDLE) {
+        // Pending and replayable commands hold the last owner. Its release
+        // alone is not a fence (e.g. executor teardown after a failed wait).
+        captureQueueTimelines(entry.semaphores, entry.values, entry.uploadCapacity != 0);
+        if (entry.uploadCapacity && entry.semaphores.empty() &&
+            retireQueue_->cacheUpload(entry, buffer.bufferAllocInfo)) return;
     }
     if (entry.semaphores.empty()) {
+        if (retireQueue_ && retireQueue_->deviceLost) return;
         if (entry.hostImported) {
             vkDestroyBuffer(device->getLogicalDevice(), entry.buffer, nullptr);
             vmaFreeMemory(vmaAllocator, entry.allocation);
@@ -937,14 +1090,14 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement
 }
 
 void ResourceManager::captureQueueTimelines(std::vector<VkSemaphore> &semaphores,
-                                             std::vector<uint64_t> &values)
+                                             std::vector<uint64_t> &values, bool skipCompleted)
 {
     if (device == nullptr) return;
     const auto add = [&](const std::vector<DeviceManager::QueueUtils> &queues) {
         for (const auto &queue : queues) {
             if (queue.timelineSemaphore != VK_NULL_HANDLE && queue.timelineValue) {
                 const uint64_t value = queue.timelineValue->load(std::memory_order_acquire);
-                if (value > 0) {
+                if (value > 0 && !(skipCompleted && queue.hasCompleted(value))) {
                     semaphores.push_back(queue.timelineSemaphore);
                     values.push_back(value);
                 }
@@ -963,20 +1116,31 @@ void ResourceManager::reclaimRetiredResources(bool force)
     {
         std::lock_guard lock(retireQueue_->mutex);
         auto &entries = retireQueue_->entries;
-        for (auto it = entries.begin(); it != entries.end();) {
-            bool done = force;
+        if (entries.empty()) return;
+        bool lost = retireQueue_->deviceLost.load(std::memory_order_relaxed);
+        // Retirement snapshots often cover the same queue values. A stale
+        // observation can only defer reclamation until the next sweep.
+        std::unordered_map<VkSemaphore, uint64_t> observed;
+        auto pending = entries.begin();
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            bool done = force || lost;
             if (!done) {
                 done = true;
                 for (std::size_t index = 0; index < it->semaphores.size(); ++index) {
-                    uint64_t completed = 0;
-                    const VkResult result = vkGetSemaphoreCounterValue(
-                        device->getLogicalDevice(), it->semaphores[index], &completed);
-                    if (result == VK_ERROR_DEVICE_LOST) {
-                        retireQueue_->deviceLost = true;
-                        done = true;
-                        break;
+                    const auto semaphore = it->semaphores[index];
+                    auto [value, first] = observed.try_emplace(semaphore, 0);
+                    if (first) {
+                        uint64_t completed = 0;
+                        const VkResult result = vkGetSemaphoreCounterValue(
+                            device->getLogicalDevice(), semaphore, &completed);
+                        if (result == VK_ERROR_DEVICE_LOST) {
+                            lost = true;
+                            retireQueue_->deviceLost = true;
+                            break;
+                        }
+                        if (result == VK_SUCCESS) value->second = completed;
                     }
-                    if (result != VK_SUCCESS || completed < it->values[index]) {
+                    if (value->second < it->values[index]) {
                         done = false;
                         break;
                     }
@@ -984,19 +1148,27 @@ void ResourceManager::reclaimRetiredResources(bool force)
             }
             if (done) {
                 ready.push_back(std::move(*it));
-                it = entries.erase(it);
             } else {
-                ++it;
+                if (pending != it) *pending = std::move(*it);
+                ++pending;
             }
         }
+        entries.erase(pending, entries.end());
     }
     const bool lost = retireQueue_->deviceLost.load(std::memory_order_relaxed);
     for (auto &entry : ready) {
         if (lost) {
             // Vulkan/VMA calls on a lost device can fault: leak the GPU side.
+            // Disarm the shared owner before its last reference is released.
+            if (entry.image) entry.image->image = VK_NULL_HANDLE;
             continue;
         }
         if (entry.buffer != VK_NULL_HANDLE) {
+            if (!force && entry.uploadCapacity) {
+                VmaAllocationInfo info{};
+                vmaGetAllocationInfo(vmaAllocator, entry.allocation, &info);
+                if (retireQueue_->cacheUpload(entry, info)) continue;
+            }
             if (entry.hostImported) {
                 vkDestroyBuffer(device->getLogicalDevice(), entry.buffer, nullptr);
                 vmaFreeMemory(vmaAllocator, entry.allocation);

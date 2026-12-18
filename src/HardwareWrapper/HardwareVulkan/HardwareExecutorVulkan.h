@@ -109,16 +109,12 @@ struct HardwareExecutorVulkan
         {
             throw std::invalid_argument("Hardware context cannot be null");
         }
-        // 预分配以减少重分配
-        deferredReleaseQueue.reserve(128);
     }
 
     // 兼容旧代码的构造函数，但建议逐步废弃，建议在调用处显式传递
     explicit HardwareExecutorVulkan()
         : hardwareContext(getHardwareContext().getMainDevice())
     {
-        // 预分配以减少重分配
-        deferredReleaseQueue.reserve(128);
     }
 
     ~HardwareExecutorVulkan();
@@ -203,7 +199,6 @@ struct HardwareExecutorVulkan
     void cleanupCompletedResources();
     std::vector<SubmissionPoint> pendingWaits; // Freeze the exact submissions at wait() time.
     SubmissionPoint lastSubmission; // Published only after a successful queue submission.
-    SubmissionPoint lastCompleted;  // Observed from the device or a successful host wait.
 };
 
 struct HardwareExecutor::Impl

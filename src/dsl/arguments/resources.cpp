@@ -157,15 +157,16 @@ MemoryBlock BindlessArray::memory_block() const {
 void BindlessArray::Slots::encode(detail::Parameters &params, detail::Target target, uint32_t offset) const {
     using detail::Target;
     static_assert(sizeof(ByteBufferDesc) == 24 && sizeof(TextureDesc) == 24 && sizeof(BindlessArrayDesc) == 24);
+    params.bindings.reserve(params.bindings.size() + buffers.size() + images2d.size() + images3d.size());
     if (!buffers.empty()) {
         auto start = params.allocate(buffers.size(), sizeof(ByteBufferDesc));
         params.pointers.push_back({target, offset, start});
         for (const auto &entry : buffers) {
-            if (entry.buffer) {
-                const ByteBufferDesc record{0, detail::checked_dimension(entry.offset), entry.bytes};
+            if (entry.descriptor) {
+                const ByteBufferDesc record{0, detail::checked_dimension(entry.range.offset), entry.range.bytes};
                 std::memcpy(params.arguments.data() + start, &record, sizeof(record));
                 // Indirect slots may alias and can be reached through arbitrary indices.
-                params.bindings.push_back({entry.buffer.storeReadWriteDescriptor(), Target::Arguments, start});
+                params.bindings.push_back({*entry.descriptor, Target::Arguments, start});
             }
             start += sizeof(ByteBufferDesc);
         }

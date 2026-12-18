@@ -41,6 +41,14 @@ private:
 struct BindingSnapshot
 {
     std::vector<PipelineBinding> values;
+    // Runtime dispatches patch their arguments at capture, so only ownership
+    // and access survive until recording. All entries share the shader stages.
+    struct RuntimeUse {
+        PipelineResource resource;
+        VkAccessFlags2 access;
+    };
+    std::vector<RuntimeUse> runtimeUses;
+    VkPipelineStageFlags2 runtimeStages{};
     using Scene = RayTracePipeline<>::AccelerationStructure;
     std::vector<std::pair<Scene, VkPipelineStageFlags2>> scenes;
     VkDeviceAddress captureScene(const Scene& scene, VkPipelineStageFlags2 stages);

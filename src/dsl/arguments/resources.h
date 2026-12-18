@@ -232,9 +232,18 @@ public:
 };
 
 class BindlessArray {
+    // Validate storage usage at insertion. Dispatch copies the immutable handle,
+    // so replacing a slot cannot change a command that was already encoded.
+    struct BufferSlot {
+        detail::BufferRange range;
+        std::optional<HardwareExecutor::Descriptor> descriptor;
+        explicit BufferSlot(const detail::BufferRange &value) : range(value) {
+            if (range.buffer) descriptor = range.buffer.storeReadWriteDescriptor();
+        }
+    };
     struct Slots {
         BindlessArrayDesc record{};
-        std::vector<detail::BufferRange> buffers;
+        std::vector<BufferSlot> buffers;
         std::vector<detail::ImageBinding> images2d, images3d;
         void encode(detail::Parameters &params, detail::Target target, uint32_t offset) const;
     };
@@ -247,7 +256,7 @@ public:
     template<typename T>
     size_t emplace(const detail::BufferArgument<T> &buffer) {
         check_capacity(slots_->buffers.size());
-        slots_->buffers.push_back(buffer.range_);
+        slots_->buffers.emplace_back(buffer.range_);
         return slots_->buffers.size() - 1u;
     }
     size_t emplace(const HardwareBuffer &buffer) { return emplace(ByteBuffer{buffer}); }
@@ -255,7 +264,8 @@ public:
     size_t emplace(const DynamicBuffer<T> &buffer) { return emplace(buffer.byte_view()); }
     template<typename T>
     void set_buffer(size_t index, const detail::BufferArgument<T> &buffer) {
-        slots_->buffers.at(index) = buffer.range_;
+        auto &slot = slots_->buffers.at(index);
+        slot = BufferSlot{buffer.range_};
     }
     void set_buffer(size_t index, const HardwareBuffer &buffer) { set_buffer(index, ByteBuffer{buffer}); }
     template<typename T>
@@ -270,7 +280,7 @@ public:
     [[nodiscard]] uint buffer_num() const noexcept { return static_cast<uint>(slots_->buffers.size()); }
     [[nodiscard]] uint texture2d_num() const noexcept { return static_cast<uint>(slots_->images2d.size()); }
     [[nodiscard]] uint texture3d_num() const noexcept { return static_cast<uint>(slots_->images3d.size()); }
-    [[nodiscard]] ByteBuffer byte_buffer_view(uint index) const { return ByteBuffer(slots_->buffers.at(index)); }
+    [[nodiscard]] ByteBuffer byte_buffer_view(uint index) const { return ByteBuffer(slots_->buffers.at(index).range); }
 
     [[nodiscard]] const Expression *expression() const noexcept {
         const CapturedResource &captured_resource = Function::current()->get_captured_resource(Type::of<decltype(*this)>(),

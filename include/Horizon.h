@@ -131,6 +131,11 @@ public:
 
     friend bool operator==(const HardwareBuffer&, const HardwareBuffer&) = default;
     static HardwareBuffer deviceLocal(uint32_t count, uint32_t stride, Usage usage);
+    // Private, mapped transfer buffers. Upload snapshots data before returning.
+    // Wait for the GPU copy before calling copyToData on a readback buffer.
+    // Both require a nonzero byte count and cannot be exported or bound to shaders.
+    [[nodiscard]] static HardwareBuffer upload(uint32_t bytes, const void* data);
+    [[nodiscard]] static HardwareBuffer readback(uint32_t bytes);
     HardwareBuffer() = default;
     HardwareBuffer(uint32_t bufferSize, uint32_t elementSize, Usage usage, const void* data = nullptr, bool useDedicated = true);
 

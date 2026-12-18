@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -18,6 +19,146 @@ void require(bool condition, const char *message) {
         std::cerr << "host-transfer-order: " << message << std::endl;
         std::exit(EXIT_FAILURE);
     }
+}
+
+void require_invalid(auto operation, const char *message) {
+    try {
+        operation();
+    } catch (const std::invalid_argument &) {
+        return;
+    }
+    require(false, message);
+}
+
+void test_upload_reuse() {
+    constexpr uint32_t bytes = 512;
+    std::array<uint8_t, bytes + 1> data{};
+    data.fill(0x3c);
+    auto seed = HardwareBuffer::upload(257, data.data());
+    const auto address = seed.getMappedData();
+    seed = {};
+
+    auto result = HardwareBuffer::readback(bytes);
+    auto larger = HardwareBuffer::upload(bytes + 1, data.data());
+    require(result.getMappedData() != address && larger.getMappedData() != address,
+            "an incompatible allocation consumed a cached upload");
+    data.fill(0x75);
+    auto staged = HardwareBuffer::upload(bytes, data.data());
+    require(staged.getMappedData() == address, "same-class uploads did not reuse their mapping");
+    auto replay = staged.copyTo(result);
+    staged = {};
+    data.fill(0xad);
+    auto delayed = HardwareBuffer::upload(bytes, data.data());
+    require(delayed.getMappedData() != address, "reused an upload retained by an unqueued copy");
+    HardwareExecutor gpu;
+    gpu << replay;
+    gpu.commit().wait();
+    auto retained = HardwareBuffer::upload(bytes, data.data());
+    require(retained.getMappedData() != address, "a wait invalidated a replayable upload");
+    gpu << result.fill(0) << std::move(replay);
+    gpu.commit();
+    auto pending = HardwareBuffer::upload(bytes, data.data());
+    require(pending.getMappedData() != address, "reused a submitted upload before completion");
+    gpu.wait();
+    std::array<uint8_t, bytes> actual{};
+    require(result.copyToData(actual) && std::ranges::all_of(actual, [](auto b) { return b == 0x75; }),
+            "replaying a pooled upload lost the original snapshot");
+
+    // Reusing the larger backing store must not expose its padding to copies.
+    constexpr uint32_t logical = 260;
+    auto smaller = HardwareBuffer::upload(logical, data.data());
+    require(smaller.getMappedData() == address, "completed upload did not return to the pool");
+    require(smaller.getElementCount() == 1 && smaller.getElementSize() == logical &&
+                !smaller.copyFromData(data.data(), logical + 1) && !smaller.copyToData(actual),
+            "host access exceeded the logical size of a pooled upload");
+    try {
+        gpu << smaller.copyTo(result, 0, 0, logical + 4);
+        require(false, "a buffer copy read pooled padding");
+    } catch (const std::out_of_range &) {}
+    HardwareImage image(66u, 1u, HardwareImage::Format::RGBA8_UINT);
+    try {
+        gpu << smaller.copyTo(image);
+        require(false, "an image copy read pooled padding");
+    } catch (const std::out_of_range &) {}
+    gpu << result.fill(0) << smaller.copyTo(result);
+    gpu.commit().wait();
+    require(result.copyToData(actual), "pooled upload readback failed");
+    for (size_t i = 0; i < actual.size(); ++i)
+        require(actual[i] == (i < logical ? 0xad : 0), "a pooled upload changed the requested range");
+}
+
+void test_concurrent_uploads() {
+    constexpr uint32_t count = 8;
+    std::array<std::future<HardwareBuffer>, count> workers;
+    for (uint32_t i = 0; i < count; ++i) {
+        workers[i] = std::async(std::launch::async, [i] {
+            HardwareBuffer staged;
+            for (uint32_t j = 0; j < 32; ++j) {
+                const auto value = 100 * i + j;
+                staged = HardwareBuffer::upload(sizeof(value), &value);
+            }
+            return staged;
+        });
+    }
+    HardwareExecutor gpu;
+    auto result = HardwareBuffer::readback(count * sizeof(uint32_t));
+    for (uint32_t i = 0; i < count; ++i)
+        gpu << workers[i].get().copyTo(result, 0, i * sizeof(uint32_t));
+    gpu.commit().wait();
+    std::array<uint32_t, count> words{};
+    require(result.copyToData(words), "concurrent upload readback failed");
+    for (uint32_t i = 0; i < count; ++i)
+        require(words[i] == 100 * i + 31, "concurrent uploads shared an active slot");
+}
+
+void test_private_transfers() {
+    constexpr uint32_t word = sizeof(uint32_t);
+    constexpr std::array expected{0x12345678u, 0xabcdef12u, 0x87654321u};
+    constexpr uint32_t bytes = expected.size() * word;
+    require_invalid([] { (void)HardwareBuffer::upload(word, nullptr); }, "accepted a null upload");
+    require_invalid([&] { (void)HardwareBuffer::upload(0, expected.data()); }, "accepted an empty upload");
+    require_invalid([] { (void)HardwareBuffer::readback(0); }, "accepted an empty readback");
+
+    HardwareExecutor gpu;
+    auto device = HardwareBuffer::deviceLocal(5, word, storage);
+    auto result = HardwareBuffer::readback(bytes);
+    {
+        auto source = expected;
+        auto staged = HardwareBuffer::upload(bytes, source.data());
+        source.fill(0);
+        require(staged.getMappedData() && result.getMappedData(), "private transfer is not mapped");
+        require_invalid([&] { (void)staged.exportBufferMemory(); }, "exported a private upload");
+        require_invalid([&] { (void)result.exportBufferMemory(); }, "exported a private readback");
+        require_invalid([&] { (void)staged.storeReadDescriptor(); }, "bound an upload to a shader");
+        require_invalid([&] { (void)result.storeWriteDescriptor(); }, "bound a readback to a shader");
+        require_invalid([&] { gpu << device.copyTo(staged, 0, 0, bytes); }, "copied into an upload");
+        require_invalid([&] { gpu << result.copyTo(device); }, "copied from a readback");
+        gpu << staged.copyTo(device, 0, word, bytes);
+    }
+    // Only the queued command retains the upload. Use a nonzero device offset.
+    gpu << device.copyTo(result, word, 0, bytes);
+    gpu.commit().wait();
+    auto actual = expected;
+    actual.fill(0);
+    require(result.copyToData(actual) && actual == expected, "private transfer lost its snapshot");
+
+    HardwareBuffer initialized;
+    auto initial = expected;
+    gpu << initialized.createDeviceLocal(storage, initial.data(), initial.size(), word);
+    initial.fill(0);
+    gpu << initialized.copyTo(result);
+    gpu.commit().wait();
+    actual.fill(0);
+    require(initialized.getElementCount() == expected.size() && initialized.getElementSize() == word &&
+                result.copyToData(actual) && actual == expected, "device-local initialization lost its layout or bytes");
+
+    // The same transfer-only mappings must also work with image copy commands.
+    HardwareImage image(3u, 1u, HardwareImage::Format::RGBA8_UINT);
+    result = HardwareBuffer::readback(bytes);
+    gpu << HardwareBuffer::upload(bytes, expected.data()).copyTo(image) << image.copyTo(result);
+    gpu.commit().wait();
+    actual.fill(0);
+    require(result.copyToData(actual) && actual == expected, "private image transfer changed the pixels");
 }
 
 template<typename Resource, typename T>
@@ -91,6 +232,9 @@ std::vector<Pixel> texture_pixels(uint32_t count) {
 }// namespace
 
 int main() {
+    test_upload_reuse();
+    test_concurrent_uploads();
+    test_private_transfers();
     {
         constexpr uint32_t count = 17u;
         std::vector<uint32_t> values(count);
