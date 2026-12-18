@@ -132,15 +132,18 @@ int transformed_scene(std::string_view which) {
     HardwareBuffer meta_sentinel(vector<uint4>(read_meta.size(), make_uint4(0xcdcdcdcdu)), test::storage);
     auto run = [&](const auto &shader, TraceMode mode, const auto &pipeline) {
         check_mode(shader, mode, expected_mode(mode, caps));
+        auto record_trace = [&](const auto &active) {
+            const auto args = shader.encode(dim, accel, produced, hits, metadata, distances);
+            for (const auto &part : args.parts)
+                gpu << active.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                       args.arguments, args.address_offset, args.pointers);
+        };
         auto render = [&] {
             gpu << hit_sentinel.copyTo(hits) << meta_sentinel.copyTo(metadata) << meta_sentinel.copyTo(consumed);
             for (const auto &part : produce_args.parts)
                 gpu << produce_pipeline.dispatch(part.groups, part.push, produce_args.bindings, produce_args.uniform,
                                                  produce_args.arguments, produce_args.address_offset, produce_args.pointers);
-            const auto args = shader.encode(dim, accel, produced, hits, metadata, distances);
-            for (const auto &part : args.parts)
-                gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
-                                         args.arguments, args.address_offset, args.pointers);
+            record_trace(pipeline);
             for (const auto &part : consume_args.parts)
                 gpu << consume_pipeline.dispatch(part.groups, part.push, consume_args.bindings, consume_args.uniform,
                                                  consume_args.arguments, consume_args.address_offset, consume_args.pointers);
@@ -160,6 +163,23 @@ int transformed_scene(std::string_view which) {
             }
         };
         verify();
+        if (which == "pipeline") {
+            // The command owns the pipeline and its SBT even if the public
+            // pipeline goes out of scope before submission or before wait().
+            for (bool submit_first : {false, true}) {
+                gpu << hit_sentinel.copyTo(hits) << meta_sentinel.copyTo(metadata);
+                {
+                    RayTracePipeline<> temporary(shader.variant().rays);
+                    record_trace(temporary);
+                    if (submit_first) gpu.commit();
+                }
+                if (!submit_first) gpu.commit();
+                gpu.wait();
+                require(hits.copyToData(read_hits), "failed to read transient pipeline hits");
+                require(metadata.copyToData(read_meta), "failed to read transient pipeline metadata");
+                test::validate_scene(scene, dim, rays, read_hits, read_meta);
+            }
+        }
         if (which == "query" || which == "pipeline" || which == "software") {
             scene.transforms[1][3].x -= 1.4f;
             scene.transforms[1][3].z += .6f;
@@ -194,12 +214,7 @@ int transformed_scene(std::string_view which) {
         if (which == "performance") {
             constexpr uint repeats = 16u;
             auto start = Clock::now();
-            for (uint i = 0; i < repeats; ++i) {
-                const auto args = shader.encode(dim, accel, produced, hits, metadata, distances);
-                for (const auto &part : args.parts)
-                    gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
-                                             args.arguments, args.address_offset, args.pointers);
-            }
+            for (uint i = 0; i < repeats; ++i) record_trace(pipeline);
             gpu.commit().wait();
             require(hits.copyToData(read_hits), "failed to read hits");
             require(metadata.copyToData(read_meta), "failed to read metadata");
