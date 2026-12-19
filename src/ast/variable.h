@@ -18,10 +18,7 @@ enum struct Usage : uint32_t {
     WRITE = 1 << 1,
     READ_WRITE = READ | WRITE,
     // Keep the read/write bits when combining texture operations across calls.
-    SAMPLED = READ | (1 << 2),
-    READ_TEXEL = READ | (1 << 3),
-    WRITE_UINT = WRITE | (1 << 4),
-    WRITE_UINT2 = WRITE | (1 << 5)
+    SAMPLED = READ | (1 << 2)
 };
 
 // The storage/role of a variable in the shader interface.  Tag describes the

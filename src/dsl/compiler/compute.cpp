@@ -96,6 +96,7 @@ struct KernelCode {
     uint3 group, grid;
     ktm::uvec3 limits;
     ShaderExecutionMode mode;
+    bool sampled_texture_inputs = false;
     std::mutex mutex;
     std::map<string, KernelVariant> variants;
 
@@ -150,6 +151,18 @@ shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabil
         throw std::out_of_range("EDSL workgroup exceeds device limits");
     kernel->group = group;
     kernel->grid = kernel->mode == ShaderExecutionMode::Compute ? fn->grid_dim() : make_uint3(0u);
+    if (options.sampled_texture_inputs) {
+        // A callable can read both a read-only and a writable argument. Keep
+        // the general load for the whole kernel if any texture is read/write.
+        auto in_place = [](const Variable &v) {
+            return v.type()->is_texture() && has_usage(v.usage(), Usage::READ_WRITE);
+        };
+        for (const auto &v : fn->arguments())
+            if (in_place(v)) options.sampled_texture_inputs = false;
+        for (const auto &r : fn->captured_resources())
+            if (in_place(r.expression()->variable())) options.sampled_texture_inputs = false;
+        kernel->sampled_texture_inputs = options.sampled_texture_inputs;
+    }
     ShaderCompilationContext context{options, kernel->mode, name};
     if (AstToSlangSource::has_host_branches(*fn)) {
         if (native) throw std::invalid_argument("Branch pruning is unsupported with native ray tracing");
@@ -178,12 +191,12 @@ const KernelVariant &select_variant(KernelCode &kernel) {
 }
 
 DispatchArguments encode_dispatches(const KernelCode &code, ShaderArgumentPack &pack, uint3 dim,
-                                    const std::vector<std::byte> &uniforms, const HardwareBuffer &locks) {
+                                    const std::vector<std::byte> &uniforms) {
     using Layout = ShaderParameterLayout;
     const auto &fn = *code.function;
     const auto &layout = code.layout;
     for (const auto &resource : fn.captured_resources()) pack.push_memory_block(resource.block());
-    Parameters params(locks, code.mode == ShaderExecutionMode::ComputeSoftwareTrace);
+    Parameters params(code.mode == ShaderExecutionMode::ComputeSoftwareTrace);
     params.push.resize(layout.push_bytes());
     params.uniform = uniforms;
     const bool inline_args = layout.is_inline();
@@ -206,7 +219,10 @@ DispatchArguments encode_dispatches(const KernelCode &code, ShaderArgumentPack &
         if (Layout::size(type->tag())) {
             if (index >= pack.resources().size() || pack.resources()[index].first != offset)
                 throw std::invalid_argument("Resource argument does not match the kernel signature");
-            params.capture(type, target, checked_dimension(base + offset), variable.usage(),
+            auto usage = variable.usage();
+            if (code.sampled_texture_inputs && type->is_texture() && usage == Usage::READ)
+                usage = Usage::SAMPLED;
+            params.capture(type, target, checked_dimension(base + offset), usage,
                            pack.resources()[index++].second);
         }
         offset += Layout::size(type);

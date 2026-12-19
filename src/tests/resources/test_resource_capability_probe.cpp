@@ -128,129 +128,94 @@ int probe_narrow_channels(std::ostream &diagnostics) {
     return failures;
 }
 
-// DSL integer surface accesses use sizeof(Word) byte-x, independently of the
-// image's storage channels. Use raw words (including NaN payloads and signed
-// zero) so a float conversion or an incorrect texel coordinate cannot pass.
-template<typename Word, uint Dimension>
-int probe_uint_reinterpret(PixelStorage storage, std::ostream &diagnostics) {
-    constexpr uint word_channels = type_dimension_v<Word>;
-    constexpr uint3 extent = make_uint3(16u, 3u, Dimension == 2u ? 1u : 2u);
-    const uint storage_channels = 1u << (uint(storage) % 3u);
-    const uint component_bytes = storage <= PixelStorage::BYTE4 ? 1u : 4u;
-    const uint row_accesses = extent.x * storage_channels * component_bytes / sizeof(Word);
-    const uint count = row_accesses * extent.y * extent.z;
-    constexpr uint patterns[] = {0u, 0x80000000u, 0x7fc12345u, 0xffc54321u,
-                                 1u, 0x007fffffu, 0x00800000u, 0x7f800000u,
-                                 0xff800000u, 0x3f800000u, 0xdeadbeefu, 0xabcdef01u};
-    vector<Word> source(count), values(count), cleared(count), downloaded(count);
-    vector<uint3> coordinates;
-    for (uint z = 0; z < extent.z; ++z)
-        for (uint y = 0; y < extent.y; ++y)
-            for (uint x = 0; x < row_accesses; ++x) {
-                const uint i = uint(coordinates.size());
-                coordinates.push_back(make_uint3(x, y, z));
-                for (uint c = 0; c < word_channels; ++c) {
-                    component(source[i], c) = patterns[(i * word_channels + c) % 12u];
-                    component(values[i], c) = patterns[(i * word_channels + c + 5u) % 12u];
-                }
-            }
-    const auto info = test::texture_info(extent, Dimension, storage);
-    HardwareImage input_image(info), target_image(info);
-    TextureArg<Dimension> input{input_image, storage}, target{target_image, storage};
-    HardwareBuffer positions(coordinates, storage_buffer);
-    HardwareBuffer replacement(values, storage_buffer);
-    HardwareBuffer output(count * 2u, sizeof(Word), storage_buffer);
+// Access width selects channels within one texel. Only odd columns are
+// copied, so neighboring columns must keep every original bit.
+template<typename Pixel, typename Value, uint Dimension>
+int probe_uint_texels(std::ostream &diagnostics) {
+    constexpr uint channels = type_dimension_v<Pixel>;
+    constexpr uint value_channels = type_dimension_v<Value>;
+    constexpr auto storage = PixelStorageImpl<Pixel>::storage;
+    constexpr uint3 extent = make_uint3(8u, 3u, Dimension == 2u ? 1u : 2u);
+    constexpr uint count = extent.x * extent.y * extent.z;
+    vector<Pixel> source(count), initial(count), downloaded(count);
+    for (uint i = 0; i < count; ++i) {
+        for (uint c = 0; c < channels; ++c) {
+            // Distinct high bits and low bits also catch a round trip through float.
+            component(source[i], c) = 0xfedc0001u + 17u * i + c;
+            component(initial[i], c) = 0x89ab0001u + 13u * i + c;
+        }
+    }
+
     using TextureVar = std::conditional_t<Dimension == 2u, Texture2DVar, Texture3DVar>;
-    // BindlessArrayTexture exposes sampling only; raw surface reads use the
-    // public typed texture argument API. Bindless sampling is covered above.
-    Kernel writer = [](TextureVar input, TextureVar target, BufferVar<uint3> positions,
-                       BufferVar<Word> replacement, BufferVar<Word> out, Uint count) {
-        Uint i = dispatch_id();
-        // Every tested count is 3 * 2^k, hence 37 is coprime. Unlike 97,
-        // it also permutes the 48/96-element cases instead of becoming identity.
-        i = (i * 37u) % count;
-        Uint3 p = positions.read(i);
+    Kernel kernel = [](TextureVar input, TextureVar target, BufferVar<Value> out) {
+        Uint3 p = dispatch_idx();
         if constexpr (Dimension == 2u) {
-            out.write(i, input.template read<Word>(p.x, p.y));
-            target.write(replacement.read(i), p.x, p.y);
+            Uint2 xy = p.xy();
+            Var<Value> value = input.template read<Value>(xy);
+            out.write(dispatch_id(), value);
+            $if(p.x % 2u == 1u) { target.write(xy, value); };
         } else {
-            out.write(i, input.template read<Word>(p.x, p.y, p.z));
-            target.write(replacement.read(i), p.x, p.y, p.z);
+            Var<Value> value = input.template read<Value>(p.x, p.y, p.z);
+            out.write(dispatch_id(), value);
+            $if(p.x % 2u == 1u) { target.write(p.x, p.y, p.z, value); };
         }
     };
-    writer.function()->set_block_dim(32u);
-    Kernel reader = [](TextureVar target, BufferVar<uint3> positions, BufferVar<Word> out, Uint count) {
-        Uint i = dispatch_id();
-        Uint3 p = positions.read(i);
-        if constexpr (Dimension == 2u)
-            out.write(count + i, target.template read<Word>(p.x, p.y));
-        else
-            out.write(count + i, target.template read<Word>(p.x, p.y, p.z));
-    };
-    auto write_shader = compile_kernel(writer, ComputePipeline<>::capabilities(), "resource-probe-uint-surface-write");
-    if (component_bytes == sizeof(uint) && word_channels < storage_channels)
-        write_shader.texture_locks = HardwareBuffer(std::vector<uint>(TextureDesc::write_lock_count), storage_buffer);
-    const ComputePipeline<> write_pipeline{write_shader.variant().compute};
-    auto read_shader = compile_kernel(reader, ComputePipeline<>::capabilities(), "resource-probe-uint-surface-read");
-    const ComputePipeline<> read_pipeline{read_shader.variant().compute};
-    vector<Word> actual(count * 2u);
-    HardwareExecutor gpu;
-    gpu << input_image.copyFrom(source.data());
-    int failures = 0;
-    // Permuted invocations write independent components of a wider texel,
-    // including components reached by different 32-thread workgroups.
-    // Repeat after clearing to catch lost read/modify/write updates and locks
-    // left held by an earlier dispatch. No accesses overlap at byte granularity.
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "resource-probe-uint-texels");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    auto info = test::texture_info(extent, Dimension, storage);
+    info.usage = HardwareImage::Usage::StorageImage;
+    HardwareImage target_image(info);
+    TextureArg<Dimension> target{target_image, storage};
+    HardwareBuffer output(count, sizeof(Value), storage_buffer);
     HardwareBuffer readback(target_image.transferByteSize(), storage_buffer);
-    for (uint iteration = 0; iteration < 3u; ++iteration) {
-        gpu << target_image.copyFrom(cleared.data());
-        const auto write_args = write_shader.encode(count, input, target, positions, replacement, output, count);
-        for (const auto &part : write_args.parts)
-            gpu << write_pipeline.dispatch(part.groups, part.push, write_args.bindings, write_args.uniform,
-                                           write_args.arguments, write_args.address_offset, write_args.pointers);
-        const auto read_args = read_shader.encode(count, target, positions, output, count);
-        for (const auto &part : read_args.parts)
-            gpu << read_pipeline.dispatch(part.groups, part.push, read_args.bindings, read_args.uniform,
-                                          read_args.arguments, read_args.address_offset, read_args.pointers);
+    vector<Value> actual(count);
+    int failures = 0;
+    for (const auto usage : {HardwareImage::Usage::SampledImage, HardwareImage::Usage::StorageImage}) {
+        info.usage = usage;
+        HardwareImage input_image(info);
+        TextureArg<Dimension> input{input_image, storage};
+        HardwareExecutor gpu;
+        gpu << input_image.copyFrom(source.data()) << target_image.copyFrom(initial.data());
+        const auto args = shader.encode(extent, input, target, output);
+        for (const auto &part : args.parts)
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
         gpu << target_image.copyTo(readback);
         gpu.commit().wait();
-        if (!output.copyToData(actual) ||
-            !readback.copyToData(downloaded))
+        if (!output.copyToData(actual) || !readback.copyToData(downloaded))
             throw std::runtime_error("Texture test readback failed");
-        auto compare = [&](uint actual_value, uint expected, uint index, uint channel, uint path) {
-            if (actual_value == expected) return;
-            if (failures < 12)
-                diagnostics << "REINTERPRET_MISMATCH dimension=" << Dimension << " format=" << uint(storage)
-                            << " word_channels=" << word_channels << " iteration=" << iteration
-                            << " index=" << index << " channel=" << channel << " path=" << path
-                            << " actual=" << actual_value << " expected=" << expected << '\n';
-            ++failures;
-        };
-        for (uint i = 0; i < count; ++i)
-            for (uint c = 0; c < word_channels; ++c) {
-                const uint expected_source = component(source[i], c);
-                const uint expected_target = component(values[i], c);
-                compare(component(actual[i], c), expected_source, i, c, 0u);
-                compare(component(actual[count + i], c), expected_target, i, c, 1u);
-                compare(component(downloaded[i], c), expected_target, i, c, 2u);
+
+        for (uint i = 0; i < count; ++i) {
+            const bool changed = (i % extent.x) % 2u == 1u;
+            for (uint c = 0; c < value_channels; ++c) {
+                const uint expected = c < channels ? component(source[i], c) : 0u;
+                failures += component(actual[i], c) != expected;
             }
+            for (uint c = 0; c < channels; ++c) {
+                const uint value = c < value_channels ? component(source[i], c) : 0u;
+                const uint expected = changed ? value : component(initial[i], c);
+                failures += component(downloaded[i], c) != expected;
+            }
+        }
     }
-    diagnostics << "REINTERPRET dimension=" << Dimension << " format=" << uint(storage)
-                << " word_channels=" << word_channels << " row_accesses=" << row_accesses
-                << " tested_words=" << count * word_channels << " oracle_failures=" << failures << '\n';
+    diagnostics << "TEXELS dimension=" << Dimension << " format=" << uint(storage)
+                << " value_channels=" << value_channels << " tested_texels=" << 2u * count
+                << " oracle_failures=" << failures << '\n';
     return failures;
 }
 
 template<uint Dimension>
-int probe_uint_reinterpret_formats(std::ostream &diagnostics) {
+int probe_uint_formats(std::ostream &diagnostics) {
     int failures = 0;
-    for (PixelStorage storage : {PixelStorage::BYTE1, PixelStorage::BYTE2, PixelStorage::BYTE4,
-                                 PixelStorage::FLOAT1, PixelStorage::FLOAT2, PixelStorage::FLOAT4,
-                                 PixelStorage::UINT1, PixelStorage::UINT2, PixelStorage::UINT4}) {
-        failures += probe_uint_reinterpret<uint, Dimension>(storage, diagnostics);
-        failures += probe_uint_reinterpret<uint2, Dimension>(storage, diagnostics);
-        failures += probe_uint_reinterpret<uint4, Dimension>(storage, diagnostics);
-    }
+    failures += probe_uint_texels<uint, uint, Dimension>(diagnostics);
+    failures += probe_uint_texels<uint, uint2, Dimension>(diagnostics);
+    failures += probe_uint_texels<uint, uint4, Dimension>(diagnostics);
+    failures += probe_uint_texels<uint2, uint, Dimension>(diagnostics);
+    failures += probe_uint_texels<uint2, uint2, Dimension>(diagnostics);
+    failures += probe_uint_texels<uint2, uint4, Dimension>(diagnostics);
+    failures += probe_uint_texels<uint4, uint, Dimension>(diagnostics);
+    failures += probe_uint_texels<uint4, uint2, Dimension>(diagnostics);
+    failures += probe_uint_texels<uint4, uint4, Dimension>(diagnostics);
     return failures;
 }
 
@@ -370,14 +335,14 @@ int probe_linear_fraction(std::ostream &diagnostics) {
 int main(int argc, char **argv) {
     if (argc != 3 || std::strcmp(argv[1], "--case") != 0) {
         std::cerr << "Usage: test_resource_capability_probe --case "
-                     "texture-buffer-view-offset|texture-narrow-channels|texture-linear-fraction|texture-uint-reinterpret\n";
+                     "texture-buffer-view-offset|texture-narrow-channels|texture-linear-fraction|texture-uint-texels\n";
         return 2;
     }
     const bool view = std::strcmp(argv[2], "texture-buffer-view-offset") == 0;
     const bool narrow = std::strcmp(argv[2], "texture-narrow-channels") == 0;
     const bool fraction = std::strcmp(argv[2], "texture-linear-fraction") == 0;
-    const bool reinterpret = std::strcmp(argv[2], "texture-uint-reinterpret") == 0;
-    if (!view && !narrow && !fraction && !reinterpret) {
+    const bool texels = std::strcmp(argv[2], "texture-uint-texels") == 0;
+    if (!view && !narrow && !fraction && !texels) {
         std::cerr << "Unknown resource probe case: " << argv[2] << '\n';
         return 2;
     }
@@ -397,9 +362,9 @@ int main(int argc, char **argv) {
             failures += probe_narrow_channels<float2, 3u>(diagnostics);
             failures += probe_narrow_channels<uchar, 3u>(diagnostics);
             failures += probe_narrow_channels<uchar2, 3u>(diagnostics);
-        } else if (reinterpret) {
-            failures += probe_uint_reinterpret_formats<2u>(diagnostics);
-            failures += probe_uint_reinterpret_formats<3u>(diagnostics);
+        } else if (texels) {
+            failures += probe_uint_formats<2u>(diagnostics);
+            failures += probe_uint_formats<3u>(diagnostics);
         } else {
             failures += probe_linear_fraction<2u>(diagnostics);
             failures += probe_linear_fraction<3u>(diagnostics);

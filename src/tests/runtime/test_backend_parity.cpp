@@ -499,8 +499,8 @@ void test_texture_formats() {
     HardwareBuffer integer_output(2u, sizeof(uint4), storage);
     Kernel kernel = [](Texture2DVar byte_tex, Texture3DVar uint_tex, BufferVar<float4> out, BufferVar<uint4> uint_out) {
         Uint i = dispatch_id();
-        byte_tex.write(make_float4(0.25f, 0.5f, 0.75f, 1.f), make_uint2(i, 0u));
-        uint_tex.write(make_uint4(0xf0000000u + i, 2u, 3u, 4u), make_uint3(i, 0u, 0u));
+        byte_tex.write(make_uint2(i, 0u), make_float4(0.25f, 0.5f, 0.75f, 1.f));
+        uint_tex.write(make_uint3(i, 0u, 0u), make_uint4(0xf0000000u + i, 2u, 3u, 4u));
         out.write(i, byte_tex.read<float4>(make_uint2(i, 0u)));
         uint_out.write(i, uint_tex.read<uint4>(make_uint3(i, 0u, 0u)));
     };

@@ -27,8 +27,7 @@ public:
     void set(const Var<T> &uniform, const T &value) {
         uniforms().set_value(values_, uniform.expression(), &value, sizeof(T), "Raster");
     }
-    // Masked texture writes share the initially zeroed lock table used by compute.
-    [[nodiscard]] detail::DrawArguments parameters(const HardwareBuffer &texture_locks = {}) const;
+    [[nodiscard]] detail::DrawArguments parameters() const;
 
 private:
     [[nodiscard]] const UniformLayout &uniforms() const;

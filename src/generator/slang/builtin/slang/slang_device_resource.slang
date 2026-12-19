@@ -9,7 +9,7 @@ struct OCTextureDesc {
     uint64_t tex_index;
     uint64_t surf_index;
     uint pixel_storage;
-    uint write_lock_index;
+    uint padding;
 };
 struct OCBindlessArrayDesc {
     uint64_t buffer_slot;

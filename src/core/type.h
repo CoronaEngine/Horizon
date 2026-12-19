@@ -648,12 +648,10 @@ struct BindlessArrayDesc {
 };
 
 struct TextureDesc {
-    // Masked texel writes hash into a power-of-two table shared by all dispatches.
-    static constexpr uint32_t write_lock_count = 1u << 16;
     handle_ty texture{};
     handle_ty surface{};
     PixelStorage pixel_storage{};
-    uint32_t write_lock_index{}; // Patched with the lock buffer descriptor at dispatch.
+    uint32_t padding{};
 };
 
 template<typename T = std::byte>

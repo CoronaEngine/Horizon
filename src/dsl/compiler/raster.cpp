@@ -109,9 +109,9 @@ const UniformLayout &RasterProgram::uniforms() const {
     return stages_->uniforms;
 }
 
-detail::DrawArguments RasterProgram::parameters(const HardwareBuffer &texture_locks) const {
+detail::DrawArguments RasterProgram::parameters() const {
     const auto &layout = uniforms();
-    detail::Parameters params(texture_locks);
+    detail::Parameters params;
     params.push = values_;
     params.uniform.resize(layout.resource_size);
     // Captured resources occupy independent slots in vertex-then-fragment order.

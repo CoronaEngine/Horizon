@@ -298,127 +298,59 @@ struct EnableTextureReadAndWrite {
     static_assert(Dim == 2 || Dim == 3, "The dimension of texture must be 2 or 3!");
     static constexpr CallOp Read = Dim == 2 ? CallOp::TEX2D_READ : CallOp::TEX3D_READ;
     static constexpr CallOp Write = Dim == 2 ? CallOp::TEX2D_WRITE : CallOp::TEX3D_WRITE;
-    [[nodiscard]] T *self() noexcept { return static_cast<T *>(this); }
-    [[nodiscard]] const T *self() const noexcept { return static_cast<const T *>(this); }
+private:
+    template<typename P>
+    static constexpr bool pixel_coord = Dim == 2 ? is_general_integer_vector2_v<remove_device_t<P>>
+                                                  : is_general_integer_vector3_v<remove_device_t<P>>;
+
+    template<typename V>
+    static constexpr bool texel = (is_float_element_expr_v<V> || is_uint_element_expr_v<V> || is_uchar_element_expr_v<V>) &&
+                                  (is_scalar_expr_v<V> || is_vector2_expr_v<V> || is_vector4_expr_v<V>);
+
+public:
+    // Integer coordinates always select one texel, regardless of the value width.
+    template<typename Output, typename Pixel>
+    requires(pixel_coord<Pixel> && texel<Output>)
+    OC_NODISCARD auto read(const Pixel &pixel) const noexcept {
+        const auto *texture = static_cast<const T *>(this)->expression();
+        texture->mark(Usage::READ);
+        return eval<Output>(Function::current()->call_builtin(
+            Type::of<Output>(), Read, {texture, OC_EXPR(decay_swizzle(pixel))}));
+    }
 
     template<typename Output, typename X, typename Y>
-    requires(is_all_integral_expr_v<X, Y>)
+    requires(Dim == 2 && is_integral_expr_v<X> && is_integral_expr_v<Y> && texel<Output>)
     OC_NODISCARD auto read(const X &x, const Y &y) const noexcept {
-        const CallExpr *expr = Function::current()->call_builtin(Type::of<Output>(), Read,
-                                                                 {self()->expression(), OC_EXPR(x), OC_EXPR(y)},
-                                                                 {Type::of<Output>()});
-        self()->expression()->mark(Usage::READ_TEXEL);
-        return eval<Output>(expr);
+        return read<Output>(make_int2(x, y));
     }
 
     template<typename Output, typename X, typename Y, typename Z>
-    requires(is_all_integral_expr_v<X, Y, Z>)
+    requires(Dim == 3 && is_integral_expr_v<X> && is_integral_expr_v<Y> && is_integral_expr_v<Z> && texel<Output>)
     OC_NODISCARD auto read(const X &x, const Y &y, const Z &z) const noexcept {
-        static_assert(Dim == 3,"This method only available on 3D tex");
-        const CallExpr *expr = Function::current()->call_builtin(Type::of<Output>(), Read,
-                                                                 {self()->expression(), OC_EXPR(x), OC_EXPR(y), OC_EXPR(z)},
-                                                                 {Type::of<Output>()});
-        self()->expression()->mark(Usage::READ_TEXEL);
-        return eval<Output>(expr);
+        return read<Output>(make_int3(x, y, z));
     }
 
-    template<typename Target, typename XY>
-    requires((is_general_integer_vector2_v<remove_device_t<XY>>) &&
-             (is_uchar_element_expr_v<Target> || is_float_element_expr_v<Target> || is_uint_element_expr_v<Target>))
-    OC_NODISCARD auto read(const XY &xy) const noexcept {
-        return [&]<typename Arg>(const Arg &arg) {
-            return read<Target>(arg.x, arg.y);
-        }(decay_swizzle(xy));
-    }
-
-    template<typename Target, typename XYZ>
-    requires((is_general_int_vector3_v<remove_device_t<XYZ>> || is_general_uint_vector3_v<remove_device_t<XYZ>>) &&
-             (is_uchar_element_expr_v<Target> || is_float_element_expr_v<Target> || is_uint_element_expr_v<Target>))
-    OC_NODISCARD auto read(const XYZ &xyz) const noexcept {
-        return [&]<typename Arg>(const Arg &arg) {
-            return read<Target>(arg.x, arg.y, arg.z);
-        }(decay_swizzle(xyz));
-    }
-
-private:
-    // Only unsigned one- and two-word stores can update part of a texel.
-    template<class Val>
-    static constexpr Usage write_usage() noexcept {
-        if constexpr (is_uint_element_expr_v<Val>) {
-            if constexpr (type_dimension_v<expr_value_t<Val>> == 1) return Usage::WRITE_UINT;
-            if constexpr (type_dimension_v<expr_value_t<Val>> == 2) return Usage::WRITE_UINT2;
-        }
-        return Usage::WRITE;
-    }
-
-public:
-    template<typename X, typename Y, typename Val>
-    requires(is_all_integral_expr_v<X, Y> &&
-             (is_uchar_element_expr_v<Val> ||
-              is_float_element_expr_v<Val> || is_uint_element_expr_v<Val>))
-    void write(const Val &elm, const X &x, const Y &y) noexcept {
-        const CallExpr *expr = Function::current()->call_builtin(nullptr, Write,
-                                                                 {self()->expression(),
-                                                                  OC_EXPR(elm), OC_EXPR(x), OC_EXPR(y)});
-        self()->expression()->mark(write_usage<Val>());
-        Function::current()->expr_statement(expr);
-    }
-
-    template<typename X, typename Y, typename Z, typename Val>
-    requires(is_all_integral_expr_v<X, Y, Z> &&
-             (is_uchar_element_expr_v<Val> ||
-              is_float_element_expr_v<Val> || is_uint_element_expr_v<Val>))
-    void write(const Val &elm, const X &x, const Y &y, const Z &z) noexcept {
-        static_assert(Dim == 3,"This method only available on 3D tex");
-        const CallExpr *expr = Function::current()->call_builtin(nullptr, Write,
-                                                                 {self()->expression(),
-                                                                  OC_EXPR(elm), OC_EXPR(x), OC_EXPR(y), OC_EXPR(z)});
-        self()->expression()->mark(write_usage<Val>());
-        Function::current()->expr_statement(expr);
-    }
-
-    template<typename XYZ, typename Val>
-    requires(is_general_integer_vector3_v<remove_device_t<XYZ>>)
-    void write(const Val &elm, const XYZ &xyz) noexcept {
-        [&]<typename Arg>(const Arg &arg) {
-            write(elm, arg.x, arg.y, arg.z);
-        }(decay_swizzle(xyz));
-    }
-
-    template<typename XY, typename Val>
-    requires(is_general_integer_vector2_v<remove_device_t<XY>>)
-    void write(const Val &elm, const XY &xy) noexcept {
-        [&]<typename Arg>(const Arg &arg) {
-            write(elm, arg.x, arg.y);
-        }(decay_swizzle(xy));
-    }
-
-    // Native typed access. The texture descriptor must be uniform and
-    // callers must supply in-bounds coordinates and the matching numeric type.
-    template<typename Output, typename XY>
-    requires(Dim == 2 && is_general_integer_vector2_v<remove_device_t<XY>> &&
-             (is_float_element_expr_v<Output> || is_uint_element_expr_v<Output>))
-    [[nodiscard]] Var<Output> read_native(const XY &pixel) const noexcept {
-        const Expression *texture = self()->expression();
-        texture->mark(Usage::SAMPLED);
-        static_assert(std::is_same_v<Output, float> || std::is_same_v<Output, float2> ||
-                      std::is_same_v<Output, float4> || std::is_same_v<Output, uint> ||
-                      std::is_same_v<Output, uint2> || std::is_same_v<Output, uint4>,
-                      "Unsupported native texture access type");
-        return eval<Output>(Function::current()->call_builtin(
-            Type::of<Output>(), CallOp::TEX2D_READ_NATIVE, {texture, OC_EXPR(pixel)}));
-    }
-
-    // Store the entire texel through the actual float/uint image view.
-    template<typename XY, typename Value>
-    requires(Dim == 2 && is_general_integer_vector2_v<remove_device_t<XY>> &&
-             (is_float_element_expr_v<Value> || is_uint_element_expr_v<Value>))
-    void write_native(const XY &pixel, const Value &value) const noexcept {
-        const Expression *texture = self()->expression();
+    // Writes replace the entire texel. Unspecified channels are zero.
+    template<typename Pixel, typename Value>
+    requires(pixel_coord<Pixel> && texel<Value>)
+    void write(const Pixel &pixel, const Value &value) const noexcept {
+        const auto *texture = static_cast<const T *>(this)->expression();
         texture->mark(Usage::WRITE);
         auto *function = Function::current();
-        function->expr_statement(function->call_builtin(nullptr, CallOp::TEX2D_WRITE_NATIVE,
-                                                         {texture, OC_EXPR(pixel), OC_EXPR(value)}));
+        function->expr_statement(function->call_builtin(
+            nullptr, Write, {texture, OC_EXPR(decay_swizzle(pixel)), OC_EXPR(decay_swizzle(value))}));
+    }
+
+    template<typename X, typename Y, typename Value>
+    requires(Dim == 2 && is_integral_expr_v<X> && is_integral_expr_v<Y> && texel<Value>)
+    void write(const X &x, const Y &y, const Value &value) const noexcept {
+        write(make_int2(x, y), value);
+    }
+
+    template<typename X, typename Y, typename Z, typename Value>
+    requires(Dim == 3 && is_integral_expr_v<X> && is_integral_expr_v<Y> && is_integral_expr_v<Z> && texel<Value>)
+    void write(const X &x, const Y &y, const Z &z, const Value &value) const noexcept {
+        write(make_int3(x, y, z), value);
     }
 };
 

@@ -107,7 +107,7 @@ int test_texture_param(HardwareExecutor &gpu) {
                                          value.x * 2.f,
                                          value.y + parity,
                                          value.w + value.x - value.z * 0.5f);
-        output.write(transformed, xy);
+        output.write(xy, transformed);
     };
 
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_texture_param");
@@ -181,16 +181,16 @@ int test_host_image_sampler(HardwareExecutor &gpu) {
         output.write(4u, mirrored.sample(4, -0.75f, 0.5f).as_vec4());
         output.write(5u, wrapped.sample(4, -0.75f, 0.5f).as_vec4());
         output.write(6u, wrapped.read<float4>(0u, 0u));
-        output.write(7u, mirrored.read_native<float4>(make_uint2(1u, 0u)));
+        output.write(7u, mirrored.read<float4>(make_uint2(1u, 0u)));
         output.write(8u, wrapped3d.read<float4>(1u, 0u, 0u));
         output.write(9u, wrapped3d.sample(4, 1.25f, 0.5f, 0.5f).as_vec4());
         output.write(10u, wrapped3d.sample(4, 0.375f, 0.5f, 0.5f).as_vec4());
         output.write(11u, single.sample(4, 0.5f, 0.5f).as_vec4());
         output.write(12u, single.read<float4>(0u, 0u));
-        output.write(13u, single.read_native<float4>(make_uint2(0u, 0u)));
+        output.write(13u, single.read<float4>(make_int2(0, 0)));
         output.write(14u, color.sample(4, 0.5f, 0.5f).as_vec4());
         output.write(15u, color.read<float4>(0u, 0u));
-        output.write(16u, color.read_native<float4>(make_uint2(0u, 0u)));
+        output.write(16u, color.read<float4>(make_uint2(0u, 0u)));
     };
     auto shader = compile_kernel(sample, ComputePipeline<>::capabilities(), "test_host_image_sampler");
     const ComputePipeline<> pipeline{shader.variant().compute};
@@ -245,14 +245,15 @@ int test_sampled_only_views(HardwareExecutor &gpu) {
     Kernel read = [&](Texture2DVar input, Texture2DVar missing) {
         Uint2 p = dispatch_idx().xy();
         values.write(p.x, input.read<float4>(p));
-        values.write(p.x + 2u, input.read_native<float4>(p));
+        values.write(p.x + 2u, input.read<float4>(p.x, p.y));
         values.write(p.x + 4u, volume.read<float4>(0u, 0u, p.x));
         values.write(p.x + 6u, missing.read<float4>(p));
-        values.write(p.x + 8u, missing.read_native<float4>(p));
+        values.write(p.x + 8u, missing.read<float4>(p.x, p.y));
         integers.write(p.x, ids.read<uint>(p));
-        integers.write(p.x + 2u, ids.read_native<uint>(p));
+        integers.write(p.x + 2u, ids.read<uint>(p.x, p.y));
     };
-    auto shader = compile_kernel(read, ComputePipeline<>::capabilities(), "test_sampled_only_views");
+    const ShaderCompileOptions sampled_inputs{.sampled_texture_inputs = true};
+    auto shader = compile_kernel(read, ComputePipeline<>::capabilities(), "test_sampled_only_views", sampled_inputs);
     const ComputePipeline<> pipeline{shader.variant().compute};
     float4 actual[10]{};
     uint actual_ids[4]{};
@@ -291,7 +292,7 @@ int test_sampled_only_views(HardwareExecutor &gpu) {
         } catch (const std::invalid_argument &) {
         }
     };
-    Kernel store = [](Texture2DVar output) { output.write(make_float4(1.f), 0u, 0u); };
+    Kernel store = [](Texture2DVar output) { output.write(0u, 0u, make_float4(1.f)); };
     auto writer = compile_kernel(store, ComputePipeline<>::capabilities(), "test_invalid_texture_write");
     reject_binding("read-only argument", writer, colors);
     reject_binding("empty argument", writer, Texture2D{});
@@ -299,13 +300,13 @@ int test_sampled_only_views(HardwareExecutor &gpu) {
     reject_binding("depth attachment", writer, depth);
     HardwareImage sampled_volume(HardwareImage::CreateInfo{
         .width = 1u, .height = 1u, .format = HardwareImage::Format::RGBA32_FLOAT, .depth = 2u});
-    Kernel store_volume = [](Texture3DVar output) { output.write(make_float4(1.f), 0u, 0u, 0u); };
+    Kernel store_volume = [](Texture3DVar output) { output.write(0u, 0u, 0u, make_float4(1.f)); };
     auto volume_writer = compile_kernel(store_volume, ComputePipeline<>::capabilities(), "test_invalid_volume_write");
     reject_binding("read-only volume", volume_writer, sampled_volume);
     reject_binding("sRGB volume", volume_writer, volume);
-    Kernel store_native = [&] { ids.write_native(make_uint2(0u), 1u); };
-    auto native_writer = compile_kernel(store_native, ComputePipeline<>::capabilities(), "test_read_only_native_write");
-    reject_binding("read-only native capture", native_writer);
+    Kernel store_ids = [&] { ids.write(make_uint2(0u), 1u); };
+    auto id_writer = compile_kernel(store_ids, ComputePipeline<>::capabilities(), "test_read_only_uint_write");
+    reject_binding("read-only uint capture", id_writer);
 
     // A write to one caller argument must not turn a shared reader into a writer.
     Kernel combine = [](Texture2DVar dst, Texture2DVar src) {
@@ -314,14 +315,13 @@ int test_sampled_only_views(HardwareExecutor &gpu) {
         };
         Float4 a = load(Texture2DVar{dst.expression()});
         Float4 b = load(Texture2DVar{src.expression()});
-        dst.write(a + b, 0u, 0u);
+        dst.write(0u, 0u, a + b);
     };
-    auto add = compile_kernel(combine, ComputePipeline<>::capabilities(), "test_shared_texture_reader");
+    auto add = compile_kernel(combine, ComputePipeline<>::capabilities(), "test_shared_texture_reader", sampled_inputs);
     const ComputePipeline<> add_pipeline{add.variant().compute};
     HardwareImage dst(res.x, res.y, HardwareImage::Format::RGBA32_FLOAT, HardwareImage::Usage::StorageImage);
-    reject_binding("storage-only native read", shader, dst, Texture2D{});
     Kernel sample = [](Texture2DVar image, BufferVar<float4> out) {
-        out.write(0u, image.sample(4u, 0.25f, 0.5f).as_vec4());
+        out.write(0u, image.sample(4u, 0.25f, 0.5f).as_vec4() + image.read<float4>(0u, 0u));
     };
     auto sampler = compile_kernel(sample, ComputePipeline<>::capabilities(), "test_storage_only_sample");
     reject_binding("storage-only sample", sampler, dst, value_buffer);
@@ -333,16 +333,14 @@ int test_sampled_only_views(HardwareExecutor &gpu) {
     auto indexed = compile_kernel(indirect, ComputePipeline<>::capabilities(), "test_storage_only_bindless");
     reject_binding("storage-only bindless sample", indexed, value_buffer);
 
-    Kernel partial = [](Texture2DVar image) { image.write(1u, 0u, 0u); };
-    auto masked = compile_kernel(partial, ComputePipeline<>::capabilities(), "test_masked_texture_write");
-    reject_binding("missing texture lock table", masked, dst);
-    masked.texture_locks = HardwareBuffer(TextureDesc::write_lock_count - 1u, sizeof(uint), storage_buffer);
-    reject_binding("undersized texture lock table", masked, dst);
-
-    // Ordinary and native reads of the same dual-use image need both descriptors.
+    // A read-only parameter needs a single view, including when it is also sampled.
     HardwareImage dual(res.x, res.y, HardwareImage::Format::RGBA32_FLOAT, HardwareImage::Usage::SampledStorageImage);
     const auto dual_args = shader.encode(res, dual, Texture2D{});
-    if (dual_args.bindings.size() != args.bindings.size() + 1u ||
+    reject_binding("storage-only input to sampled kernel", shader, dst, Texture2D{});
+    auto general = compile_kernel(read, ComputePipeline<>::capabilities(), "test_storage_only_input");
+    const auto storage_args = general.encode(res, dst, Texture2D{});
+    if (dual_args.bindings.size() != args.bindings.size() ||
+        storage_args.bindings.size() != args.bindings.size() ||
         writer.encode(1u, dual).bindings.size() != writer.encode(1u, dst).bindings.size() ||
         sampler.encode(1u, dual, value_buffer).bindings.size() !=
             sampler.encode(1u, colors, value_buffer).bindings.size()) {
@@ -354,7 +352,7 @@ int test_sampled_only_views(HardwareExecutor &gpu) {
         gpu << pipeline.dispatch(part.groups, part.push, dual_args.bindings, dual_args.uniform,
                                  dual_args.arguments, dual_args.address_offset, dual_args.pointers);
 
-    // Ordinary storage reads and full-pixel writes need neither a sampler nor a lock table.
+    // Storage-only images support unfiltered reads and full-texel writes.
     float4 result[2]{};
     gpu << dst.copyFrom(linear);
     const auto add_args = add.encode(1u, dst, colors);
@@ -372,7 +370,7 @@ int test_sampled_only_views(HardwareExecutor &gpu) {
         throw std::runtime_error("Texture test readback failed");
     for (uint x = 0u; x < res.x; ++x) {
         if (!equal_float4(actual[x], linear[x]) || !equal_float4(actual[x + 2u], linear[x])) {
-            std::cerr << "  FAIL [texture_views] incorrect mixed-view read at x=" << x << std::endl;
+            std::cerr << "  FAIL [texture_views] incorrect dual-use read at x=" << x << std::endl;
             ++failures;
         }
     }
@@ -409,7 +407,7 @@ int test_texture_capture(HardwareExecutor &gpu) {
                                          value.x * 2.f,
                                          value.y + parity,
                                          value.w + value.x - value.z * 0.5f);
-        output.write(transformed, xy);
+        output.write(xy, transformed);
     };
 
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_texture_capture");

@@ -15,7 +15,7 @@ static_assert(!std::is_constructible_v<KernelProgram<void(uint64_t)>, std::share
                                        const TargetCapabilities &, const string &, ShaderCompileOptions>);
 template<class T>
 concept ExposesEncoderState = requires(T &args) { args.push; } ||
-                              requires(T &args) { args.texture_locks; } ||
+                              requires(T &args) { args.software_trace; } ||
                               requires(T &args) { args.allocate(1u, 4u); };
 static_assert(!ExposesEncoderState<DispatchArguments>);
 

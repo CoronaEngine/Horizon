@@ -24,7 +24,7 @@ namespace ocarina {
 namespace {
 
 // Increment on changes to the generated code or resource binding convention.
-constexpr unsigned slang_source_cache_version = 16u;
+constexpr unsigned slang_source_cache_version = 17u;
 
 string read_source(const fs::path &path) {
     std::ifstream stream(path, std::ios::binary);
@@ -70,8 +70,9 @@ ShaderDependencies shader_dependencies(const SlangCompilerConfig &config,
     return inputs;
 }
 
-string shader_defines(const SlangCompilerConfig &config, Float32FmaMode fma_mode,
+string shader_defines(const SlangCompilerConfig &config, const ShaderCompileOptions &options,
                       ShaderExecutionMode mode, uint3 group) {
+    const auto fma_mode = options.float32_fma_mode;
     OC_ERROR_IF(fma_mode == Float32FmaMode::Native && !config.supports_native_float32_fma,
                 "Native FP32 FMA unavailable on this device");
     string defines = ocarina::format(
@@ -82,6 +83,7 @@ string shader_defines(const SlangCompilerConfig &config, Float32FmaMode fma_mode
     if (fma_mode == Float32FmaMode::Native ||
         (fma_mode == Float32FmaMode::Auto && config.supports_native_float32_fma))
         defines += "#define OC_NATIVE_FLOAT32_FMA 1\n";
+    if (options.sampled_texture_inputs) defines += "#define OC_SAMPLED_TEXTURE_INPUTS 1\n";
     return defines;
 }
 
@@ -623,7 +625,7 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
         function, context, config_.code_obfuscation, config_.supports_warp32);
     OC_ERROR_IF(body.empty(), "Slang source missing for ", function_name);
     const FloatControls controls{config_, requires_half_rte};
-    const string source = shader_defines(config_, context.options.float32_fma_mode, mode, workgroup_size) +
+    const string source = shader_defines(config_, context.options, mode, workgroup_size) +
                           device_builtins() + body;
     const auto inputs = shader_dependencies(config_, function);
     const auto stages = native ? span<const Stage>(native_stages) : span<const Stage>(compute_stages);
@@ -689,7 +691,7 @@ ShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vertex
         {ShaderStage::Fragment, "fragment", "main"},
     };
     const EmittedSlangSource *bodies[] = {&emitted.vertex, &emitted.fragment};
-    const string preamble = shader_defines(config_, context.options.float32_fma_mode, ShaderExecutionMode::Compute,
+    const string preamble = shader_defines(config_, context.options, ShaderExecutionMode::Compute,
                                            make_uint3(1u)) + device_builtins();
 
     const auto cache_dir = config_.cache_directory / "slang_cache";
@@ -851,7 +853,7 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
     Slang::ComPtr<slang::ISession> session;
     session.attach(inputs.needs_private_session ? create_session(mode, &vertex, second) : create_session(mode));
     const FloatControls controls{config_, emitted.requires_half_rte};
-    const string defines = shader_defines(config_, context.options.float32_fma_mode, mode, workgroup_size);
+    const string defines = shader_defines(config_, context.options, mode, workgroup_size);
     const string header_source = defines + device_builtins() + emitted.header_source;
     const string core_source = defines + emitted.core_source;
     vector<string> true_sources, false_sources;

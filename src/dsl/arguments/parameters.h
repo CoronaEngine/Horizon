@@ -37,10 +37,8 @@ struct DrawArguments : ArgumentData {
 // Serialization state is scoped to encode() or parameters(). Only the data
 // consumed by the caller's native command leaves the encoder.
 struct Parameters : DrawArguments {
-    const HardwareBuffer &texture_locks;
     bool software_trace;
-    explicit Parameters(const HardwareBuffer &locks, bool software = false)
-        : texture_locks(locks), software_trace(software) {}
+    explicit Parameters(bool software = false) : software_trace(software) {}
 
     uint32_t allocate(size_t count, size_t stride) {
         const size_t offset = (arguments.size() + 15u) & ~size_t(15);

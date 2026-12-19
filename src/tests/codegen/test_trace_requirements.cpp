@@ -118,16 +118,16 @@ void typed_texture_requirements() {
         Var<Texture2D> floats{detail::ArgumentCreation{}};
         Var<Texture2D> uints{detail::ArgumentCreation{}};
         const uint2 pixel = make_uint2(0u, 1u);
-        floats.write_native(pixel, floats.read_native<float4>(pixel));
-        uints.write_native(pixel, uints.read_native<uint2>(pixel));
+        floats.write(pixel, floats.read<float4>(pixel));
+        uints.write(pixel, uints.read<uint2>(pixel));
     });
     check(native_trace_compatible(analyze_function_requirements(*kernel)),
           "typed texture access incorrectly prohibits native tracing");
     for (auto mode : {ShaderExecutionMode::Compute, ShaderExecutionMode::RayTracingPipeline}) {
         const auto source = AstToSlangSource::generate(*kernel, {{}, mode, {}}, false, false).source;
-        check(source.find("oc_tex2d_read_native_float4(") != string::npos &&
-              source.find("oc_tex2d_read_native_uint2(") != string::npos &&
-              source.find("oc_tex2d_write_native(") != string::npos,
+        check(source.find("oc_tex2d_read_float4(") != string::npos &&
+              source.find("oc_tex2d_read_uint2(") != string::npos &&
+              source.find("oc_tex2d_write(") != string::npos,
               "typed textures did not lower to the correct Slang helpers without warp32");
     }
 }

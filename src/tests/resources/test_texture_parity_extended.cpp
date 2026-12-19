@@ -72,11 +72,11 @@ void test_surface_read_write() {
         if constexpr (Dimension == 2u) {
             Var<Value> value = input.template read<Value>(p.x, p.y);
             values.write(i, value);
-            output.write(value, p.x, p.y);
+            output.write(p.x, p.y, value);
         } else {
             Var<Value> value = input.template read<Value>(p.x, p.y, p.z);
             values.write(i, value);
-            output.write(value, p.x, p.y, p.z);
+            output.write(p.x, p.y, p.z, value);
         }
     };
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "texture-parity-surface-read-write");

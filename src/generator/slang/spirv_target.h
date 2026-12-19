@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Horizon.h>
-#include "core/type.h"
 #include "core/util/util.h"
 
 namespace ocarina::spirv {
@@ -24,12 +23,11 @@ inline string resource_preamble() {
         "#define OC_STORAGE_IMAGES {}\n"
         "#define OC_STORAGE_FORMAT [vk::image_format(\"unknown\")]\n"
         "#define OC_DESCRIPTOR_MASK {}u\n"
-        "#define OC_DESCRIPTOR_BITS {}u\n"
-        "#define OC_TEXTURE_WRITE_LOCK_MASK {}u\n",
+        "#define OC_DESCRIPTOR_BITS {}u\n",
         binding(Layout::sampledImageSet, Layout::tableBinding),
         binding(Layout::storageBufferSet, Layout::tableBinding),
         binding(Layout::storageImageSet, Layout::tableBinding),
-        Layout::indexMask, Layout::indexBits, TextureDesc::write_lock_count - 1u);
+        Layout::indexMask, Layout::indexBits);
 }
 
 inline string member_offset(size_t offset) {

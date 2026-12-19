@@ -821,8 +821,6 @@ OC_SAMPLED_IMAGES Sampler3D<float4> g_bindless_tex3d[];
 [allow("parameterBindingsOverlap")]
 OC_SAMPLED_IMAGES OC_STORAGE_FORMAT Sampler3D<uint4> g_bindless_uint_tex3d[];
 
-OC_STORAGE_BUFFERS globallycoherent RWStructuredBuffer<uint> g_texture_write_locks[];
-
 [allow("parameterBindingsOverlap")]
 OC_STORAGE_IMAGES OC_STORAGE_FORMAT globallycoherent RWTexture2D<float4> g_bindless_surf2d[];
 [allow("parameterBindingsOverlap")]
@@ -832,56 +830,13 @@ OC_STORAGE_IMAGES OC_STORAGE_FORMAT globallycoherent RWTexture2D<uint4> g_bindle
 [allow("parameterBindingsOverlap")]
 OC_STORAGE_IMAGES OC_STORAGE_FORMAT globallycoherent RWTexture3D<uint4> g_bindless_uint_surf3d[];
 
-// Sampled float views zero-fill missing channels, including alpha.
+// Float texel loads and samples zero-fill missing channels, including alpha.
 float4 oc_sample_components(float4 value, uint storage) {
     // BYTE1/2, UINT1/2, FLOAT1/2, UNORM1/2, HALF1 and USHORT1.
     if ((storage < 9u && storage % 3u != 2u) ||
         (storage >= 10u && storage <= 12u) || storage == 14u)
         value.w = 0.0f;
     return value;
-}
-
-// Captured and dispatch texture descriptors are uniform.
-float4 oc_tex2d_read_native_float4(OCTextureDesc desc, int2 p) {
-    if (oc_is_null_texture(desc)) return float4(0);
-    float4 value = g_bindless_tex2d[uint(desc.tex_index)].Load(int3(p, 0));
-    return oc_sample_components(value, desc.pixel_storage);
-}
-float2 oc_tex2d_read_native_float2(OCTextureDesc desc, int2 p) {
-    return oc_tex2d_read_native_float4(desc, p).xy;
-}
-float oc_tex2d_read_native_float(OCTextureDesc desc, int2 p) {
-    return oc_tex2d_read_native_float4(desc, p).x;
-}
-uint4 oc_tex2d_read_native_uint4(OCTextureDesc desc, int2 p) {
-    if (oc_is_null_texture(desc)) return uint4(0);
-    return g_bindless_uint_tex2d[uint(desc.tex_index)].Load(int3(p, 0));
-}
-uint2 oc_tex2d_read_native_uint2(OCTextureDesc desc, int2 p) {
-    return oc_tex2d_read_native_uint4(desc, p).xy;
-}
-uint oc_tex2d_read_native_uint(OCTextureDesc desc, int2 p) {
-    return oc_tex2d_read_native_uint4(desc, p).x;
-}
-void oc_tex2d_write_native(OCTextureDesc desc, int2 p, float4 value) {
-    if (!oc_has_surface(desc)) return;
-    g_bindless_surf2d[uint(desc.surf_index)][p] = value;
-}
-void oc_tex2d_write_native(OCTextureDesc desc, int2 p, float2 value) {
-    oc_tex2d_write_native(desc, p, float4(value, 0.f, 0.f));
-}
-void oc_tex2d_write_native(OCTextureDesc desc, int2 p, float value) {
-    oc_tex2d_write_native(desc, p, float4(value, 0.f, 0.f, 0.f));
-}
-void oc_tex2d_write_native(OCTextureDesc desc, int2 p, uint4 value) {
-    if (!oc_has_surface(desc)) return;
-    g_bindless_uint_surf2d[uint(desc.surf_index)][p] = value;
-}
-void oc_tex2d_write_native(OCTextureDesc desc, int2 p, uint2 value) {
-    oc_tex2d_write_native(desc, p, uint4(value, 0u, 0u));
-}
-void oc_tex2d_write_native(OCTextureDesc desc, int2 p, uint value) {
-    oc_tex2d_write_native(desc, p, uint4(value, 0u, 0u, 0u));
 }
 
 OCTextureDesc oc_sampled_slot(uint packed) {
@@ -903,107 +858,6 @@ float[N] oc_bindless_array_tex2d_sample<uint N>(OCBindlessArrayDesc arr, uint sl
     return oc_tex2d_sample_float<N>(desc, u,v);
 }
 
-// Coordinates must be in bounds. Storage loads see writes from the same shader.
-// Sampled-only views use an unfiltered integer-coordinate fetch from mip zero.
-float4 oc_load_texel(OCTextureDesc desc, uint2 p) {
-    if (oc_has_surface(desc))
-        return g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p];
-    if (oc_is_null_texture(desc)) return float4(0);
-    float4 value = g_bindless_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int3(p, 0));
-    return oc_sample_components(value, desc.pixel_storage);
-}
-
-float4 oc_load_texel(OCTextureDesc desc, uint3 p) {
-    if (oc_has_surface(desc))
-        return g_bindless_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p];
-    if (oc_is_null_texture(desc)) return float4(0);
-    // Block-compressed depth-one textures are represented by 2D views.
-    if (desc.pixel_storage == 17u || desc.pixel_storage == 18u)
-        return oc_load_texel(desc, p.xy);
-    float4 value = g_bindless_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int4(p, 0));
-    return oc_sample_components(value, desc.pixel_storage);
-}
-
-void oc_store_texel(OCTextureDesc desc, uint2 p, float4 value) {
-    if (oc_has_surface(desc))
-        g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = value;
-}
-
-void oc_store_texel(OCTextureDesc desc, uint3 p, float4 value) {
-    if (oc_has_surface(desc))
-        g_bindless_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = value;
-}
-
-float oc_tex2d_read_float(OCTextureDesc desc, uint x, uint y) {
-    float4 value = oc_load_texel(desc, uint2(x,y));
-    return float(value.x);
-}
-
-void oc_tex2d_write(OCTextureDesc desc, float value, uint x, uint y) {
-    float4 packed=float4(float(value),0,0,0);
-    if(desc.pixel_storage<3) packed=trunc(clamp(packed,0.0f,1.0f)*255.0f)/255.0f;
-    oc_store_texel(desc, uint2(x,y), packed);
-}
-
-vector<float, 2> oc_tex2d_read_float2(OCTextureDesc desc, uint x, uint y) {
-    float4 value = oc_load_texel(desc, uint2(x,y));
-    return vector<float, 2>(value.xy);
-}
-
-void oc_tex2d_write(OCTextureDesc desc, vector<float, 2> value, uint x, uint y) {
-    float4 packed=float4(float2(value),0,0);
-    if(desc.pixel_storage<3) packed=trunc(clamp(packed,0.0f,1.0f)*255.0f)/255.0f;
-    oc_store_texel(desc, uint2(x,y), packed);
-}
-
-vector<float, 4> oc_tex2d_read_float4(OCTextureDesc desc, uint x, uint y) {
-    float4 value = oc_load_texel(desc, uint2(x,y));
-    return vector<float, 4>(value);
-}
-
-void oc_tex2d_write(OCTextureDesc desc, vector<float, 4> value, uint x, uint y) {
-    float4 packed=float4(value);
-    if(desc.pixel_storage<3) packed=trunc(clamp(packed,0.0f,1.0f)*255.0f)/255.0f;
-    oc_store_texel(desc, uint2(x,y), packed);
-}
-
-uint8_t oc_tex2d_read_uchar(OCTextureDesc desc, uint x, uint y) {
-    float4 value = oc_load_texel(desc, uint2(x,y));
-    value = desc.pixel_storage < 3 ? round(value * 255.0f) : trunc(value * 255.0f);
-    return uint8_t(value.x);
-}
-
-void oc_tex2d_write(OCTextureDesc desc, uint8_t value, uint x, uint y) {
-    float4 packed=float4(float(value),0,0,0);
-    packed /= 255.0f;
-    oc_store_texel(desc, uint2(x,y), packed);
-}
-
-vector<uint8_t, 2> oc_tex2d_read_uchar2(OCTextureDesc desc, uint x, uint y) {
-    float4 value = oc_load_texel(desc, uint2(x,y));
-    value = desc.pixel_storage < 3 ? round(value * 255.0f) : trunc(value * 255.0f);
-    return vector<uint8_t, 2>(value.xy);
-}
-
-void oc_tex2d_write(OCTextureDesc desc, vector<uint8_t, 2> value, uint x, uint y) {
-    float4 packed=float4(float2(value),0,0);
-    packed /= 255.0f;
-    oc_store_texel(desc, uint2(x,y), packed);
-}
-
-vector<uint8_t, 4> oc_tex2d_read_uchar4(OCTextureDesc desc, uint x, uint y) {
-    float4 value = oc_load_texel(desc, uint2(x,y));
-    value = desc.pixel_storage < 3 ? round(value * 255.0f) : trunc(value * 255.0f);
-    return vector<uint8_t, 4>(value);
-}
-
-void oc_tex2d_write(OCTextureDesc desc, vector<uint8_t, 4> value, uint x, uint y) {
-    float4 packed=float4(value);
-    packed /= 255.0f;
-    oc_store_texel(desc, uint2(x,y), packed);
-}
-
-
 float[N] oc_tex3d_sample_float<uint N>(OCTextureDesc desc, float u, float v, float w = 0.0f) {
     // BC7_UNORM=17 and BC7_SRGB=18 are sampled-only 2D images at depth one.
     if (desc.pixel_storage == 17u || desc.pixel_storage == 18u)
@@ -1020,75 +874,133 @@ float[N] oc_bindless_array_tex3d_sample<uint N>(OCBindlessArrayDesc arr, uint sl
     return oc_tex3d_sample_float<N>(desc, u,v,w);
 }
 
-float oc_tex3d_read_float(OCTextureDesc desc, uint x, uint y, uint z) {
-    float4 value = oc_load_texel(desc, uint3(x,y,z));
-    return float(value.x);
+// Integer coordinates always address one texel at mip zero. A storage view
+// takes precedence when the same argument is both read and written.
+bool oc_read_surface(OCTextureDesc desc) {
+#ifdef OC_SAMPLED_TEXTURE_INPUTS
+    return false;
+#else
+    return oc_has_surface(desc);
+#endif
 }
 
-void oc_tex3d_write(OCTextureDesc desc, float value, uint x, uint y, uint z) {
-    float4 packed=float4(float(value),0,0,0);
-    if(desc.pixel_storage<3) packed=trunc(clamp(packed,0.0f,1.0f)*255.0f)/255.0f;
-    oc_store_texel(desc, uint3(x,y,z), packed);
+float4 oc_tex2d_read_float4(OCTextureDesc desc, int2 p) {
+    if (oc_read_surface(desc))
+        return oc_sample_components(g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p], desc.pixel_storage);
+    if (oc_is_null_texture(desc)) return float4(0);
+    float4 value = g_bindless_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int3(p, 0));
+    return oc_sample_components(value, desc.pixel_storage);
 }
 
-vector<float, 2> oc_tex3d_read_float2(OCTextureDesc desc, uint x, uint y, uint z) {
-    float4 value = oc_load_texel(desc, uint3(x,y,z));
-    return vector<float, 2>(value.xy);
+float4 oc_tex3d_read_float4(OCTextureDesc desc, int3 p) {
+    if (oc_read_surface(desc))
+        return oc_sample_components(g_bindless_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p], desc.pixel_storage);
+    // Block-compressed depth-one textures are represented by 2D views.
+    if (desc.pixel_storage == 17u || desc.pixel_storage == 18u)
+        return oc_tex2d_read_float4(desc, p.xy);
+    if (oc_is_null_texture(desc)) return float4(0);
+    float4 value = g_bindless_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int4(p, 0));
+    return oc_sample_components(value, desc.pixel_storage);
 }
 
-void oc_tex3d_write(OCTextureDesc desc, vector<float, 2> value, uint x, uint y, uint z) {
-    float4 packed=float4(float2(value),0,0);
-    if(desc.pixel_storage<3) packed=trunc(clamp(packed,0.0f,1.0f)*255.0f)/255.0f;
-    oc_store_texel(desc, uint3(x,y,z), packed);
+float4 oc_byte_channels(float4 value, uint storage) {
+    return storage < 3u ? round(value * 255.f) : trunc(value * 255.f);
 }
 
-vector<float, 4> oc_tex3d_read_float4(OCTextureDesc desc, uint x, uint y, uint z) {
-    float4 value = oc_load_texel(desc, uint3(x,y,z));
-    return vector<float, 4>(value);
+float4 oc_pack_float_texel(float4 value, uint storage) {
+    if (storage < 3u) return trunc(saturate(value) * 255.f) / 255.f;
+    return value;
 }
 
-void oc_tex3d_write(OCTextureDesc desc, vector<float, 4> value, uint x, uint y, uint z) {
-    float4 packed=float4(value);
-    if(desc.pixel_storage<3) packed=trunc(clamp(packed,0.0f,1.0f)*255.0f)/255.0f;
-    oc_store_texel(desc, uint3(x,y,z), packed);
+uint4 oc_tex2d_read_uint4(OCTextureDesc desc, int2 p) {
+    uint4 value;
+    if (oc_read_surface(desc))
+        value = g_bindless_uint_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p];
+    else if (!oc_is_null_texture(desc))
+        value = g_bindless_uint_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int3(p, 0));
+    else return uint4(0);
+    // UINT1, UINT2 and USHORT1 have no alpha channel.
+    if (desc.pixel_storage != 5u) value.w = 0u;
+    return value;
 }
 
-uint8_t oc_tex3d_read_uchar(OCTextureDesc desc, uint x, uint y, uint z) {
-    float4 value = oc_load_texel(desc, uint3(x,y,z));
-    value = desc.pixel_storage < 3 ? round(value * 255.0f) : trunc(value * 255.0f);
-    return uint8_t(value.x);
+float oc_tex2d_read_float(OCTextureDesc desc, int2 p) { return oc_tex2d_read_float4(desc, p).x; }
+float2 oc_tex2d_read_float2(OCTextureDesc desc, int2 p) { return oc_tex2d_read_float4(desc, p).xy; }
+uint oc_tex2d_read_uint(OCTextureDesc desc, int2 p) { return oc_tex2d_read_uint4(desc, p).x; }
+uint2 oc_tex2d_read_uint2(OCTextureDesc desc, int2 p) { return oc_tex2d_read_uint4(desc, p).xy; }
+vector<uint8_t, 4> oc_tex2d_read_uchar4(OCTextureDesc desc, int2 p) {
+    return vector<uint8_t, 4>(oc_byte_channels(oc_tex2d_read_float4(desc, p), desc.pixel_storage));
+}
+uint8_t oc_tex2d_read_uchar(OCTextureDesc desc, int2 p) { return oc_tex2d_read_uchar4(desc, p).x; }
+vector<uint8_t, 2> oc_tex2d_read_uchar2(OCTextureDesc desc, int2 p) { return oc_tex2d_read_uchar4(desc, p).xy; }
+
+void oc_tex2d_write(OCTextureDesc desc, int2 p, float4 value) {
+    if (oc_has_surface(desc))
+        g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = oc_pack_float_texel(value, desc.pixel_storage);
+}
+void oc_tex2d_write(OCTextureDesc desc, int2 p, uint4 value) {
+    if (oc_has_surface(desc))
+        g_bindless_uint_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = value;
+}
+void oc_tex2d_write(OCTextureDesc desc, int2 p, float value) { oc_tex2d_write(desc, p, float4(value, 0.f, 0.f, 0.f)); }
+void oc_tex2d_write(OCTextureDesc desc, int2 p, float2 value) { oc_tex2d_write(desc, p, float4(value, 0.f, 0.f)); }
+void oc_tex2d_write(OCTextureDesc desc, int2 p, uint value) { oc_tex2d_write(desc, p, uint4(value, 0u, 0u, 0u)); }
+void oc_tex2d_write(OCTextureDesc desc, int2 p, uint2 value) { oc_tex2d_write(desc, p, uint4(value, 0u, 0u)); }
+void oc_tex2d_write(OCTextureDesc desc, int2 p, vector<uint8_t, 4> value) {
+    if (oc_has_surface(desc))
+        g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = float4(value) / 255.f;
+}
+void oc_tex2d_write(OCTextureDesc desc, int2 p, uint8_t value) {
+    oc_tex2d_write(desc, p, vector<uint8_t, 4>(value, 0, 0, 0));
+}
+void oc_tex2d_write(OCTextureDesc desc, int2 p, vector<uint8_t, 2> value) {
+    oc_tex2d_write(desc, p, vector<uint8_t, 4>(value, 0, 0));
 }
 
-void oc_tex3d_write(OCTextureDesc desc, uint8_t value, uint x, uint y, uint z) {
-    float4 packed=float4(float(value),0,0,0);
-    packed /= 255.0f;
-    oc_store_texel(desc, uint3(x,y,z), packed);
+uint4 oc_tex3d_read_uint4(OCTextureDesc desc, int3 p) {
+    uint4 value;
+    if (oc_read_surface(desc))
+        value = g_bindless_uint_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p];
+    else if (!oc_is_null_texture(desc))
+        value = g_bindless_uint_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int4(p, 0));
+    else return uint4(0);
+    // UINT1, UINT2 and USHORT1 have no alpha channel.
+    if (desc.pixel_storage != 5u) value.w = 0u;
+    return value;
 }
 
-vector<uint8_t, 2> oc_tex3d_read_uchar2(OCTextureDesc desc, uint x, uint y, uint z) {
-    float4 value = oc_load_texel(desc, uint3(x,y,z));
-    value = desc.pixel_storage < 3 ? round(value * 255.0f) : trunc(value * 255.0f);
-    return vector<uint8_t, 2>(value.xy);
+float oc_tex3d_read_float(OCTextureDesc desc, int3 p) { return oc_tex3d_read_float4(desc, p).x; }
+float2 oc_tex3d_read_float2(OCTextureDesc desc, int3 p) { return oc_tex3d_read_float4(desc, p).xy; }
+uint oc_tex3d_read_uint(OCTextureDesc desc, int3 p) { return oc_tex3d_read_uint4(desc, p).x; }
+uint2 oc_tex3d_read_uint2(OCTextureDesc desc, int3 p) { return oc_tex3d_read_uint4(desc, p).xy; }
+vector<uint8_t, 4> oc_tex3d_read_uchar4(OCTextureDesc desc, int3 p) {
+    return vector<uint8_t, 4>(oc_byte_channels(oc_tex3d_read_float4(desc, p), desc.pixel_storage));
 }
+uint8_t oc_tex3d_read_uchar(OCTextureDesc desc, int3 p) { return oc_tex3d_read_uchar4(desc, p).x; }
+vector<uint8_t, 2> oc_tex3d_read_uchar2(OCTextureDesc desc, int3 p) { return oc_tex3d_read_uchar4(desc, p).xy; }
 
-void oc_tex3d_write(OCTextureDesc desc, vector<uint8_t, 2> value, uint x, uint y, uint z) {
-    float4 packed=float4(float2(value),0,0);
-    packed /= 255.0f;
-    oc_store_texel(desc, uint3(x,y,z), packed);
+void oc_tex3d_write(OCTextureDesc desc, int3 p, float4 value) {
+    if (oc_has_surface(desc))
+        g_bindless_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = oc_pack_float_texel(value, desc.pixel_storage);
 }
-
-vector<uint8_t, 4> oc_tex3d_read_uchar4(OCTextureDesc desc, uint x, uint y, uint z) {
-    float4 value = oc_load_texel(desc, uint3(x,y,z));
-    value = desc.pixel_storage < 3 ? round(value * 255.0f) : trunc(value * 255.0f);
-    return vector<uint8_t, 4>(value);
+void oc_tex3d_write(OCTextureDesc desc, int3 p, uint4 value) {
+    if (oc_has_surface(desc))
+        g_bindless_uint_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = value;
 }
-
-void oc_tex3d_write(OCTextureDesc desc, vector<uint8_t, 4> value, uint x, uint y, uint z) {
-    float4 packed=float4(value);
-    packed /= 255.0f;
-    oc_store_texel(desc, uint3(x,y,z), packed);
+void oc_tex3d_write(OCTextureDesc desc, int3 p, float value) { oc_tex3d_write(desc, p, float4(value, 0.f, 0.f, 0.f)); }
+void oc_tex3d_write(OCTextureDesc desc, int3 p, float2 value) { oc_tex3d_write(desc, p, float4(value, 0.f, 0.f)); }
+void oc_tex3d_write(OCTextureDesc desc, int3 p, uint value) { oc_tex3d_write(desc, p, uint4(value, 0u, 0u, 0u)); }
+void oc_tex3d_write(OCTextureDesc desc, int3 p, uint2 value) { oc_tex3d_write(desc, p, uint4(value, 0u, 0u)); }
+void oc_tex3d_write(OCTextureDesc desc, int3 p, vector<uint8_t, 4> value) {
+    if (oc_has_surface(desc))
+        g_bindless_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = float4(value) / 255.f;
 }
-
+void oc_tex3d_write(OCTextureDesc desc, int3 p, uint8_t value) {
+    oc_tex3d_write(desc, p, vector<uint8_t, 4>(value, 0, 0, 0));
+}
+void oc_tex3d_write(OCTextureDesc desc, int3 p, vector<uint8_t, 2> value) {
+    oc_tex3d_write(desc, p, vector<uint8_t, 4>(value, 0, 0));
+}
 
 // ── Ray tracing helpers ───────────────────────────────────────────────────────
 
@@ -1185,185 +1097,6 @@ void ocMiss(inout OCTrianglePayload payload) {
     payload.distance = 0.f;
 }
 #endif
-
-// DSL surface x is measured in sizeof(the requested type), not storage texels.
-// Convert normalized BYTE channels into groups of four little-endian bytes.
-// FLOAT uses bit casts. UINT and USHORT use typed storage operations.
-uint oc_texture_write_lock(OCTextureDesc desc, uint3 p) {
-    return (uint(desc.surf_index) * 0x9e3779b9u ^ p.x * 0x85ebca6bu ^
-            p.y * 0xc2b2ae35u ^ p.z * 0x27d4eb2fu) & OC_TEXTURE_WRITE_LOCK_MASK;
-}
-
-uint4 oc_load_channels(OCTextureDesc desc, uint2 p) {
-    if (desc.pixel_storage < 3u) return uint4(round(oc_load_texel(desc, p) * 255.f));
-    if (desc.pixel_storage >= 6u && desc.pixel_storage != 14u) return asuint(oc_load_texel(desc, p));
-    if (oc_has_surface(desc))
-        return g_bindless_uint_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p];
-    if (oc_is_null_texture(desc)) return uint4(0);
-    return g_bindless_uint_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int3(p, 0));
-}
-
-void oc_store_channels(OCTextureDesc desc, uint2 p, uint4 value) {
-    uint index = NonUniformResourceIndex(uint(desc.surf_index));
-    if (desc.pixel_storage < 3u) g_bindless_surf2d[index][p] = float4(value) / 255.f;
-    else if (desc.pixel_storage >= 6u && desc.pixel_storage <= 8u) g_bindless_surf2d[index][p] = asfloat(value);
-    else g_bindless_uint_surf2d[index][p] = value;
-}
-
-uint4 oc_tex2d_read_words<uint N>(OCTextureDesc desc, uint2 p) {
-    // Only BYTE, UINT and FLOAT formats use the legacy byte-addressed layout.
-    if (desc.pixel_storage > 8u) return oc_load_channels(desc, p);
-    uint channels = 1u << (desc.pixel_storage % 3u);
-    uint units = desc.pixel_storage < 3u ? 4u : 1u;
-    if (units == 1u && N == channels) return oc_load_channels(desc, p);
-    uint start = p.x * N * units;
-    uint4 result = uint4(0);
-    for (uint word = 0u; word < N; ++word) {
-        for (uint byte = 0u; byte < units; ++byte) {
-            uint component = start + word * units + byte;
-            uint2 pixel = p;
-            pixel.x = component / channels;
-            uint4 loaded = oc_load_channels(desc, pixel);
-            result[word] |= loaded[component % channels] << (byte * 8u);
-        }
-    }
-    return result;
-}
-
-void oc_tex2d_write_words<uint N>(OCTextureDesc desc, uint4 value, uint2 p) {
-    if (!oc_has_surface(desc)) return;
-    if (desc.pixel_storage == 14u) {
-        oc_store_channels(desc, p, value);
-        return;
-    }
-    uint channels = 1u << (desc.pixel_storage % 3u);
-    uint units = desc.pixel_storage < 3u ? 4u : 1u;
-    uint start = p.x * N * units;
-    if (units == 1u && N < channels) {
-        uint2 pixel = p;
-        pixel.x = start / channels;
-        uint lock = oc_texture_write_lock(desc, uint3(pixel, 0u));
-        bool stored = false;
-        [loop] while (!stored) {
-            uint previous;
-            InterlockedCompareExchange(g_texture_write_locks[NonUniformResourceIndex(desc.write_lock_index)][lock], 0u, 1u, previous);
-            if (previous == 0u) {
-                // Complete and release inside the successful branch, before
-                // reconverging with lanes that are still trying to acquire.
-                DeviceMemoryBarrier();
-                uint4 packed = oc_load_channels(desc, pixel);
-                for (uint c = 0u; c < N; ++c) packed[start % channels + c] = value[c];
-                oc_store_channels(desc, pixel, packed);
-                DeviceMemoryBarrier();
-                InterlockedExchange(g_texture_write_locks[NonUniformResourceIndex(desc.write_lock_index)][lock], 0u);
-                stored = true;
-            }
-        }
-        return;
-    }
-    // This access covers whole texels; no read/modify/write or lock is needed.
-    for (uint texel = 0u; texel < N * units / channels; ++texel) {
-        uint4 packed = uint4(0);
-        for (uint c = 0u; c < channels; ++c) {
-            uint component = texel * channels + c;
-            packed[c] = value[component / units] >> ((component % units) * 8u);
-            if (units == 4u) packed[c] &= 255u;
-        }
-        uint2 pixel = p;
-        pixel.x = start / channels + texel;
-        oc_store_channels(desc, pixel, packed);
-    }
-}
-uint oc_tex2d_read_uint(OCTextureDesc desc, uint x, uint y) { return oc_tex2d_read_words<1>(desc, uint2(x,y)).x; }
-void oc_tex2d_write(OCTextureDesc desc, uint value, uint x, uint y) { oc_tex2d_write_words<1>(desc, uint4(value,0,0,0), uint2(x,y)); }
-uint2 oc_tex2d_read_uint2(OCTextureDesc desc, uint x, uint y) { return oc_tex2d_read_words<2>(desc, uint2(x,y)).xy; }
-void oc_tex2d_write(OCTextureDesc desc, uint2 value, uint x, uint y) { oc_tex2d_write_words<2>(desc, uint4(value,0,0), uint2(x,y)); }
-uint4 oc_tex2d_read_uint4(OCTextureDesc desc, uint x, uint y) { return oc_tex2d_read_words<4>(desc, uint2(x,y)); }
-void oc_tex2d_write(OCTextureDesc desc, uint4 value, uint x, uint y) { oc_tex2d_write_words<4>(desc, value, uint2(x,y)); }
-
-uint4 oc_load_channels(OCTextureDesc desc, uint3 p) {
-    if (desc.pixel_storage < 3u) return uint4(round(oc_load_texel(desc, p) * 255.f));
-    if (desc.pixel_storage >= 6u && desc.pixel_storage != 14u) return asuint(oc_load_texel(desc, p));
-    if (oc_has_surface(desc))
-        return g_bindless_uint_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p];
-    if (oc_is_null_texture(desc)) return uint4(0);
-    return g_bindless_uint_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int4(p, 0));
-}
-
-void oc_store_channels(OCTextureDesc desc, uint3 p, uint4 value) {
-    uint index = NonUniformResourceIndex(uint(desc.surf_index));
-    if (desc.pixel_storage < 3u) g_bindless_surf3d[index][p] = float4(value) / 255.f;
-    else if (desc.pixel_storage >= 6u && desc.pixel_storage <= 8u) g_bindless_surf3d[index][p] = asfloat(value);
-    else g_bindless_uint_surf3d[index][p] = value;
-}
-
-uint4 oc_tex3d_read_words<uint N>(OCTextureDesc desc, uint3 p) {
-    // Only BYTE, UINT and FLOAT formats use the legacy byte-addressed layout.
-    if (desc.pixel_storage > 8u) return oc_load_channels(desc, p);
-    uint channels = 1u << (desc.pixel_storage % 3u);
-    uint units = desc.pixel_storage < 3u ? 4u : 1u;
-    if (units == 1u && N == channels) return oc_load_channels(desc, p);
-    uint start = p.x * N * units;
-    uint4 result = uint4(0);
-    for (uint word = 0u; word < N; ++word) {
-        for (uint byte = 0u; byte < units; ++byte) {
-            uint component = start + word * units + byte;
-            uint3 pixel = p;
-            pixel.x = component / channels;
-            uint4 loaded = oc_load_channels(desc, pixel);
-            result[word] |= loaded[component % channels] << (byte * 8u);
-        }
-    }
-    return result;
-}
-
-void oc_tex3d_write_words<uint N>(OCTextureDesc desc, uint4 value, uint3 p) {
-    if (!oc_has_surface(desc)) return;
-    uint channels = 1u << (desc.pixel_storage % 3u);
-    uint units = desc.pixel_storage < 3u ? 4u : 1u;
-    uint start = p.x * N * units;
-    if (units == 1u && N < channels) {
-        uint3 pixel = p;
-        pixel.x = start / channels;
-        uint lock = oc_texture_write_lock(desc, pixel);
-        bool stored = false;
-        [loop] while (!stored) {
-            uint previous;
-            InterlockedCompareExchange(g_texture_write_locks[NonUniformResourceIndex(desc.write_lock_index)][lock], 0u, 1u, previous);
-            if (previous == 0u) {
-                // Complete and release inside the successful branch, before
-                // reconverging with lanes that are still trying to acquire.
-                DeviceMemoryBarrier();
-                uint4 packed = oc_load_channels(desc, pixel);
-                for (uint c = 0u; c < N; ++c) packed[start % channels + c] = value[c];
-                oc_store_channels(desc, pixel, packed);
-                DeviceMemoryBarrier();
-                InterlockedExchange(g_texture_write_locks[NonUniformResourceIndex(desc.write_lock_index)][lock], 0u);
-                stored = true;
-            }
-        }
-        return;
-    }
-    // This access covers whole texels; no read/modify/write or lock is needed.
-    for (uint texel = 0u; texel < N * units / channels; ++texel) {
-        uint4 packed = uint4(0);
-        for (uint c = 0u; c < channels; ++c) {
-            uint component = texel * channels + c;
-            packed[c] = value[component / units] >> ((component % units) * 8u);
-            if (units == 4u) packed[c] &= 255u;
-        }
-        uint3 pixel = p;
-        pixel.x = start / channels + texel;
-        oc_store_channels(desc, pixel, packed);
-    }
-}
-uint oc_tex3d_read_uint(OCTextureDesc desc, uint x, uint y, uint z) { return oc_tex3d_read_words<1>(desc, uint3(x,y,z)).x; }
-void oc_tex3d_write(OCTextureDesc desc, uint value, uint x, uint y, uint z) { oc_tex3d_write_words<1>(desc, uint4(value,0,0,0), uint3(x,y,z)); }
-uint2 oc_tex3d_read_uint2(OCTextureDesc desc, uint x, uint y, uint z) { return oc_tex3d_read_words<2>(desc, uint3(x,y,z)).xy; }
-void oc_tex3d_write(OCTextureDesc desc, uint2 value, uint x, uint y, uint z) { oc_tex3d_write_words<2>(desc, uint4(value,0,0), uint3(x,y,z)); }
-uint4 oc_tex3d_read_uint4(OCTextureDesc desc, uint x, uint y, uint z) { return oc_tex3d_read_words<4>(desc, uint3(x,y,z)); }
-void oc_tex3d_write(OCTextureDesc desc, uint4 value, uint x, uint y, uint z) { oc_tex3d_write_words<4>(desc, value, uint3(x,y,z)); }
-
 
 float2x2 oc_inverse(float2x2 m) { return float2x2(m[1][1], -m[0][1], -m[1][0], m[0][0]) / determinant(m); }
 // Keep DSL's half-precision operation order. Widening the entire inverse to
