@@ -5,7 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <unordered_map>
+#include <vector>
 
 #include "FeaturesChain.h"
 #include "HardwareWrapper/HardwareUtilsVulkan.h"
@@ -13,15 +13,6 @@
 class DeviceManager
 {
   public:
-    struct ExternalSemaphoreHandle
-    {
-#if _WIN32 || _WIN64
-        HANDLE handle = nullptr;
-#else
-        int fd = -1;
-#endif
-    };
-
     struct QueueUtils
     {
         std::shared_ptr<std::mutex> queueMutex;
@@ -65,6 +56,7 @@ class DeviceManager
         VkPhysicalDeviceMeshShaderFeaturesEXT meshShaderFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
         VkPhysicalDeviceMeshShaderPropertiesEXT meshShaderProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
         bool computeDerivativeGroupQuads{};
+        bool memoryBudget{};
         bool accelerationStructure{};
         bool rayQuery{};
         bool rayTrace{};
@@ -91,16 +83,6 @@ class DeviceManager
 
     void initDeviceManager(const CreateCallback &createCallback, const VkInstance &vkInstance, const VkPhysicalDevice &physicalDevice);
     void cleanUpDeviceManager();
-
-    ExternalSemaphoreHandle exportSemaphore(VkSemaphore &semaphore);
-
-    /// 初始化阶段：预导入所有外部设备的 timeline semaphore。
-    /// 必须在所有 DeviceManager 完成 initDeviceManager() 之后调用。
-    void importForeignSemaphores(const std::vector<DeviceManager *> &otherDevices);
-
-    /// 运行时查表：获取本设备上可用的 timeline semaphore。
-    /// 同设备直接返回原 semaphore；跨设备从预导入缓存查表（初始化阶段已填充）。
-    VkSemaphore getOrImportTimelineSemaphore(const QueueUtils &foreignQueue) const;
 
     const QueueUtils* findPresentQueue(VkSurfaceKHR surface, uint32_t& graphicsFamily) const;
 
@@ -137,7 +119,6 @@ class DeviceManager
     void createDevices(const CreateCallback &createInfo, const VkInstance &vkInstance);
     void createQueueUtils();
     //bool createCommandBuffers();
-    //void createTimelineSemaphore();
 
     void destroyQueueResources(std::vector<QueueUtils> &queues);
 
@@ -155,7 +136,4 @@ class DeviceManager
 
     // 用于追踪已销毁的资源，避免共享队列的重复释放
     std::set<VkCommandPool> destroyedPools;
-
-    // 跨设备 timeline semaphore 缓存：外部 VkSemaphore → 本设备已导入的 VkSemaphore
-    std::unordered_map<VkSemaphore, VkSemaphore> importedTimelineSemaphores;
 };

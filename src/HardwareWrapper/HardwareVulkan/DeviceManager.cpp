@@ -1,11 +1,6 @@
 ﻿#include "DeviceManager.h"
 
 #include <algorithm>
-#include <cassert>
-
-#if defined(__linux__)
-#include <unistd.h>
-#endif
 
 DeviceManager::DeviceManager() = default;
 
@@ -21,7 +16,6 @@ void DeviceManager::initDeviceManager(const CreateCallback &createCallback, cons
     createDevices(createCallback, vkInstance);
     createQueueUtils();
     // createCommandBuffers();
-    // createTimelineSemaphore();
 
     // for (auto &queue : graphicsQueues)
     // {
@@ -86,16 +80,6 @@ void DeviceManager::cleanUpDeviceManager()
 
     vkDeviceWaitIdle(logicalDevice);
 
-    // 清理跨设备导入的 semaphore
-    for (auto &[foreignSem, localSem] : importedTimelineSemaphores)
-    {
-        if (localSem != VK_NULL_HANDLE)
-        {
-            vkDestroySemaphore(logicalDevice, localSem, nullptr);
-        }
-    }
-    importedTimelineSemaphores.clear();
-
     // 清空已销毁资源追踪集合，准备新一轮清理
     destroyedPools.clear();
 
@@ -156,38 +140,6 @@ void DeviceManager::destroyQueueResources(std::vector<QueueUtils> &queues)
 
     queues.clear();
 }
-
-// void DeviceManager::createTimelineSemaphore() {
-//     auto createTimelineSemaphoreForQueue = [&](QueueUtils& queue) {
-//         VkExportSemaphoreCreateInfo exportInfo{};
-//         exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
-//         exportInfo.pNext = nullptr;
-// #if _WIN32 || _WIN64
-//         exportInfo.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-// #endif
-//         VkSemaphoreTypeCreateInfo typeCreateInfo{};
-//         typeCreateInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO_KHR;
-//         typeCreateInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE_KHR;
-//         typeCreateInfo.initialValue = 0;
-//         typeCreateInfo.pNext = &exportInfo;
-//
-//         VkSemaphoreCreateInfo semaphoreInfo{};
-//         semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-//         semaphoreInfo.pNext = &typeCreateInfo;
-//
-//         coronaHardwareCheck(vkCreateSemaphore(logicalDevice, &semaphoreInfo, nullptr, &queue.timelineSemaphore));
-//     };
-//
-//     for (auto& queue : graphicsQueues) {
-//         createTimelineSemaphoreForQueue(queue);
-//     }
-//     for (auto& queue : computeQueues) {
-//         createTimelineSemaphoreForQueue(queue);
-//     }
-//     for (auto& queue : transferQueues) {
-//         createTimelineSemaphoreForQueue(queue);
-//     }
-// }
 
 void DeviceManager::createDevices(const CreateCallback &initInfo, const VkInstance &vkInstance)
 {
@@ -285,6 +237,8 @@ void DeviceManager::createDevices(const CreateCallback &initInfo, const VkInstan
     const auto supports = [&](const char* name) {
         return std::ranges::any_of(availableExtensions, [&](const auto& ext) { return strcmp(name, ext.extensionName) == 0; });
     };
+    deviceFeaturesUtils.memoryBudget = supports(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (deviceFeaturesUtils.memoryBudget) requiredExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR ray{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
@@ -381,29 +335,6 @@ void DeviceManager::createQueueUtils()
     VkSemaphoreTypeCreateInfo typeCreateInfo{};
     typeCreateInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
     typeCreateInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-
-    VkExportSemaphoreCreateInfo exportInfo{};
-    exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
-#if _WIN32 || _WIN64
-    exportInfo.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-#elif __linux__
-    exportInfo.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-#endif
-    if (exportInfo.handleTypes != 0)
-    {
-        VkPhysicalDeviceExternalSemaphoreInfo externalInfo{};
-        externalInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
-        externalInfo.pNext = &typeCreateInfo;
-        externalInfo.handleType = static_cast<VkExternalSemaphoreHandleTypeFlagBits>(exportInfo.handleTypes);
-
-        VkExternalSemaphoreProperties properties{};
-        properties.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
-        vkGetPhysicalDeviceExternalSemaphoreProperties(physicalDevice, &externalInfo, &properties);
-        if (properties.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT)
-        {
-            typeCreateInfo.pNext = &exportInfo;
-        }
-    }
 
     auto createTimelineSemaphoreForQueue = [&](QueueUtils &queue)
         {
@@ -522,220 +453,4 @@ const DeviceManager::QueueUtils* DeviceManager::findPresentQueue(VkSurfaceKHR su
             }
         }
     return nullptr;
-}
-
-DeviceManager::ExternalSemaphoreHandle DeviceManager::exportSemaphore(VkSemaphore &semaphore)
-{
-    ExternalSemaphoreHandle handleInfo{};
-
-#if _WIN32 || _WIN64
-    VkSemaphoreGetWin32HandleInfoKHR getHandleInfo{};
-    getHandleInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR;
-    getHandleInfo.pNext = nullptr;
-    getHandleInfo.semaphore = semaphore;
-    getHandleInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-
-    HANDLE handle = nullptr;
-    const auto getHandle = reinterpret_cast<PFN_vkGetSemaphoreWin32HandleKHR>(
-        vkGetDeviceProcAddr(logicalDevice, "vkGetSemaphoreWin32HandleKHR"));
-    if (!getHandle) return handleInfo;
-    coronaHardwareCheck(getHandle(logicalDevice, &getHandleInfo, &handle));
-
-    if (handle == nullptr)
-    {
-        return handleInfo;
-    }
-
-    handleInfo.handle = handle;
-#elif __linux__
-    VkSemaphoreGetFdInfoKHR getFdInfo{};
-    getFdInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
-    getFdInfo.pNext = nullptr;
-    getFdInfo.semaphore = semaphore;
-    getFdInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-
-    int fd = -1;
-    coronaHardwareCheck(vkGetSemaphoreFdKHR(logicalDevice, &getFdInfo, &fd));
-
-    if (fd < 0)
-    {
-        throw std::runtime_error("Failed to export semaphore: fd is invalid");
-    }
-
-    handleInfo.fd = fd;
-#else
-    throw std::runtime_error("Semaphore export not implemented for this platform");
-#endif
-
-    return handleInfo;
-}
-
-VkSemaphore DeviceManager::getOrImportTimelineSemaphore(const QueueUtils &foreignQueue) const
-{
-    // 同设备：直接返回原始 semaphore，零开销
-    if (foreignQueue.deviceManager == this ||
-        foreignQueue.deviceManager->logicalDevice == logicalDevice)
-    {
-        return foreignQueue.timelineSemaphore;
-    }
-
-    // 跨设备：从预导入缓存查表
-    auto it = importedTimelineSemaphores.find(foreignQueue.timelineSemaphore);
-    if (it != importedTimelineSemaphores.end())
-    {
-        return it->second;
-    }
-
-    //// 跨设备 semaphore 未预导入：可能是不兼容的设备对（如不同架构 GPU），
-    //// 调用方应检查返回值并回退到 CPU 侧同步
-    //CFW_LOG_WARNING("[DeviceManager] Cross-device semaphore not pre-imported (foreign={} on device={}). "
-    //                "Devices may not support opaque handle sharing. Caller should fall back to CPU-side sync.",
-    //                reinterpret_cast<uintptr_t>(foreignQueue.timelineSemaphore),
-    //                reinterpret_cast<uintptr_t>(logicalDevice));
-    return VK_NULL_HANDLE;
-}
-
-void DeviceManager::importForeignSemaphores(const std::vector<DeviceManager *> &otherDevices)
-{
-    auto importFromQueues = [&](const std::vector<QueueUtils> &foreignQueues, DeviceManager *foreignDevice) {
-        for (const auto &foreignQueue : foreignQueues)
-        {
-            if (importedTimelineSemaphores.count(foreignQueue.timelineSemaphore))
-            {
-                continue;
-            }
-
-            VkSemaphore foreignSem = foreignQueue.timelineSemaphore;
-            ExternalSemaphoreHandle handle = foreignDevice->exportSemaphore(foreignSem);
-#if _WIN32 || _WIN64
-            if (handle.handle == nullptr)
-            {
-                CFW_LOG_ERROR("[DeviceManager] Failed to export timeline semaphore from foreign device {}. Skipping import.",
-                              reinterpret_cast<uintptr_t>(foreignDevice->logicalDevice));
-                return;
-            }
-#endif
-
-            VkSemaphoreTypeCreateInfo typeInfo{};
-            typeInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
-            typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-            typeInfo.initialValue = 0;
-            typeInfo.pNext = nullptr;
-
-            VkSemaphoreCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-            createInfo.pNext = &typeInfo;
-            createInfo.flags = 0;
-
-            VkSemaphore localSemaphore = VK_NULL_HANDLE;
-            coronaHardwareCheck(vkCreateSemaphore(logicalDevice, &createInfo, nullptr, &localSemaphore));
-
-#if _WIN32 || _WIN64
-            VkImportSemaphoreWin32HandleInfoKHR importInfo{};
-            importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
-            importInfo.pNext = nullptr;
-            importInfo.semaphore = localSemaphore;
-            importInfo.flags = 0;
-            importInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-            importInfo.handle = handle.handle;
-            importInfo.name = nullptr;
-
-            const auto importHandle = reinterpret_cast<PFN_vkImportSemaphoreWin32HandleKHR>(
-                vkGetDeviceProcAddr(logicalDevice, "vkImportSemaphoreWin32HandleKHR"));
-            VkResult result = importHandle ? importHandle(logicalDevice, &importInfo)
-                                          : VK_ERROR_EXTENSION_NOT_PRESENT;
-            if (result != VK_SUCCESS)
-            {
-                vkDestroySemaphore(logicalDevice, localSemaphore, nullptr);
-                CloseHandle(handle.handle);
-                CFW_LOG_ERROR("[DeviceManager] Failed to import foreign timeline semaphore: VkResult={}",
-                              static_cast<int>(result));
-                return;
-            }
-
-            CloseHandle(handle.handle);
-#elif __linux__
-            VkImportSemaphoreFdInfoKHR importInfo{};
-            importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
-            importInfo.pNext = nullptr;
-            importInfo.semaphore = localSemaphore;
-            importInfo.flags = 0;
-            importInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-            importInfo.fd = handle.fd;
-
-            VkResult result = vkImportSemaphoreFdKHR(logicalDevice, &importInfo);
-            if (result != VK_SUCCESS)
-            {
-                vkDestroySemaphore(logicalDevice, localSemaphore, nullptr);
-                close(handle.fd);
-                CFW_LOG_ERROR("[DeviceManager] Failed to import foreign timeline semaphore fd");
-                continue;
-            }
-#endif
-
-            importedTimelineSemaphores[foreignQueue.timelineSemaphore] = localSemaphore;
-
-            CFW_LOG_DEBUG("[DeviceManager] Pre-imported cross-device timeline semaphore: foreign={} -> local={} on device={}",
-                          reinterpret_cast<uintptr_t>(foreignQueue.timelineSemaphore),
-                          reinterpret_cast<uintptr_t>(localSemaphore),
-                          reinterpret_cast<uintptr_t>(logicalDevice));
-        }
-    };
-
-    for (DeviceManager *other : otherDevices)
-    {
-        if (other == this || other->logicalDevice == logicalDevice)
-        {
-            continue;
-        }
-
-        VkSemaphoreTypeCreateInfo timelineTypeInfo{};
-        timelineTypeInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
-        timelineTypeInfo.pNext = nullptr;
-        timelineTypeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-        timelineTypeInfo.initialValue = 0; 
-
-        VkPhysicalDeviceExternalSemaphoreInfo localExternalSemInfo{};
-        localExternalSemInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
-        localExternalSemInfo.pNext = &timelineTypeInfo;
-
-#if _WIN32 || _WIN64
-        localExternalSemInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-#elif __linux__
-        localExternalSemInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-#endif
-
-        VkExternalSemaphoreProperties localExternalSemProps{};
-        localExternalSemProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
-        localExternalSemProps.pNext = nullptr;
-        vkGetPhysicalDeviceExternalSemaphoreProperties(physicalDevice, &localExternalSemInfo, &localExternalSemProps);
-
-        bool localCanImport = (localExternalSemProps.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0;
-
-        VkExternalSemaphoreProperties foreignExternalSemProps{};
-        foreignExternalSemProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
-        foreignExternalSemProps.pNext = nullptr;
-        vkGetPhysicalDeviceExternalSemaphoreProperties(other->physicalDevice, &localExternalSemInfo, &foreignExternalSemProps);
-
-        bool foreignCanExport = (foreignExternalSemProps.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0;
-
-        if (!localCanImport || !foreignCanExport)
-        {
-            //CFW_LOG_WARNING("[DeviceManager] Cross-device semaphore sharing not supported between "
-            //                "local device={} (import={}) and foreign device={} (export={}). "
-            //                "Likely different GPU architectures (e.g. GTX 1080 + RTX 2080). "
-            //                "Cross-device synchronization will fall back to CPU-side wait.",
-            //                reinterpret_cast<uintptr_t>(physicalDevice), localCanImport,
-            //                reinterpret_cast<uintptr_t>(other->physicalDevice), foreignCanExport);
-            continue;
-        }
-
-        importFromQueues(other->graphicsQueues, other);
-        importFromQueues(other->computeQueues, other);
-        importFromQueues(other->transferQueues, other);
-    }
-
-    //CFW_LOG_INFO("[DeviceManager] Pre-imported {} foreign timeline semaphores on device {}",
-    //             importedTimelineSemaphores.size(),
-    //             reinterpret_cast<uintptr_t>(logicalDevice));
 }

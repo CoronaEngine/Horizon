@@ -30,13 +30,13 @@ void addSemaphore(std::vector<VkSemaphoreSubmitInfo>& infos, VkSemaphoreSubmitIn
     infos.push_back(info);
 }
 
-VkResult waitTimeline(VkDevice device, VkSemaphore semaphore, uint64_t value)
+VkResult waitTimeline(VkDevice device, VkSemaphore semaphore, uint64_t value, uint64_t timeout = UINT64_MAX)
 {
     VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     info.semaphoreCount = 1;
     info.pSemaphores = &semaphore;
     info.pValues = &value;
-    return vkWaitSemaphores(device, &info, UINT64_MAX);
+    return vkWaitSemaphores(device, &info, timeout);
 }
 }
 
@@ -130,15 +130,13 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit(bool submitPendingWaits)
     for (auto info : signalSemaphores) addSemaphore(signals, info);
     for (const auto point : pendingWaits)
     {
-        if (const auto imported = device.getOrImportTimelineSemaphore(*point.queue))
-            addSemaphore(waits, timelineSubmitInfo(imported, point.value));
+        const auto producer = point.queue->deviceManager->getLogicalDevice();
+        if (producer == device.getLogicalDevice())
+            addSemaphore(waits, timelineSubmitInfo(point.queue->timelineSemaphore, point.value));
         else
         {
-            VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-            wait.semaphoreCount = 1;
-            wait.pSemaphores = &point.queue->timelineSemaphore;
-            wait.pValues = &point.value;
-            coronaHardwareCheck(vkWaitSemaphores(point.queue->deviceManager->getLogicalDevice(), &wait, 5'000'000'000ULL));
+            // A queue timeline belongs to its device. Wait there before the other GPU uses the shared host buffer.
+            coronaHardwareCheck(waitTimeline(producer, point.queue->timelineSemaphore, point.value, 5'000'000'000ULL));
         }
     }
     // Graphics submissions already form a single ordered chain. Keep it on one physical

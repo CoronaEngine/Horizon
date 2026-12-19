@@ -50,11 +50,11 @@ NATIVE = re.compile(
     r"ResourceManager|DeviceManager|BindingSnapshot|PipelineBinding|ResourceAccessList|"
     r"(?:Compute|Raster|RayTrace)PipelineVulkan|VulkanImportInfo|vulkanSurfaceFormat|rhi|RHI)\b"
 )
-# Horizon.h declares these opaque friends and external-memory interop names.
+# Horizon.h declares these opaque friends and the surface format query.
 # Even that header must not introduce actual native API types or calls.
 API_DECLARATIONS = {
     "HardwareBackendAccess", "ResourceManager", "BindingSnapshot", "PipelineBinding",
-    "VulkanImportInfo", "vulkanSurfaceFormat",
+    "vulkanSurfaceFormat",
 }
 
 
@@ -78,7 +78,7 @@ GPU_WORK = re.compile(
     r"|\bHardware(?:Buffer|Image)\b\s*(?:\w+\s*)?[({](?!\s*[)}])"
     r"|\b(?:Compute|Raster|RayTrace)Pipeline\s*<\s*>\s*(?!\s*::)(?:\w+|[({])"
     r"|\bmake_(?:shared|unique)\s*<\s*(?:::)?(?:Hardware(?:Buffer|Image)|(?:Compute|Raster|RayTrace)Pipeline\s*<\s*>)\s*>\s*\("
-    r"|\b(?:deviceLocal|privateDeviceLocal|parameterUpload|createDeviceLocal|capabilities)\s*\("
+    r"|\b(?:deviceLocal|parameterUpload|createDeviceLocal|capabilities)\s*\("
     r"|\bHardwareBuffer\s*::\s*(?:upload|readback)\s*\("
     r"|(?:\.|->)\s*(?:dispatch|drawIndexed|copyFrom|copyTo|copyFromData|copyToData|"
     r"getMappedData|flushMapped|commit|present)\s*\(|(?:\.|->)\s*wait\s*\(\s*(?:\)|&)"
@@ -252,7 +252,7 @@ class EdslHardwareBoundary(unittest.TestCase):
             self.assertTrue(violations(snippet), snippet)
         for snippet in ('HardwareExecutor gpu;', 'HardwareBuffer a(4, usage);', 'HardwareImage{info};',
                         'HardwareBuffer::deviceLocal(1, 4, usage);', 'ComputePipeline<> pipeline{code};',
-                        'HardwareBuffer::privateDeviceLocal(1, 4, usage);',
+                        'buffer.createDeviceLocal(usage, data, count, stride);',
                         'HardwareBuffer::upload(4, &word);', 'HardwareBuffer::readback(4);',
                         'auto command = pipe.dispatch(groups);', 'gpu.commit().wait();', 'gpu.wait(&producer);',
                         'using C = ::ComputePipeline<>; C pipeline{code};',
@@ -276,6 +276,7 @@ class EdslHardwareBoundary(unittest.TestCase):
             with self.subTest(snippet=snippet):
                 self.assertTrue(violations(snippet))
         self.assertTrue(violations("VkBuffer buffer;", public_header=True))
+        self.assertTrue(violations("struct VulkanImportInfo {};", public_header=True))
         self.assertTrue(violations("#define VK_NO_PROTOTYPES", public_header=True))
         self.assertFalse(violations(
             '#include <Horizon.h>\n// VkDevice\n/* vkCmdDispatch */\n'

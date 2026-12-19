@@ -219,16 +219,14 @@ void DisplayManager::cleanupCrossDeviceTransfer()
         vkWaitSemaphores(sourceCopy.queue->deviceManager->getLogicalDevice(), &wait, UINT64_MAX);
         sourceCopy = {};
     }
-    if (srcStaging.bufferHandle != VK_NULL_HANDLE && srcStaging.resourceManager)
+    // Both queues have finished using this pair. Release the Vulkan imports
+    // before deleting the host allocation, even if unrelated work is pending.
+    for (auto* staging : {&srcStaging, &dstStaging})
     {
-        srcStaging.resourceManager->destroyBuffer(srcStaging);
-        srcStaging = {};
-    }
-
-    if (dstStaging.bufferHandle != VK_NULL_HANDLE && dstStaging.resourceManager)
-    {
-        dstStaging.resourceManager->destroyBuffer(dstStaging);
-        dstStaging = {};
+        if (!staging->bufferHandle) continue;
+        vkDestroyBuffer(staging->device->getLogicalDevice(), staging->bufferHandle, nullptr);
+        vmaFreeMemory(staging->resourceManager->vmaAllocator, staging->bufferAlloc);
+        *staging = {};
     }
     if (hostBufferPtr)
     {
@@ -538,6 +536,57 @@ void DisplayManager::recreateSwapChain()
     currentFrame = 0;
 }
 
+// Only the display backend imports memory. Each device binds its own transfer
+// buffer to the same aligned host allocation.
+static ResourceManager::BufferHardwareWrap importHostBuffer(
+    HardwareContext::HardwareUtils& gpu, VmaAllocator allocator, VkBufferCreateInfo info, void* hostPtr)
+{
+    const VkDevice device = gpu.deviceManager.getLogicalDevice();
+    constexpr auto handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkMemoryHostPointerPropertiesEXT properties{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    coronaHardwareCheck(vkGetMemoryHostPointerPropertiesEXT(device, handleType, hostPtr, &properties));
+
+    VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    external.handleTypes = handleType;
+    info.pNext = &external;
+
+    ResourceManager::BufferHardwareWrap buffer{};
+    buffer.device = &gpu.deviceManager;
+    buffer.resourceManager = &gpu.resourceManager;
+    buffer.elementCount = static_cast<uint32_t>(info.size);
+    buffer.elementSize = 1;
+    buffer.bufferUsage = info.usage;
+    coronaHardwareCheck(vkCreateBuffer(device, &info, nullptr, &buffer.bufferHandle));
+
+    VkMemoryRequirements requirements{};
+    vkGetBufferMemoryRequirements(device, buffer.bufferHandle, &requirements);
+    VmaAllocationCreateInfo allocation{};
+    allocation.memoryTypeBits = properties.memoryTypeBits & requirements.memoryTypeBits;
+    if (!allocation.memoryTypeBits)
+    {
+        vkDestroyBuffer(device, buffer.bufferHandle, nullptr);
+        throw std::runtime_error("No compatible memory type for the cross-device display buffer");
+    }
+
+    VkImportMemoryHostPointerInfoEXT host{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+    host.handleType = handleType;
+    host.pHostPointer = hostPtr;
+    auto result = vmaAllocateDedicatedMemory(allocator, &requirements, &allocation, &host,
+                                              &buffer.bufferAlloc, &buffer.bufferAllocInfo);
+    if (result == VK_SUCCESS)
+    {
+        result = vmaBindBufferMemory(allocator, buffer.bufferAlloc, buffer.bufferHandle);
+        if (result != VK_SUCCESS) vmaFreeMemory(allocator, buffer.bufferAlloc);
+    }
+    if (result != VK_SUCCESS)
+    {
+        vkDestroyBuffer(device, buffer.bufferHandle, nullptr);
+        coronaHardwareCheck(result);
+    }
+    buffer.bufferAllocInfo.size = info.size;
+    return buffer;
+}
+
 void DisplayManager::setupCrossDeviceTransfer(const ResourceManager::ImageHardwareWrap &sourceImage)
 {
     displayDeviceExecutor->waitForAllDeferredResources();
@@ -571,12 +620,16 @@ void DisplayManager::setupCrossDeviceTransfer(const ResourceManager::ImageHardwa
     hostBufferAlignment = requiredAlign;
     hostBufferPtr = ::operator new(alignedSize, std::align_val_t(hostBufferAlignment));
 
-    srcStaging = getHardwareContext().getMainDevice()->resourceManager.importHostBuffer(hostBufferPtr, alignedSize);
-    dstStaging = displayDevice->resourceManager.importHostBuffer(hostBufferPtr, alignedSize);
-
-    /*srcStaging = getHardwareContext().getMainDevice()->resourceManager.createBuffer(imageSizeBytes, 1, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
-    ResourceManager::ExternalMemoryHandle memHandle = getHardwareContext().getMainDevice()->resourceManager.exportBufferMemory(srcStaging);
-    dstStaging = displayDevice->resourceManager.importBufferMemory(memHandle, srcStaging.elementCount, srcStaging.elementSize,srcStaging.bufferAllocInfo.size,srcStaging.bufferUsage);*/
+    auto createStaging = [&](HardwareContext::HardwareUtils& gpu) {
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = alignedSize;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        gpu.resourceManager.setQueueFamilies(info);
+        return importHostBuffer(gpu, gpu.resourceManager.vmaAllocator, info, hostBufferPtr);
+    };
+    srcStaging = createStaging(*getHardwareContext().getMainDevice());
+    dstStaging = createStaging(*displayDevice);
 }
 
 VkFormat DisplayManager::prepareSurface(void* surface)

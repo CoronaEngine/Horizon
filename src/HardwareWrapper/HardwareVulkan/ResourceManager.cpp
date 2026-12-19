@@ -49,7 +49,6 @@ struct ResourceManager::RetireQueue
     {
         VkBuffer buffer{VK_NULL_HANDLE};
         VmaAllocation allocation{VK_NULL_HANDLE};
-        bool hostImported{false};
         bool parameters{false};
         uint32_t uploadCapacity{};
         VkDeviceAddress uploadAddress{};
@@ -153,7 +152,6 @@ void ResourceManager::initResourceManager(DeviceManager &device, VkInstance inst
     // 首先查询并缓存物理设备属性，避免后续重复查询
     cachedIndexingProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT;
 
-    cachedIndexingProperties.pNext = &deviceIds;
     queueFamilies.resize(device.getQueueFamilyNumber());
     std::iota(queueFamilies.begin(), queueFamilies.end(), 0u);
 
@@ -167,7 +165,6 @@ void ResourceManager::initResourceManager(DeviceManager &device, VkInstance inst
     createVmaAllocator(instance);
     createTextureSampler();
     createBindlessDescriptorSet();
-    createExternalBufferMemoryPool();
 
     if (!retireQueue_) {
         retireQueue_ = std::make_unique<RetireQueue>();
@@ -241,17 +238,9 @@ void ResourceManager::cleanUpResourceManager()
     if (mirroredSampler) vkDestroySampler(logicalDevice, std::exchange(mirroredSampler, VK_NULL_HANDLE), nullptr);
     if (mirroredLinearSampler) vkDestroySampler(logicalDevice, std::exchange(mirroredLinearSampler, VK_NULL_HANDLE), nullptr);
 
-    // 清理外部内存池（必须在 VMA allocator 之前销毁）
     // The loss path abandons GPU allocations in reclaimRetiredResources().
     // VMA must not tear down pools with those live allocations.
     const bool lost = retireQueue_ && retireQueue_->deviceLost;
-    if (exportBufferPool != VK_NULL_HANDLE)
-    {
-        if (!lost) vmaDestroyPool(vmaAllocator, exportBufferPool);
-        exportBufferPool = VK_NULL_HANDLE;
-    }
-
-    // 清理 VMA 分配器
     if (vmaAllocator != VK_NULL_HANDLE)
     {
         if (!lost) vmaDestroyAllocator(vmaAllocator);
@@ -266,6 +255,38 @@ void ResourceManager::cleanUpResourceManager()
     retireQueue_.reset();
 }
 
+HardwareExecutor::DeviceMemoryStats ResourceManager::deviceMemoryStats() const
+{
+    HardwareExecutor::DeviceMemoryStats result{};
+    result.heapBytes = deviceMemorySize;
+    const VkPhysicalDeviceMemoryProperties* properties = nullptr;
+    vmaGetMemoryProperties(vmaAllocator, &properties);
+    VmaBudget heaps[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(vmaAllocator, heaps);
+
+    // Query the driver only for diagnostics. VMA's fallback usage and budget
+    // are allocator estimates, and enabling budget enforcement changes pooling.
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    if (device->getFeaturesUtils().memoryBudget) {
+        VkPhysicalDeviceMemoryProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+        vkGetPhysicalDeviceMemoryProperties2(device->getPhysicalDevice(), &query);
+        result.driver.emplace();
+    }
+    for (uint32_t i = 0; i < properties->memoryHeapCount; ++i) {
+        if (!(properties->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        const auto& stats = heaps[i].statistics;
+        result.blockBytes += stats.blockBytes;
+        result.allocationBytes += stats.allocationBytes;
+        result.blockCount += stats.blockCount;
+        result.allocationCount += stats.allocationCount;
+        if (result.driver) {
+            result.driver->usageBytes += budget.heapUsage[i];
+            result.driver->budgetBytes += budget.heapBudget[i];
+        }
+    }
+    return result;
+}
+
 void ResourceManager::createVmaAllocator(VkInstance instance)
 {
     VmaAllocatorCreateInfo allocatorInfo{};
@@ -274,17 +295,7 @@ void ResourceManager::createVmaAllocator(VkInstance instance)
     allocatorInfo.device = device->getLogicalDevice();
     allocatorInfo.instance = instance;
 
-    VmaAllocatorCreateFlags flags = 0;
-
-    // 启用 Buffer Device Address（Vulkan 1.2+）
-    flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
-
-#if _WIN32 || _WIN64
-    // Windows 平台启用外部内存支持
-    flags |= VMA_ALLOCATOR_CREATE_KHR_EXTERNAL_MEMORY_WIN32_BIT;
-#endif
-
-    allocatorInfo.flags = flags;
+    allocatorInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 
     VmaVulkanFunctions vulkanFunctions{};
     vulkanFunctions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -498,79 +509,6 @@ void ResourceManager::createBindlessDescriptorSet()
     addQueues(device->transferQueues);
 }
 
-static void setQueueFamilies(auto& info, std::span<const uint32_t> families)
-{
-    info.sharingMode = families.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
-    info.queueFamilyIndexCount = static_cast<uint32_t>(families.size());
-    info.pQueueFamilyIndices = families.data();
-}
-
-void ResourceManager::createExternalBufferMemoryPool()
-{
-#if _WIN32 || _WIN64
-    constexpr VkExternalMemoryHandleTypeFlagsKHR EXTERNAL_MEMORY_HANDLE_TYPE = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-#elif __linux__
-    constexpr VkExternalMemoryHandleTypeFlagsKHR EXTERNAL_MEMORY_HANDLE_TYPE = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-#elif __APPLE__
-    constexpr VkExternalMemoryHandleTypeFlagsKHR EXTERNAL_MEMORY_HANDLE_TYPE = 0;
-    // macOS 不支持外部内存，但保留代码结构
-#endif
-
-    VkBufferCreateInfo bufferInfo{};
-    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = 0x10000; // 64KB 测试大小
-    bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-    setQueueFamilies(bufferInfo, queueFamilies);
-
-    // 配置外部内存支持
-    VkExternalMemoryBufferCreateInfo externalMemoryInfo{};
-    externalMemoryInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO_KHR;
-    externalMemoryInfo.handleTypes = EXTERNAL_MEMORY_HANDLE_TYPE;
-    bufferInfo.pNext = &externalMemoryInfo;
-
-    VmaAllocationCreateInfo allocInfo{};
-    allocInfo.usage = VMA_MEMORY_USAGE_AUTO;
-    allocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-
-    uint32_t memoryTypeIndex = VK_MAX_MEMORY_TYPES;
-    VkResult findResult = vmaFindMemoryTypeIndexForBufferInfo(vmaAllocator, &bufferInfo, &allocInfo, &memoryTypeIndex);
-
-    if (findResult != VK_SUCCESS)
-    {
-        // AMD iGPU 等设备：不存在同时支持 host-visible + exportable 的内存类型
-        // 放弃池化，后续所有可导出 buffer 走 dedicated 路径
-        CFW_LOG_WARNING("[ResourceManager] No host-visible exportable memory type found (result={}). "
-                        "External buffer pool disabled, exportable buffers will use dedicated allocation.",
-                        static_cast<int>(findResult));
-        exportBufferPool = VK_NULL_HANDLE;
-        return;
-    }
-
-    // VMA retains the allocation chain for the lifetime of the pool.
-    static VkExportMemoryAllocateInfo exportMemoryInfo{
-        VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, nullptr, EXTERNAL_MEMORY_HANDLE_TYPE};
-
-    VmaPoolCreateInfo poolInfo{};
-    poolInfo.memoryTypeIndex = memoryTypeIndex;
-    poolInfo.pMemoryAllocateNext = &exportMemoryInfo;
-    poolInfo.blockSize = 0;     // 使用 VMA 默认块大小（通常 256MB）
-    poolInfo.minBlockCount = 0; // 按需分配，避免在某些设备上预分配失败
-    poolInfo.maxBlockCount = 0; // 无限制，按需动态增长
-    // poolInfo.flags = VMA_POOL_CREATE_IGNORE_BUFFER_IMAGE_GRANULARITY_BIT;
-
-    VkResult poolResult = vmaCreatePool(vmaAllocator, &poolInfo, &exportBufferPool);
-    if (poolResult != VK_SUCCESS)
-    {
-        CFW_LOG_WARNING("[ResourceManager] vmaCreatePool failed (result={}). "
-                        "External buffer pool disabled.",
-                        static_cast<int>(poolResult));
-        exportBufferPool = VK_NULL_HANDLE;
-        return;
-    }
-
-}
-
 ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 imageSize,
                                                                 VkFormat imageFormat,
                                                                 float pixelSize,
@@ -629,7 +567,7 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
     imageInfo.usage = imageUsage;
     imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 
-    setQueueFamilies(imageInfo, queueFamilies);
+    setQueueFamilies(imageInfo);
 
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE; // 优先使用设备本地内存
@@ -820,7 +758,6 @@ ResourceManager::BufferHardwareWrap ResourceManager::createMappedBuffer(uint32_t
     if (!bytes) return buffer;
     buffer.bufferUsage = parameters ? RetireQueue::parameterUsage :
                          readback ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    buffer.privateAllocation = true;
 
     // Only the physical buffer is rounded. Copy validation, flushes and the
     // public view always use the caller's byte count, even when reusing a slot.
@@ -832,7 +769,7 @@ ResourceManager::BufferHardwareWrap ResourceManager::createMappedBuffer(uint32_t
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = buffer.uploadCapacity ? buffer.uploadCapacity : required;
     info.usage = buffer.bufferUsage;
-    setQueueFamilies(info, queueFamilies);
+    setQueueFamilies(info);
 
     VmaAllocationCreateInfo allocation{};
     allocation.usage = parameters ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
@@ -854,11 +791,10 @@ ResourceManager::BufferHardwareWrap ResourceManager::createMappedBuffer(uint32_t
     }
     if (result == VK_ERROR_DEVICE_LOST) retireQueue_->deviceLost = true;
     else if (parameters && result != VK_SUCCESS)
-        return createBuffer(1, bytes, buffer.bufferUsage, true, true);
+        return createBuffer(1, bytes, buffer.bufferUsage, true, AllocationPolicy::PreferDedicated);
     coronaHardwareCheck(result);
     if (parameters && buffer.uploadCapacity) {
-        // Even without our exportable fallback, VMA may have selected a
-        // dedicated allocation. Only keep private parameter suballocations.
+        // Only cache parameter suballocations. VMA can still choose dedicated memory.
         VmaAllocationInfo2 details{};
         vmaGetAllocationInfo2(vmaAllocator, buffer.bufferAlloc, &details);
         if (details.dedicatedMemory) buffer.uploadCapacity = 0;
@@ -872,8 +808,9 @@ static VkDeviceSize bufferAllocationSize(VkDeviceSize bytes, VkBufferUsageFlags 
     return (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? (bytes + 3) & ~VkDeviceSize(3) : bytes;
 }
 
-ResourceManager::BufferHardwareWrap ResourceManager::createPrivateDeviceBuffer(
-    uint32_t count, uint32_t stride, VkBufferUsageFlags usage)
+ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(
+    uint32_t count, uint32_t stride, VkBufferUsageFlags usage,
+    bool hostVisibleMapped, AllocationPolicy policy, bool preferWithinBudget)
 {
     BufferHardwareWrap buffer{};
     buffer.device = device;
@@ -881,189 +818,34 @@ ResourceManager::BufferHardwareWrap ResourceManager::createPrivateDeviceBuffer(
     buffer.elementCount = count;
     buffer.elementSize = stride;
     buffer.bufferUsage = usage;
-    buffer.privateAllocation = true;
     if (!count || !stride) return buffer;
 
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = bufferAllocationSize(VkDeviceSize(count) * stride, usage);
     info.usage = usage;
-    setQueueFamilies(info, queueFamilies);
+    setQueueFamilies(info);
+
     VmaAllocationCreateInfo allocation{};
-    allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    createNonExportableBuffer(info, allocation, buffer);
-    return buffer;
-}
-
-ResourceManager::BufferHardwareWrap ResourceManager::createBuffer(uint32_t elementCount,
-                                                                  uint32_t elementSize,
-                                                                  VkBufferUsageFlags usage,
-                                                                  bool hostVisibleMapped,
-                                                                  bool useDedicated,
-                                                                  bool privateUpload)
-{
-    BufferHardwareWrap resultBuffer{};
-    resultBuffer.device = device;
-    resultBuffer.resourceManager = this;
-    resultBuffer.elementCount = elementCount;
-    resultBuffer.elementSize = elementSize;
-    resultBuffer.bufferUsage = usage;
-
-    const uint64_t totalSize = static_cast<uint64_t>(elementCount) * elementSize;
-    if (totalSize == 0)
-    {
-        return resultBuffer;
-    }
-
-#if _WIN32 || _WIN64
-    constexpr VkExternalMemoryHandleTypeFlagsKHR EXTERNAL_MEMORY_HANDLE_TYPE = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-#elif __linux__
-    constexpr VkExternalMemoryHandleTypeFlagsKHR EXTERNAL_MEMORY_HANDLE_TYPE = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-#elif __APPLE__
-    constexpr VkExternalMemoryHandleTypeFlagsKHR EXTERNAL_MEMORY_HANDLE_TYPE = 0;
-#endif
-
-    VkBufferCreateInfo bufferInfo{};
-    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = bufferAllocationSize(totalSize, usage);
-    bufferInfo.usage = usage;
-
-    setQueueFamilies(bufferInfo, queueFamilies);
-
-    // 配置外部内存支持
-    VkExternalMemoryBufferCreateInfo externalMemoryInfo{};
-    externalMemoryInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO_KHR;
-    externalMemoryInfo.handleTypes = EXTERNAL_MEMORY_HANDLE_TYPE;
-    bufferInfo.pNext = &externalMemoryInfo;
-
-    VmaAllocationCreateInfo allocInfo{};
-    allocInfo.usage = hostVisibleMapped ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-
+    allocation.usage = hostVisibleMapped ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if (hostVisibleMapped)
-    {
-        allocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+    // Keep the dedicated and budget preferences independent of CPU visibility.
+    const auto baseFlags = allocation.flags;
+    if (policy == AllocationPolicy::PreferDedicated) allocation.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    if (preferWithinBudget) allocation.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+    auto allocate = [&] {
+        return vmaCreateBuffer(vmaAllocator, &info, &allocation, &buffer.bufferHandle,
+                               &buffer.bufferAlloc, &buffer.bufferAllocInfo);
+    };
+    auto result = allocate();
+    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST && allocation.flags != baseFlags) {
+        allocation.flags = baseFlags;
+        result = allocate();
     }
-
-    if (privateUpload)
-    {
-        // Exportable Win32 buffers can exclude the CPU-visible VRAM heap.
-        // Let VMA suballocate the private upload within budget, including on UMA.
-        auto privateInfo = bufferInfo;
-        privateInfo.pNext = nullptr;
-        auto mapped = allocInfo;
-        mapped.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
-        if (vmaCreateBuffer(vmaAllocator, &privateInfo, &mapped, &resultBuffer.bufferHandle,
-                            &resultBuffer.bufferAlloc, &resultBuffer.bufferAllocInfo) == VK_SUCCESS)
-            return resultBuffer;
-    }
-
-    if (useDedicated)
-    {
-        // 强制使用专用内存
-        createDedicatedBuffer(bufferInfo, allocInfo, resultBuffer);
-    }
-    else
-    {
-        // 查询外部缓冲区属性
-        VkPhysicalDeviceExternalBufferInfo externalBufferInfo{};
-        externalBufferInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
-        externalBufferInfo.flags = bufferInfo.flags;
-        externalBufferInfo.usage = bufferInfo.usage;
-        externalBufferInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-
-        VkExternalBufferProperties externalBufferProperties{};
-        externalBufferProperties.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
-
-        vkGetPhysicalDeviceExternalBufferProperties(device->getPhysicalDevice(), &externalBufferInfo, &externalBufferProperties);
-
-        const auto features = externalBufferProperties.externalMemoryProperties.externalMemoryFeatures;
-        const bool exportable = (features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0;
-        const bool importable = (features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
-        const bool dedicatedOnly = (features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
-
-        if (!exportable || !importable)
-        {
-            // 回退到非导出缓冲区
-            createNonExportableBuffer(bufferInfo, allocInfo, resultBuffer);
-        }
-        else if (dedicatedOnly || exportBufferPool == VK_NULL_HANDLE)
-        {
-            // 需要专用内存，或池不可用（AMD iGPU 等设备）
-            createDedicatedBuffer(bufferInfo, allocInfo, resultBuffer);
-        }
-        else
-        {
-            // 使用内存池
-            createPooledBuffer(bufferInfo, allocInfo, resultBuffer);
-        }
-    }
-
-    return resultBuffer;
-}
-
-void ResourceManager::createDedicatedBuffer(const VkBufferCreateInfo &bufferInfo,
-                                            const VmaAllocationCreateInfo &allocInfo,
-                                            BufferHardwareWrap &resultBuffer)
-{
-#if _WIN32 || _WIN64
-    constexpr VkExternalMemoryHandleTypeFlagsKHR EXTERNAL_MEMORY_HANDLE_TYPE = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-#elif __linux__
-    constexpr VkExternalMemoryHandleTypeFlagsKHR EXTERNAL_MEMORY_HANDLE_TYPE = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-#elif __APPLE__
-    constexpr VkExternalMemoryHandleTypeFlagsKHR EXTERNAL_MEMORY_HANDLE_TYPE = 0;
-#endif
-
-    VkExportMemoryAllocateInfo exportInfo{};
-    exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
-    exportInfo.handleTypes = EXTERNAL_MEMORY_HANDLE_TYPE;
-
-    VmaAllocationCreateInfo dedicatedAllocInfo = allocInfo;
-    dedicatedAllocInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-
-    VkResult result = vmaCreateDedicatedBuffer(vmaAllocator,
-                                               &bufferInfo,
-                                               &dedicatedAllocInfo,
-                                               &exportInfo,
-                                               &resultBuffer.bufferHandle,
-                                               &resultBuffer.bufferAlloc,
-                                               &resultBuffer.bufferAllocInfo);
-
-    if (result == VK_SUCCESS)
-    {
-        resultBuffer.exportBufferBytes = bufferInfo.size;
-    }
-    else
-    {
-        CFW_LOG_WARNING("[ResourceManager] Dedicated exportable buffer failed (result={}), "
-                        "falling back to non-exportable buffer.",
-                        static_cast<int>(result));
-
-        VkBufferCreateInfo fallbackInfo = bufferInfo;
-        fallbackInfo.pNext = nullptr;
-
-        coronaHardwareCheck(vmaCreateBuffer(vmaAllocator,
-                                            &fallbackInfo,
-                                            &allocInfo,
-                                            &resultBuffer.bufferHandle,
-                                            &resultBuffer.bufferAlloc,
-                                            &resultBuffer.bufferAllocInfo));
-    }
-}
-
-void ResourceManager::createPooledBuffer(const VkBufferCreateInfo &bufferInfo,
-                                         const VmaAllocationCreateInfo &allocInfo,
-                                         BufferHardwareWrap &resultBuffer)
-{
-    VmaAllocationCreateInfo pooledAllocInfo = allocInfo;
-    pooledAllocInfo.pool = exportBufferPool;
-
-    coronaHardwareCheck(vmaCreateBuffer(vmaAllocator, &bufferInfo, &pooledAllocInfo, &resultBuffer.bufferHandle, &resultBuffer.bufferAlloc, &resultBuffer.bufferAllocInfo));
-}
-
-void ResourceManager::createNonExportableBuffer(const VkBufferCreateInfo &bufferInfo,
-                                                const VmaAllocationCreateInfo &allocInfo,
-                                                BufferHardwareWrap &resultBuffer)
-{
-    coronaHardwareCheck(vmaCreateBuffer(vmaAllocator, &bufferInfo, &allocInfo, &resultBuffer.bufferHandle, &resultBuffer.bufferAlloc, &resultBuffer.bufferAllocInfo));
+    if (result == VK_ERROR_DEVICE_LOST) retireQueue_->deviceLost = true;
+    coronaHardwareCheck(result);
+    return buffer;
 }
 
 void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement retirement)
@@ -1076,10 +858,8 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement
     RetireQueue::Entry entry;
     entry.buffer = buffer.bufferHandle;
     entry.allocation = buffer.bufferAlloc;
-    entry.hostImported = buffer.hostImportedManualBind;
     if (retirement == BufferRetirement::QueueTimelines && buffer.uploadCapacity &&
-        buffer.privateAllocation && !entry.hostImported && !buffer.exportBufferBytes &&
-        !buffer.externalSharing && buffer.bindlessIndex < 0 &&
+        buffer.bindlessIndex < 0 &&
         (buffer.bufferUsage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT ||
          buffer.bufferUsage == RetireQueue::parameterUsage)) {
         entry.uploadCapacity = buffer.uploadCapacity;
@@ -1090,7 +870,6 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement
     buffer.bufferHandle = VK_NULL_HANDLE;
     buffer.bufferAlloc = VK_NULL_HANDLE;
     buffer.elementCount = 0;
-    buffer.hostImportedManualBind = false;
     retireDescriptorIndex(storageBufferBinding, buffer.bindlessIndex);
 
     if (retireQueue_ && retireQueue_->deviceLost) return;
@@ -1104,12 +883,7 @@ void ResourceManager::destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement
     }
     if (entry.semaphores.empty()) {
         if (retireQueue_ && retireQueue_->deviceLost) return;
-        if (entry.hostImported) {
-            vkDestroyBuffer(device->getLogicalDevice(), entry.buffer, nullptr);
-            vmaFreeMemory(vmaAllocator, entry.allocation);
-        } else {
-            vmaDestroyBuffer(vmaAllocator, entry.buffer, entry.allocation);
-        }
+        vmaDestroyBuffer(vmaAllocator, entry.buffer, entry.allocation);
         return;
     }
     std::lock_guard lock(retireQueue_->mutex);
@@ -1196,296 +970,11 @@ void ResourceManager::reclaimRetiredResources(bool force)
                 vmaGetAllocationInfo(vmaAllocator, entry.allocation, &info);
                 if (retireQueue_->cacheUpload(entry, info)) continue;
             }
-            if (entry.hostImported) {
-                vkDestroyBuffer(device->getLogicalDevice(), entry.buffer, nullptr);
-                vmaFreeMemory(vmaAllocator, entry.allocation);
-            } else {
-                vmaDestroyBuffer(vmaAllocator, entry.buffer, entry.allocation);
-            }
+            vmaDestroyBuffer(vmaAllocator, entry.buffer, entry.allocation);
             continue;
         }
         entry.image.reset();
     }
-}
-
-ResourceManager::ExternalMemoryHandle ResourceManager::exportBufferMemory(
-    BufferHardwareWrap& sourceBuffer, HardwareBuffer::VulkanImportInfo* info)
-{
-    // 验证源缓冲区有效性
-    if (sourceBuffer.bufferHandle == VK_NULL_HANDLE || sourceBuffer.bufferAlloc == VK_NULL_HANDLE)
-    {
-        throw std::runtime_error(
-            "Cannot export memory from invalid buffer: "
-            "buffer handle or allocation is null");
-    }
-
-    ExternalMemoryHandle memHandle{};
-
-#if _WIN32 || _WIN64
-    if (info && !sourceBuffer.exportBufferBytes)
-        throw std::invalid_argument("Buffer metadata requires a dedicated exportable allocation");
-    coronaHardwareCheck(vmaGetMemoryWin32Handle2(vmaAllocator,
-                                                 sourceBuffer.bufferAlloc,
-                                                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
-                                                 nullptr,
-                                                 &memHandle.handle));
-
-    if (memHandle.handle == nullptr || memHandle.handle == INVALID_HANDLE_VALUE)
-    {
-        throw std::runtime_error(
-            "Exported memory handle is invalid: "
-            "received null or invalid handle from VMA");
-    }
-    if (sourceBuffer.exportBufferBytes) {
-        sourceBuffer.externalSharing = queueFamilies.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
-        if (info) {
-            const auto& allocation = sourceBuffer.bufferAllocInfo;
-            *info = {sourceBuffer.exportBufferBytes, allocation.size, allocation.memoryType,
-                     sourceBuffer.bufferUsage, queueFamilies};
-            std::ranges::copy(deviceIds.deviceUUID, info->deviceUUID.begin());
-            std::ranges::copy(deviceIds.driverUUID, info->driverUUID.begin());
-        }
-    }
-#else
-    throw std::runtime_error("External buffer export is only implemented on Windows.");
-#endif
-
-    return memHandle;
-}
-
-ResourceManager::BufferHardwareWrap ResourceManager::importBufferMemory(const ExternalMemoryHandle &memHandle,
-                                                                        uint32_t elementCount,
-                                                                        uint32_t elementSize,
-                                                                        uint64_t allocSize,
-                                                                        VkBufferUsageFlags bufferUsage,
-                                                                        const HardwareBuffer::VulkanImportInfo* imported)
-{
-#if _WIN32 || _WIN64
-    if (memHandle.handle == nullptr || memHandle.handle == INVALID_HANDLE_VALUE)
-    {
-        throw std::runtime_error("Cannot import buffer with invalid memory handle!");
-    }
-
-    constexpr VkExternalMemoryHandleTypeFlagBits EXTERNAL_MEMORY_HANDLE_TYPE =
-        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-
-    BufferHardwareWrap importedBuffer{};
-    importedBuffer.device = device;
-    importedBuffer.resourceManager = this;
-    importedBuffer.bufferUsage = bufferUsage;
-    importedBuffer.elementCount = elementCount;
-    importedBuffer.elementSize = elementSize;
-
-    // allocSize 必须等于外部内存导出时的对齐分配大小
-    if (allocSize == 0)
-    {
-        throw std::runtime_error("Import failed: allocSize == 0.");
-    }
-    const uint64_t logicalSize = static_cast<uint64_t>(elementCount) * elementSize;
-    if (logicalSize > allocSize)
-    {
-        // 逻辑数据大小不应超过物理分配大小
-        throw std::runtime_error("Import failed: logical data size exceeds external allocation size.");
-    }
-
-    VkBufferCreateInfo bufferInfo{};
-    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = imported ? imported->bufferBytes : allocSize;
-    bufferInfo.usage = bufferUsage;
-    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (imported) {
-        if (!std::ranges::equal(imported->deviceUUID, deviceIds.deviceUUID) ||
-            !std::ranges::equal(imported->driverUUID, deviceIds.driverUUID))
-            throw std::invalid_argument("External buffer GPU or driver UUID mismatch");
-        if (!logicalSize || logicalSize > bufferInfo.size || bufferInfo.size > allocSize || !bufferUsage ||
-            imported->memoryTypeIndex >= 32 || imported->queueFamilies.size() > device->getQueueFamilyNumber())
-            throw std::invalid_argument("Invalid external Vulkan buffer metadata");
-        const auto families = imported->queueFamilies;
-        for (size_t i = 0; i < families.size(); ++i) {
-            if (families[i] >= device->getQueueFamilyNumber() ||
-                std::ranges::find(families.first(i), families[i]) != families.first(i).end())
-                throw std::invalid_argument("Invalid external buffer queue family");
-        }
-        setQueueFamilies(bufferInfo, families);
-        importedBuffer.externalSharing = bufferInfo.sharingMode;
-    }
-    bufferInfo.pNext = nullptr;
-
-    VkExternalMemoryBufferCreateInfo externalMemoryInfo{};
-    externalMemoryInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-    externalMemoryInfo.handleTypes = EXTERNAL_MEMORY_HANDLE_TYPE;
-    externalMemoryInfo.pNext = nullptr;
-    bufferInfo.pNext = &externalMemoryInfo;
-
-    if (imported) {
-        VkDeviceBufferMemoryRequirements request{VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS};
-        request.pCreateInfo = &bufferInfo;
-        VkMemoryRequirements2 required{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
-        vkGetDeviceBufferMemoryRequirements(device->getLogicalDevice(), &request, &required);
-        if (required.memoryRequirements.size != allocSize ||
-            !(required.memoryRequirements.memoryTypeBits & (1u << imported->memoryTypeIndex)))
-            throw std::invalid_argument("External allocation size or memory type does not match the buffer");
-    }
-
-    // 查询外部缓冲区特性
-    VkPhysicalDeviceExternalBufferInfo extBufInfo{};
-    extBufInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
-    extBufInfo.usage = bufferInfo.usage;
-    extBufInfo.handleType = EXTERNAL_MEMORY_HANDLE_TYPE;
-
-    VkExternalBufferProperties extProps{};
-    extProps.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
-    vkGetPhysicalDeviceExternalBufferProperties(device->getPhysicalDevice(), &extBufInfo, &extProps);
-
-    auto feats = extProps.externalMemoryProperties.externalMemoryFeatures;
-    const bool importable = (feats & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0;
-    const bool dedicatedOnly = (feats & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
-
-    if (!importable)
-    {
-        throw std::runtime_error("Import failed: buffer not importable (features=" + std::to_string(feats) + ").");
-    }
-
-    VkImportMemoryWin32HandleInfoKHR importInfo{};
-    importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
-    importInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-    importInfo.handle = memHandle.handle;
-    importInfo.name = nullptr;
-
-    // 使用专用 + 设备本地，不再请求映射
-    VmaAllocationCreateInfo allocInfo{};
-    allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    allocInfo.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // dedicated
-    if (imported) allocInfo.memoryTypeBits = 1u << imported->memoryTypeIndex;
-    // 不添加 MAPPED / HOST flags，避免要求 Host 可见
-    // 如果 extProps 表示需要 dedicatedOnly，则本路径满足
-
-    coronaHardwareCheck(
-        vmaCreateDedicatedBuffer(vmaAllocator,
-                                 &bufferInfo,
-                                 &allocInfo,
-                                 &importInfo,
-                                 &importedBuffer.bufferHandle,
-                                 &importedBuffer.bufferAlloc,
-                                 &importedBuffer.bufferAllocInfo));
-
-    CFW_LOG_DEBUG(
-        "[Import] External buffer memory imported. "
-        "logicalSize={} allocSize={} dedicatedOnly={} feats=0x{:X}",
-        logicalSize,
-        allocSize,
-        dedicatedOnly,
-        feats);
-
-    return importedBuffer;
-#else
-    throw std::runtime_error("External buffer import is only implemented on Windows.");
-#endif
-}
-
-ResourceManager::BufferHardwareWrap ResourceManager::importHostBuffer(void *hostPtr, uint64_t size)
-{
-    if (hostPtr == nullptr)
-    {
-        throw std::invalid_argument("Cannot import host buffer: host pointer is null");
-    }
-
-    if (size == 0)
-    {
-        throw std::invalid_argument("Cannot import host buffer: size is zero");
-    }
-
-    BufferHardwareWrap bufferWrap{};
-    bufferWrap.device = device;
-    bufferWrap.resourceManager = this;
-    bufferWrap.elementCount = static_cast<uint32_t>(size);
-    bufferWrap.elementSize = 1;
-    bufferWrap.bufferUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                             VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-
-    VkMemoryHostPointerPropertiesEXT hostPointerProps{};
-    hostPointerProps.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
-
-    VkResult result = vkGetMemoryHostPointerPropertiesEXT(device->getLogicalDevice(),
-                                                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                                                          hostPtr,
-                                                          &hostPointerProps);
-
-    if (result != VK_SUCCESS)
-    {
-        throw std::runtime_error("Failed to query host pointer properties: " + std::to_string(result) + ". The host pointer may not be compatible with this device.");
-    }
-
-    VkBufferCreateInfo bufferInfo{};
-    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = size;
-    bufferInfo.usage = bufferWrap.bufferUsage;
-
-    // Host-pointer import requires matching external handle type on the buffer.
-    VkExternalMemoryBufferCreateInfo externalMemoryInfo{};
-    externalMemoryInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
-    externalMemoryInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    externalMemoryInfo.pNext = nullptr;
-    bufferInfo.pNext = &externalMemoryInfo;
-
-    setQueueFamilies(bufferInfo, queueFamilies);
-
-    VkImportMemoryHostPointerInfoEXT importInfo{};
-    importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
-    importInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    importInfo.pHostPointer = hostPtr;
-
-    VmaAllocationCreateInfo allocInfo{};
-    allocInfo.usage = VMA_MEMORY_USAGE_UNKNOWN;
-    allocInfo.flags = 0;
-
-    // 指定允许的内存类型（基于查询到的主机指针属性）
-    allocInfo.requiredFlags = 0;
-    allocInfo.preferredFlags = 0;
-    allocInfo.memoryTypeBits = hostPointerProps.memoryTypeBits;
-
-    coronaHardwareCheck(vkCreateBuffer(device->getLogicalDevice(), &bufferInfo, nullptr, &bufferWrap.bufferHandle));
-
-    VkMemoryRequirements memReq{};
-    vkGetBufferMemoryRequirements(device->getLogicalDevice(), bufferWrap.bufferHandle, &memReq);
-
-    // 同时满足 host pointer 支持的类型和 buffer 的内存需求
-    allocInfo.memoryTypeBits &= memReq.memoryTypeBits;
-    if (allocInfo.memoryTypeBits == 0)
-    {
-        vkDestroyBuffer(device->getLogicalDevice(), bufferWrap.bufferHandle, nullptr);
-        bufferWrap.bufferHandle = VK_NULL_HANDLE;
-        throw std::runtime_error("Cannot import host buffer: no compatible memory type between host pointer and buffer requirements");
-    }
-
-    VkResult allocResult = vmaAllocateDedicatedMemory(vmaAllocator,
-                                                      &memReq,
-                                                      &allocInfo,
-                                                      &importInfo,
-                                                      &bufferWrap.bufferAlloc,
-                                                      &bufferWrap.bufferAllocInfo);
-    if (allocResult != VK_SUCCESS)
-    {
-        vkDestroyBuffer(device->getLogicalDevice(), bufferWrap.bufferHandle, nullptr);
-        bufferWrap.bufferHandle = VK_NULL_HANDLE;
-        coronaHardwareCheck(allocResult);
-    }
-
-    VkResult bindResult = vmaBindBufferMemory(vmaAllocator, bufferWrap.bufferAlloc, bufferWrap.bufferHandle);
-    if (bindResult != VK_SUCCESS)
-    {
-        vmaFreeMemory(vmaAllocator, bufferWrap.bufferAlloc);
-        bufferWrap.bufferAlloc = VK_NULL_HANDLE;
-        vkDestroyBuffer(device->getLogicalDevice(), bufferWrap.bufferHandle, nullptr);
-        bufferWrap.bufferHandle = VK_NULL_HANDLE;
-        coronaHardwareCheck(bindResult);
-    }
-
-    bufferWrap.hostImportedManualBind = true;
-
-    bufferWrap.bufferAllocInfo.size = size;
-    return bufferWrap;
 }
 
 uint32_t ResourceManager::allocateDescriptorIndex(uint32_t binding)

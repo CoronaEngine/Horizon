@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 
 #include <ktm/ktm.h>
 
@@ -22,15 +23,6 @@ struct ResourceManager
         std::vector<VkImageLayout> layouts;
         ~ImageAllocation();
     };
-    struct ExternalMemoryHandle
-    {
-#if _WIN32 || _WIN64
-        HANDLE handle = nullptr;
-#else
-        int fd = -1;
-#endif
-    };
-
     using BufferHardwareWrap = HardwareBuffer::Impl;
     using ImageHardwareWrap = HardwareImage::Impl;
 
@@ -71,29 +63,18 @@ struct ResourceManager
 
     // Buffer operations
     enum class MappedBuffer { Upload, Readback, Parameters };
+    enum class AllocationPolicy { Automatic, PreferDedicated };
     [[nodiscard]] BufferHardwareWrap createMappedBuffer(uint32_t bytes, MappedBuffer kind);
-    [[nodiscard]] BufferHardwareWrap createPrivateDeviceBuffer(uint32_t count, uint32_t stride, VkBufferUsageFlags usage);
     [[nodiscard]] BufferHardwareWrap createBuffer(uint32_t elementCount,
                                                   uint32_t elementSize,
                                                   VkBufferUsageFlags usage,
-                                                  bool hostVisibleMapped = true,
-                                                  bool useDedicated = false,
-                                                  bool privateUpload = false);
+                                                  bool hostVisibleMapped,
+                                                  AllocationPolicy policy = AllocationPolicy::Automatic,
+                                                  bool preferWithinBudget = false);
     // LastCommand is reserved for private allocations retained by every
     // recorded command that uses them until its submission completes.
     enum class BufferRetirement { QueueTimelines, LastCommand };
     void destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement retirement = BufferRetirement::QueueTimelines);
-
-    // External memory operations
-    [[nodiscard]] ExternalMemoryHandle exportBufferMemory(
-        BufferHardwareWrap& sourceBuffer, HardwareBuffer::VulkanImportInfo* info = nullptr);
-    [[nodiscard]] BufferHardwareWrap importBufferMemory(const ExternalMemoryHandle &memHandle,
-                                                        uint32_t elementCount,
-                                                        uint32_t elementSize,
-                                                        uint64_t allocSize,
-                                                        VkBufferUsageFlags usage,
-                                                        const HardwareBuffer::VulkanImportInfo* imported = nullptr);
-    [[nodiscard]] BufferHardwareWrap importHostBuffer(void *hostPtr, uint64_t size);
 
     // Descriptor operations
     [[nodiscard]] int32_t storeDescriptor(ImageHardwareWrap &image);
@@ -124,9 +105,20 @@ struct ResourceManager
 
 
     [[nodiscard]] uint64_t deviceLocalMemoryBytes() const { return deviceMemorySize; }
+    [[nodiscard]] HardwareExecutor::DeviceMemoryStats deviceMemoryStats() const;
     BindlessDescriptorSet bindlessDescriptors[RuntimeShaderLayout::tableCount];
     
   private:
+    // Only the presentation backend shares host staging storage across devices.
+    friend class DisplayManager;
+
+    void setQueueFamilies(auto& info) const
+    {
+        info.sharingMode = queueFamilies.size() > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+        info.queueFamilyIndexCount = static_cast<uint32_t>(queueFamilies.size());
+        info.pQueueFamilyIndices = queueFamilies.data();
+    }
+
     // Minimal deferred destruction: the GPU handles are captured here and freed
     // once every queue passed the recorded timeline. destroyBuffer/destroyImage
     // no longer block and never call vkDeviceWaitIdle.
@@ -165,16 +157,9 @@ struct ResourceManager
     void createVmaAllocator(VkInstance instance);
     void createTextureSampler();
     void createBindlessDescriptorSet();
-    void createExternalBufferMemoryPool();
-    
-    void createDedicatedBuffer(const VkBufferCreateInfo &bufferInfo, const VmaAllocationCreateInfo &allocInfo, BufferHardwareWrap &resultBuffer);
-    void createPooledBuffer(const VkBufferCreateInfo &bufferInfo, const VmaAllocationCreateInfo &allocInfo, BufferHardwareWrap &resultBuffer);
-    void createNonExportableBuffer(const VkBufferCreateInfo &bufferInfo, const VmaAllocationCreateInfo &allocInfo, BufferHardwareWrap &resultBuffer);
-
     // uint32_t getMipLevelsCount(uint32_t texWidth, uint32_t texHeight) const;
 
     VmaAllocator vmaAllocator{VK_NULL_HANDLE};
-    VmaPool exportBufferPool{VK_NULL_HANDLE};
     VkSampler textureSampler{VK_NULL_HANDLE};
     VkSampler linearSampler{VK_NULL_HANDLE};
     VkSampler mirroredSampler{VK_NULL_HANDLE}, mirroredLinearSampler{VK_NULL_HANDLE};
@@ -191,7 +176,6 @@ struct ResourceManager
 
     // 缓存的物理设备属性，避免重复查询
     std::vector<uint32_t> queueFamilies;
-    VkPhysicalDeviceIDProperties deviceIds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties cachedDeviceProperties{};
     VkPhysicalDeviceDescriptorIndexingProperties cachedIndexingProperties{};
 };
@@ -208,10 +192,6 @@ struct HardwareBuffer::Impl
 
     VmaAllocation bufferAlloc{VK_NULL_HANDLE};
     VmaAllocationInfo bufferAllocInfo{};
-    VkDeviceSize exportBufferBytes{}; // Nonzero only for exportable, dedicated allocations.
-    bool hostImportedManualBind{false};
-    bool privateAllocation{false};
-    std::optional<VkSharingMode> externalSharing;
 
     int32_t bindlessIndex{-1};
 

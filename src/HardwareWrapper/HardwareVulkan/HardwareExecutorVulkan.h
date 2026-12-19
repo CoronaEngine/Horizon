@@ -55,7 +55,6 @@ struct HardwareExecutor::Command::Impl
     struct BuildAS;
     struct Trace;
     struct Display;
-    struct ExternalBufferTransfer;
     struct FillBuffer;
     struct BufferToBuffer;
     struct BufferToImage;

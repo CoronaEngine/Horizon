@@ -24,6 +24,9 @@
 #endif
 
 #define VK_NO_PROTOTYPES
+// Disable VMA's export paths. Cross-device presentation supplies its own host pointer.
+#define VMA_EXTERNAL_MEMORY 0
+#define VMA_EXTERNAL_MEMORY_WIN32 0
 #include <vk_mem_alloc.h>
 #include <volk.h>
 

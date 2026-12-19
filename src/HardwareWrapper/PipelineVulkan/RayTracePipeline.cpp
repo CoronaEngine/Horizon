@@ -74,7 +74,8 @@ struct RayBuffer {
     {
         if (bytes > UINT32_MAX) throw std::length_error("Ray tracing allocation exceeds the buffer size limit");
         value = getHardwareContext().getMainDevice()->resourceManager.createBuffer(
-            1, static_cast<uint32_t>(bytes), usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, mapped, false, true);
+            1, static_cast<uint32_t>(bytes), usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            mapped, ResourceManager::AllocationPolicy::Automatic, true);
     }
 };
 }

@@ -3,6 +3,11 @@
 #include "HardwareWrapper/PipelineVulkan/RasterPipeline.h"
 #include <stdexcept>
 
+HardwareExecutor::DeviceMemoryStats HardwareExecutor::deviceMemoryStats()
+{
+    return getHardwareContext().getMainDevice()->resourceManager.deviceMemoryStats();
+}
+
 HardwareExecutor::HardwareExecutor()
     : impl_(std::make_unique<Impl>())
 {

@@ -6,9 +6,16 @@
 #include <bit>
 #include <type_traits>
 
+static_assert(requires(const HardwareExecutor::DeviceMemoryStats& stats) {
+    { HardwareExecutor::deviceMemoryStats() } -> std::same_as<HardwareExecutor::DeviceMemoryStats>;
+    { stats.unusedBytes() } -> std::same_as<uint64_t>;
+    { stats.driver.has_value() } -> std::same_as<bool>;
+    { stats.driver->usageBytes } -> std::same_as<const uint64_t&>;
+    { stats.driver->budgetBytes } -> std::same_as<const uint64_t&>;
+    { HardwareBuffer::deviceLocal(1, 4, HardwareBuffer::Usage::StorageBuffer) } -> std::same_as<HardwareBuffer>;
+});
+
 static_assert(requires(const HardwareBuffer& buffer, const HardwareImage& image, const HardwareDisplayer& display) {
-    { buffer.acquireFromExternal() } -> std::same_as<HardwareExecutor::Command>;
-    { buffer.releaseToExternal() } -> std::same_as<HardwareExecutor::Command>;
     { buffer.copyTo(buffer) } -> std::same_as<HardwareExecutor::Command>;
     { buffer.copyTo(image) } -> std::same_as<HardwareExecutor::Command>;
     { image.copyTo(image) } -> std::same_as<HardwareExecutor::Command>;
@@ -43,11 +50,13 @@ static_assert(requires(const HardwareBuffer& buffer, const HardwareImage& image)
     { image.storeWriteDescriptor() } -> std::same_as<Descriptor>;
     { image.storeReadWriteDescriptor() } -> std::same_as<Descriptor>;
 });
-static_assert(requires(HardwareBuffer& buffer) {
-    { buffer.exportBufferMemory() } -> std::same_as<HardwareBuffer::ExternalHandle>;
-    HardwareBuffer(buffer.exportBufferMemory(), 1, 4, HardwareBuffer::VulkanImportInfo{});
-    HardwareBuffer(buffer.exportBufferMemory(), 1, 4, 4, HardwareBuffer::Usage::StorageBuffer);
-});
+template<class T>
+concept ExposesExternalMemory = requires { typename T::ExternalHandle; } ||
+                                requires { typename T::VulkanImportInfo; } ||
+                                requires(T& buffer) { buffer.exportBufferMemory(); } ||
+                                requires(T& buffer) { buffer.acquireFromExternal(); } ||
+                                requires(T& buffer) { buffer.releaseToExternal(); };
+static_assert(!ExposesExternalMemory<HardwareBuffer>);
 static_assert(std::is_constructible_v<HardwareBuffer, const uint16_t(&)[3], HardwareBuffer::Usage>);
 static_assert(!std::is_constructible_v<HardwareBuffer, std::vector<bool>, HardwareBuffer::Usage>);
 static_assert(!std::is_constructible_v<HardwareBuffer, std::vector<std::string>, HardwareBuffer::Usage>);

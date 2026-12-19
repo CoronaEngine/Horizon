@@ -20,6 +20,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -252,6 +253,10 @@ void test_queue_completion()
 
 void test_cpu()
 {
+    HardwareExecutor::DeviceMemoryStats stats{};
+    stats.blockBytes = 16;
+    stats.allocationBytes = 24;
+    expect(stats.unusedBytes() == 0, "concurrent memory samples must not underflow");
     test_queue_completion();
     test_access_index();
     test_barrier_coalescing();
@@ -1258,6 +1263,76 @@ void test_present_retry()
            "retry presents again and submits the suffix without repeating the prefix");
 }
 
+void check_device_memory_stats(VmaAllocator allocator)
+{
+    // Compare the fast counters with a full VMA walk before any submissions can retire.
+    const VkPhysicalDeviceMemoryProperties* properties{};
+    vmaGetMemoryProperties(allocator, &properties);
+    VmaTotalStatistics totals{};
+    vmaCalculateStatistics(allocator, &totals);
+    HardwareExecutor::DeviceMemoryStats expected{};
+    for (uint32_t i = 0; i < properties->memoryHeapCount; ++i) {
+        const auto& heap = properties->memoryHeaps[i];
+        if (!(heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        const auto& stats = totals.memoryHeap[i].statistics;
+        expected.heapBytes += heap.size;
+        expected.blockBytes += stats.blockBytes;
+        expected.allocationBytes += stats.allocationBytes;
+        expected.blockCount += stats.blockCount;
+        expected.allocationCount += stats.allocationCount;
+    }
+    const auto actual = HardwareExecutor::deviceMemoryStats();
+    expect(actual.driver.has_value() == getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils().memoryBudget,
+           "driver estimates require the optional memory budget extension");
+    expect(actual.heapBytes == expected.heapBytes && actual.blockBytes == expected.blockBytes &&
+           actual.allocationBytes == expected.allocationBytes && actual.blockCount == expected.blockCount &&
+           actual.allocationCount == expected.allocationCount &&
+           actual.unusedBytes() == expected.blockBytes - expected.allocationBytes,
+           "device-local statistics must match the allocator's device-local heaps");
+}
+
+void test_device_local_buffers()
+{
+    HardwareImage image(4, 4, HardwareImage::Format::RGBA8_UNORM);
+    const auto allocator = ResourceManager::get(image)->allocationOwner->allocator;
+    check_device_memory_stats(allocator);
+
+    const auto device = getHardwareContext().getMainDevice();
+    auto& manager = device->resourceManager;
+    auto preferred = manager.createBuffer(64, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false,
+                                          ResourceManager::AllocationPolicy::PreferDedicated);
+    VmaAllocationInfo2 info{};
+    vmaGetAllocationInfo2(allocator, preferred.bufferAlloc, &info);
+    manager.destroyBuffer(preferred);
+    expect(info.allocationInfo.size >= 256 && !info.allocationInfo.pMappedData &&
+           (!info.dedicatedMemory || info.allocationInfo.offset == 0),
+           "the dedicated preference must preserve unmapped device storage and allow fallback");
+
+    constexpr uint32_t words = 17, count = 8;
+    std::array<HardwareBuffer, count> buffers;
+    std::array<uint32_t, words * count> result{};
+    auto output = HardwareBuffer::readback(sizeof(result));
+    std::set<VkDeviceAddress> addresses;
+    HardwareExecutor gpu;
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        auto& buffer = buffers[i];
+        buffer = HardwareBuffer::deviceLocal(words, sizeof(uint32_t), HardwareBuffer::Usage::StorageBuffer);
+        expect(!buffer.getMappedData(), "device-local storage must not request a mapping");
+        if (device->deviceManager.getFeaturesUtils().featuresChain.supportsBufferAddress()) {
+            const auto address = ResourceManager::addressOf(buffer);
+            expect(address && addresses.insert(address).second, "live buffers need distinct device addresses");
+        }
+        gpu << buffer.fill(static_cast<uint8_t>(i + 1));
+    }
+    check_device_memory_stats(allocator);
+    for (size_t i = 0; i < buffers.size(); ++i)
+        gpu << buffers[i].copyTo(output, 0, i * words * sizeof(uint32_t));
+    gpu.commit().wait();
+    expect(output.copyToData(result), "read back all device-local buffers");
+    for (size_t i = 0; i < result.size(); ++i)
+        expect(result[i] == 0x01010101u * (1 + i / words), "device-local buffer writes must stay isolated");
+}
+
 void test_resource_capabilities()
 {
     using Format = HardwareImage::Format;
@@ -1301,35 +1376,27 @@ void test_resource_capabilities()
     }
 }
 
-#ifdef _WIN32
-void test_external_buffer()
+void test_padded_storage_buffer()
 {
     const std::array<uint8_t, 7> input{1, 7, 9, 3, 0, 2, 8};
-    HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
-    if (!ResourceManager::get(source)->exportBufferBytes) {
-        std::cout << "Dedicated external memory unavailable on this device\n";
-        return;
+    constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
+    for (bool dedicated : {true, false}) {
+        HardwareBuffer source(input, storage, dedicated);
+        std::array<uint8_t, 8> result{};
+        result.back() = 0xa5;
+        HardwareBuffer output(result, storage, dedicated);
+        expect(ResourceManager::get(source)->bufferAllocInfo.size >= result.size(),
+               "storage allocation must include the final shader word");
+        expect(!source.copyToData(result), "host reads must not expose storage padding");
+        HardwareExecutor gpu;
+        expect(throws<std::out_of_range>([&] { gpu << source.copyTo(output, 0, 0, result.size()); }),
+               "GPU copies must reject a range that includes storage padding");
+        (gpu << source.copyTo(output)).commit().wait();
+        expect(output.copyToData(result) && std::ranges::equal(input, std::span(result).first(input.size())) &&
+                   result.back() == 0xa5,
+               "a whole-buffer copy must preserve the bytes beyond the logical source size");
     }
-    HardwareBuffer::VulkanImportInfo info;
-    const auto handle = source.exportBufferMemory(&info);
-    std::unique_ptr<void, decltype(&CloseHandle)> owner(handle.handle, &CloseHandle);
-    expect(info.bufferBytes == 8 && info.allocationBytes >= info.bufferBytes,
-           "export must distinguish the padded buffer from the backing allocation");
-    auto wrong = info;
-    wrong.driverUUID[0] ^= 1;
-    expect(throws<std::invalid_argument>([&] { HardwareBuffer invalid(handle, input.size(), 1, wrong); }),
-           "import must reject mismatched external driver metadata");
-    HardwareBuffer imported(handle, input.size(), 1, info);
-    owner.reset();
-    std::array<uint8_t, 7> actual{};
-    HardwareBuffer output(actual, HardwareBuffer::Usage::StorageBuffer);
-    HardwareExecutor gpu;
-    (gpu << source.releaseToExternal()).commit().wait();
-    (gpu << imported.acquireFromExternal() << imported.copyTo(output) << imported.releaseToExternal()).commit().wait();
-    (gpu << source.acquireFromExternal()).commit().wait();
-    expect(output.copyToData(actual) && actual == input, "export/import must preserve the original bytes");
 }
-#endif
 
 void test_gpu()
 {
@@ -1338,9 +1405,6 @@ void test_gpu()
     const std::array<uint32_t, 8> zeros{};
     HardwareBuffer source(input, HardwareBuffer::Usage::StorageBuffer);
     HardwareBuffer destination(zeros, HardwareBuffer::Usage::StorageBuffer);
-    expect(throws<std::invalid_argument>([&] { (void)source.acquireFromExternal(); }) &&
-           throws<std::invalid_argument>([&] { (void)destination.releaseToExternal(); }),
-           "local buffers must reject external ownership transfers");
     HardwareExecutor executor;
     auto& backend = HardwareBackendAccess::state(executor).backend;
     auto& pending = HardwareBackendAccess::state(executor).pending;
@@ -1642,10 +1706,9 @@ int main(int argc, char** argv)
                 std::cout << "Mesh pipeline GPU checks passed\n";
                 return 0;
             }
+            test_device_local_buffers();
             test_resource_capabilities();
-#ifdef _WIN32
-            test_external_buffer();
-#endif
+            test_padded_storage_buffer();
             test_gpu();
             test_present_retry();
             test_indirect_draws(false);

@@ -43,6 +43,26 @@ struct RuntimeShaderLayout {
 struct HardwareExecutor
 {
 public:
+    // Main device, device-local heaps only (including shared memory on UMA).
+    // Block and allocation counters cover all Horizon resources, including
+    // cached and retiring allocations. Concurrent changes can skew a sample.
+    struct DeviceMemoryStats {
+        uint64_t heapBytes{};
+        uint64_t blockBytes{}, allocationBytes{};
+        uint64_t blockCount{}, allocationCount{};
+        [[nodiscard]] uint64_t unusedBytes() const {
+            return blockBytes > allocationBytes ? blockBytes - allocationBytes : 0;
+        }
+
+        // Optional driver estimates for the process. Includes allocations
+        // outside Horizon and must not be added to the allocator counters.
+        struct DriverBudget {
+            uint64_t usageBytes{}, budgetBytes{};
+        };
+        std::optional<DriverBudget> driver;
+    };
+    [[nodiscard]] static DeviceMemoryStats deviceMemoryStats();
+
     // Copying a command retains its captured resources and parameters for later enqueue.
     class Command
     {
@@ -120,35 +140,12 @@ public:
         VertexBuffer = 1, IndexBuffer = 2, UniformBuffer = 4, StorageBuffer = 8, RasterIndirect = 16,
     };
 
-    struct ExternalHandle {
-#if defined(_WIN32)
-        void* handle = nullptr;
-#else
-        int fd = -1;
-#endif
-    };
-
-    // Dedicated Vulkan buffer, bound at offset zero. Queue families and the NT handle
-    // are borrowed for the duration of the import.
-    struct VulkanImportInfo {
-        uint64_t bufferBytes{}, allocationBytes{};
-        uint32_t memoryTypeIndex{}, bufferUsage{};
-        std::span<const uint32_t> queueFamilies;
-        std::array<uint8_t, 16> deviceUUID{}, driverUUID{};
-    };
-    HardwareBuffer(const ExternalHandle&, uint32_t elementCount, uint32_t elementSize, const VulkanImportInfo&);
-
-    [[nodiscard]] HardwareExecutor::Command acquireFromExternal() const;
-    [[nodiscard]] HardwareExecutor::Command releaseToExternal() const;
-
     friend bool operator==(const HardwareBuffer&, const HardwareBuffer&) = default;
-    static HardwareBuffer deviceLocal(uint32_t count, uint32_t stride, Usage usage);
-    // Device-local storage for use within one Vulkan device. Allows suballocation
-    // and retains normal shader and transfer usage, but cannot be exported.
-    [[nodiscard]] static HardwareBuffer privateDeviceLocal(uint32_t count, uint32_t stride, Usage usage);
+    // Unmapped storage. The allocator chooses between suballocation and dedicated memory.
+    [[nodiscard]] static HardwareBuffer deviceLocal(uint32_t count, uint32_t stride, Usage usage);
     // Private, mapped transfer buffers. Upload snapshots data before returning.
     // Wait for the GPU copy before calling copyToData on a readback buffer.
-    // Both require a nonzero byte count and cannot be exported or bound to shaders.
+    // Both require a nonzero byte count and cannot be bound to shaders.
     [[nodiscard]] static HardwareBuffer upload(uint32_t bytes, const void* data);
     [[nodiscard]] static HardwareBuffer readback(uint32_t bytes);
     HardwareBuffer() = default;
@@ -172,13 +169,7 @@ public:
     [[nodiscard]] HardwareExecutor::Command createDeviceLocal(Usage usage, const void* data,
                                                               size_t elementCount, size_t elementSize);
 
-    HardwareBuffer(const ExternalHandle& memHandle, uint32_t bufferSize, uint32_t elementSize, uint32_t allocSize, Usage usage);
-
     explicit operator bool() const;
-
-    // Win32 caller closes the handle. Optional metadata requires a dedicated allocation.
-    // Its queueFamilies view remains valid for the lifetime of the exporting device.
-    [[nodiscard]] ExternalHandle exportBufferMemory(VulkanImportInfo* info = nullptr);
 
     [[nodiscard]] HardwareExecutor::Descriptor storeReadDescriptor() const;
     [[nodiscard]] HardwareExecutor::Descriptor storeWriteDescriptor() const;

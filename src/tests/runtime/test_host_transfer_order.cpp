@@ -111,7 +111,7 @@ void test_concurrent_uploads() {
         require(words[i] == 100 * i + 31, "concurrent uploads shared an active slot");
 }
 
-void test_private_transfers() {
+void test_staged_transfers() {
     constexpr uint32_t word = sizeof(uint32_t);
     constexpr std::array expected{0x12345678u, 0xabcdef12u, 0x87654321u};
     constexpr uint32_t bytes = expected.size() * word;
@@ -120,19 +120,17 @@ void test_private_transfers() {
     require_invalid([] { (void)HardwareBuffer::readback(0); }, "accepted an empty readback");
 
     HardwareExecutor gpu;
-    auto device = HardwareBuffer::privateDeviceLocal(5, word, storage);
+    auto device = HardwareBuffer::deviceLocal(5, word, storage);
     require(device.getElementCount() == 5 && device.getElementSize() == word,
-            "private device buffer lost its dimensions");
-    require_invalid([&] { (void)device.exportBufferMemory(); }, "exported a private device buffer");
+            "device-local buffer lost its dimensions");
+    require(!device.getMappedData(), "device-local buffer unexpectedly mapped");
     (void)device.storeReadWriteDescriptor();
     auto result = HardwareBuffer::readback(bytes);
     {
         auto source = expected;
         auto staged = HardwareBuffer::upload(bytes, source.data());
         source.fill(0);
-        require(staged.getMappedData() && result.getMappedData(), "private transfer is not mapped");
-        require_invalid([&] { (void)staged.exportBufferMemory(); }, "exported a private upload");
-        require_invalid([&] { (void)result.exportBufferMemory(); }, "exported a private readback");
+        require(staged.getMappedData() && result.getMappedData(), "upload or readback buffer is not mapped");
         require_invalid([&] { (void)staged.storeReadDescriptor(); }, "bound an upload to a shader");
         require_invalid([&] { (void)result.storeWriteDescriptor(); }, "bound a readback to a shader");
         require_invalid([&] { gpu << device.copyTo(staged, 0, 0, bytes); }, "copied into an upload");
@@ -144,7 +142,7 @@ void test_private_transfers() {
     gpu.commit().wait();
     auto actual = expected;
     actual.fill(0);
-    require(result.copyToData(actual) && actual == expected, "private transfer lost its snapshot");
+    require(result.copyToData(actual) && actual == expected, "staged transfer lost its snapshot");
 
     HardwareBuffer initialized;
     auto initial = expected;
@@ -162,7 +160,7 @@ void test_private_transfers() {
     gpu << HardwareBuffer::upload(bytes, expected.data()).copyTo(image) << image.copyTo(result);
     gpu.commit().wait();
     actual.fill(0);
-    require(result.copyToData(actual) && actual == expected, "private image transfer changed the pixels");
+    require(result.copyToData(actual) && actual == expected, "staged image transfer changed the pixels");
 }
 
 template<typename Resource, typename T>
@@ -238,7 +236,7 @@ std::vector<Pixel> texture_pixels(uint32_t count) {
 int main() {
     test_upload_reuse();
     test_concurrent_uploads();
-    test_private_transfers();
+    test_staged_transfers();
     {
         constexpr uint32_t count = 17u;
         std::vector<uint32_t> values(count);
