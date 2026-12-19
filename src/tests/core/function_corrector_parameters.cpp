@@ -163,18 +163,16 @@ void test_texture_call_usage() {
     };
     Kernel kernel = [&](Texture3DVar writable, Texture3DVar sampled) {
         Callable store = [](Texture3DVar image) {
-            image.write(make_float4(1.f), 0u, 0u, 0u);
+            image.write(0u, 0u, 0u, make_float4(1.f));
         };
         store(Texture3DVar{writable.expression()});
         [[maybe_unused]] Float4 first = load(Texture3DVar{writable.expression()});
         [[maybe_unused]] Float4 second = load(Texture3DVar{sampled.expression()});
     };
     const auto arguments = kernel.function()->arguments();
-    const auto read_write = Usage(to_underlying(Usage::READ_TEXEL) | to_underlying(Usage::WRITE));
-    require_usage(arguments[0].usage(), read_write, "texture written and read by callables");
-    require(has_usage(arguments[0].usage(), Usage::READ_WRITE), "texel read/write must retain both access bits");
-    require_usage(arguments[1].usage(), Usage::READ_TEXEL, "texture read by a shared callable");
-    require_usage(load.function()->arguments()[0].usage(), Usage::READ_TEXEL, "shared texture reader parameter");
+    require_usage(arguments[0].usage(), Usage::READ_WRITE, "texture written and read by callables");
+    require_usage(arguments[1].usage(), Usage::READ, "texture read by a shared callable");
+    require_usage(load.function()->arguments()[0].usage(), Usage::READ, "shared texture reader parameter");
 }
 
 const MemberExpr &require_member(const Expression *expression, const Function &owner, bool swizzle,

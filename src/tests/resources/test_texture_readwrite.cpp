@@ -108,7 +108,7 @@ int test_texture_read_write(HardwareExecutor &gpu) {
                                          value.x * 2.f,
                                          value.y + parity,
                                          value.w + value.x - value.z * 0.5f);
-        output.write(transformed, xy);
+        output.write(xy, transformed);
     };
 
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_texture_read_write");

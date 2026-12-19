@@ -1490,11 +1490,6 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
             break;
         }
         case CallOp::TEX2D_WRITE: OC_SLANG_WRAP(tex2d_write); break;
-        case CallOp::TEX2D_READ_NATIVE:
-            current_scratch() << "oc_tex2d_read_native_";
-            _emit_type_name(expr->type());
-            break;
-        case CallOp::TEX2D_WRITE_NATIVE: OC_SLANG_WRAP(tex2d_write_native); break;
         case CallOp::COUNT: break;
         default: OC_ASSERT(0); break;
     }

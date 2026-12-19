@@ -119,7 +119,7 @@ const KernelVariant *static_variant(const KernelCode &code) noexcept;
 ShaderExecutionMode execution_mode(const KernelCode &code);
 const UniformLayout &kernel_uniforms(const KernelCode &code);
 DispatchArguments encode_dispatches(const KernelCode &code, ShaderArgumentPack &pack, uint3 dim,
-                                    const std::vector<std::byte> &uniforms, const HardwareBuffer &locks);
+                                    const std::vector<std::byte> &uniforms);
 
 template<class Formal, class Actual>
 void encode_argument(ShaderArgumentPack &pack, const Actual &value) {
@@ -160,10 +160,6 @@ class KernelProgram<void(Args...)> {
           precision_(kernel.function()->storage_policy().policy), uniforms_(detail::kernel_uniforms(*code_).value_size) {}
 
 public:
-    // For masked texture writes, supply a shared, initially zeroed storage buffer
-    // with at least TextureDesc::write_lock_count uint32_t elements.
-    HardwareBuffer texture_locks;
-
     KernelProgram() = default;
     // Returns a borrowed variant only when compilation fully resolved it.
     // Never evaluate a host condition speculatively during preparation.
@@ -196,7 +192,7 @@ public:
         if (!code_) throw std::logic_error("Uninitialized kernel");
         ShaderArgumentPack pack(precision_);
         (detail::encode_argument<Args>(pack, values), ...);
-        return detail::encode_dispatches(*code_, pack, dim, uniforms_, texture_locks);
+        return detail::encode_dispatches(*code_, pack, dim, uniforms_);
     }
 
     template<class... Values>

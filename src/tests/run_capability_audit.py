@@ -31,17 +31,17 @@ CASES = {
     RAY_TARGET: (
         "empty-accel", "fast-build", "mesh-rebuild", "same-batch-accel", "multistream-ray-params"),
     "test-resources-resource-capability-probe": (
-        "texture-buffer-view-offset", "texture-narrow-channels", "texture-linear-fraction", "texture-uint-reinterpret"),
+        "texture-buffer-view-offset", "texture-narrow-channels", "texture-linear-fraction", "texture-uint-texels"),
     "test-runtime-float32-policy-probe": (
         "float32-subnormal", "hyperbolic-stability", "half-intermediate", "half-inverse"),
 }
 VALIDATION = re.compile(r"Validation Error|Validation Warning|Vulkan Validation Layer|VUID-|SYNC-HAZARD")
 OBSERVATIONS = {"NARROW": ("direct", "bindless"), "FILTER": ("direct", "bindless"),
                 "FLOAT_BITS": ("actual",), "FLOAT_MATH": ("actual",), "HALF_MATH": ("actual", "actual_bits"),
-                "HALF_INVERSE": ("actual", "actual_bits"), "REINTERPRET": ("tested_words", "oracle_failures")}
+                "HALF_INVERSE": ("actual", "actual_bits"), "TEXELS": ("tested_texels", "oracle_failures")}
 EXPECTED_ROWS = {"texture-narrow-channels": 192, "texture-linear-fraction": 80,
                  "float32-subnormal": 80, "hyperbolic-stability": 792,
-                 "half-intermediate": 9, "half-inverse": 727, "texture-uint-reinterpret": 54}
+                 "half-intermediate": 9, "half-inverse": 727, "texture-uint-texels": 18}
 
 
 def collect_observations(results):

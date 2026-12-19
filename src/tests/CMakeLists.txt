@@ -197,7 +197,7 @@ ocarina_add_test(test-backend-performance BENCHMARK CATEGORY runtime SOURCES run
 ocarina_add_test(test-codegen-capability-probe GPU CATEGORY runtime SOURCES runtime/test_codegen_capability_probe.cpp
     CASES inverse2 determinant2 callable-storage callable-alias fmod-mod ulong-makers vector-narrow)
 ocarina_add_test(test-resource-capability-probe GPU CATEGORY resources SOURCES resources/test_resource_capability_probe.cpp
-    CASES texture-buffer-view-offset texture-narrow-channels texture-linear-fraction texture-uint-reinterpret)
+    CASES texture-buffer-view-offset texture-narrow-channels texture-linear-fraction texture-uint-texels)
 ocarina_add_test(test-float32-policy-probe GPU CATEGORY runtime SOURCES runtime/test_float32_policy_probe.cpp
     CASES float32-subnormal hyperbolic-stability half-intermediate half-inverse)
 if(TARGET Horizon)

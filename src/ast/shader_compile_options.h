@@ -20,6 +20,9 @@ enum class Float32FmaMode {
 struct ShaderCompileOptions {
     TraceMode trace_mode = TraceMode::Auto;
     Float32FmaMode float32_fma_mode = Float32FmaMode::Auto;
+    // Compute kernels with separate input and output textures can require
+    // sampled inputs and omit the storage-image fallback on each load.
+    bool sampled_texture_inputs = false;
 };
 
 enum class ShaderExecutionMode {

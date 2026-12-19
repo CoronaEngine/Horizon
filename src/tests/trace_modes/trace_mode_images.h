@@ -27,8 +27,8 @@ inline int trace_mode_images(TraceMode mode) {
         Float origin_x = 0.f;
         auto ray = make_ray(make_float3(origin_x, 0.f, 0.f), make_float3(0.f, 0.f, 1.f), 3.f);
         Uint increment = offsets[i] + cast<uint>(empty.trace_occlusion(ray));
-        a.write(a.read<uint4>(xy) + increment, xy);
-        b.write(b.read<uint4>(xyz) + 2u * increment, xyz);
+        a.write(xy, a.read<uint4>(xy) + increment);
+        b.write(xyz, b.read<uint4>(xyz) + 2u * increment);
     };
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "trace-mode-image-transfer", {mode});
     const auto expected_mode = mode == TraceMode::RayQuery ? ShaderExecutionMode::ComputeRayQuery :

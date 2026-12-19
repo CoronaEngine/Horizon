@@ -61,15 +61,6 @@ PixelStorage pixel_storage(HardwareImage::Format format, PixelStorage requested)
     }
 }
 
-// Match the masked read-modify-write branches in oc_tex{2,3}d_write_words.
-// Byte formats consume a whole word and the 2D USHORT1 store has a direct path.
-bool needs_texture_locks(Usage usage, PixelStorage format, bool volume) {
-    if (format <= PixelStorage::BYTE4 || (!volume && format == PixelStorage::USHORT1)) return false;
-    const auto channels = 1u << (static_cast<uint32_t>(format) % 3u);
-    return (channels > 1u && has_usage(usage, Usage::WRITE_UINT)) ||
-           (channels > 2u && has_usage(usage, Usage::WRITE_UINT2));
-}
-
 ImageBinding image_binding(const HardwareImage &image, PixelStorage requested, bool volume) {
     if (!image) return {};
     const auto info = image.viewInfo();
@@ -98,19 +89,18 @@ ImageBinding image_binding(const HardwareImage &image, PixelStorage requested, b
 ImageArgument::ImageArgument(const HardwareImage &image, PixelStorage storage, bool volume)
     : binding_(image_binding(image, storage, volume)) {
     // Both descriptor tables can use slot zero. An absent view uses all ones.
-    const TextureDesc record{UINT64_MAX, UINT64_MAX, binding_.format, 0u};
-    block_ = resource_block(record, [binding = binding_, volume](Parameters &params, Target target,
-                                                                uint32_t offset, Usage usage) {
+    const TextureDesc record{UINT64_MAX, UINT64_MAX, binding_.format};
+    block_ = resource_block(record, [binding = binding_](Parameters &params, Target target,
+                                                         uint32_t offset, Usage usage) {
         const bool writes = is_write(usage);
         if (writes && !binding.storage)
             throw std::invalid_argument("Texture write requires a storage image");
         if (usage == Usage::NONE || binding.format == PixelStorage::UNKNOWN) return;
 
-        // read() prefers storage so it can observe same-shader writes. Only
-        // sample() and read_native() always require the sampled view.
-        const bool sampled = has_usage(usage, Usage::SAMPLED);
-        const bool surface = writes || (binding.storage && (!sampled || has_usage(usage, Usage::READ_TEXEL)));
-        if (sampled || !surface) {
+        // A read-only texel load can share the sampled view. When the shader
+        // also writes this argument, read() uses the storage view for visibility.
+        const bool surface = writes || (binding.storage && !binding.sampled);
+        if (has_usage(usage, Usage::SAMPLED) || !surface) {
             if (!binding.sampled)
                 throw std::invalid_argument("Texture access requires a sampled image");
             params.bindings.push_back({*binding.sampled, target, offset});
@@ -120,15 +110,6 @@ ImageArgument::ImageArgument(const HardwareImage &image, PixelStorage storage, b
                                      : binding.storage.storeReadDescriptor();
             constexpr uint32_t field = offsetof(TextureDesc, surface);
             params.bindings.push_back({std::move(descriptor), target, offset + field});
-        }
-        if (needs_texture_locks(usage, binding.format, volume)) {
-            if (!params.texture_locks ||
-                params.texture_locks.getElementCount() * params.texture_locks.getElementSize() <
-                    TextureDesc::write_lock_count * sizeof(uint32_t))
-                throw std::invalid_argument("Masked texture writes require a complete shader lock table");
-            constexpr uint32_t locks = offsetof(TextureDesc, write_lock_index);
-            params.bindings.push_back({params.texture_locks.storeReadWriteDescriptor(),
-                                       target, offset + locks, 0u, true});
         }
     });
 }
