@@ -1,12 +1,7 @@
 #pragma once
 
 #include "../../ExampleBase.h"
-#include "Horizon.h"
-#include "dsl/compiler/compute.h"
-#include <variant>
-
-#include <cstdint>
-#include <vector>
+#include "../../RayExampleSupport.h"
 
 class BaselineOcarina final : public ExampleBase {
 public:
@@ -15,13 +10,8 @@ public:
     void run(float seconds) override;
 
 private:
-    static constexpr int width = 800, height = 600;
-    HardwareDisplayer display;
-    HardwareImage frame{width, height, HardwareImage::Format::RGBA8_SRGB};
-    HardwareExecutor gpu;
+    ocarina_example::Output frame;
     ocarina::Float3 eye_uniform;
-    ocarina::KernelProgram<void(ocarina::Buffer<uint32_t>)> shader;
-    std::variant<ComputePipeline<>, RayTracePipeline<>> pipeline;
-    HardwareBuffer output_buffer = HardwareBuffer::deviceLocal(width * height, sizeof(uint32_t),
-                                                              HardwareBuffer::Usage::StorageBuffer);
+    ocarina::KernelProgram<void(ocarina::Texture2D)> shader;
+    ocarina_example::TracePipeline pipeline;
 };

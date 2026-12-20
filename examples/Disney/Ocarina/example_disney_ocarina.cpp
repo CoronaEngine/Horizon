@@ -14,8 +14,10 @@
 #include <vector>
 
 DisneyOcarina::DisneyOcarina(void* native_window)
-    : ExampleBase(native_window), display(native_window)
+    : ExampleBase(native_window),
+      frame(native_window, HardwareImage::Format::RGBA8_UNORM, HardwareImage::Usage::StorageImage)
 {
+    auto &gpu = frame.gpu;
     const auto caps = ComputePipeline<>::capabilities();
     constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
     using ocarina::Float, ocarina::Float2, ocarina::Float3, ocarina::Float4;
@@ -153,10 +155,9 @@ DisneyOcarina::DisneyOcarina(void* native_window)
     }
 
     // Each invocation traces one camera ray and shades the surface it hits.
-    ocarina::Kernel trace = [&](ocarina::BufferVar<unsigned> output) {
+    ocarina::Kernel trace = [&](ocarina::Texture2DVar output) {
         ocarina::Uint2 xy = ocarina::dispatch_idx().xy();
         ocarina::Uint2 extent = ocarina::dispatch_dim().xy();
-        auto pixel = xy.y * extent.x + xy.x;
         Float3 forward = normalize(-eye_uniform);
         Float3 right = normalize(cross(make_float3(0.f, 1.f, 0.f), forward));
         Float3 up = cross(forward, right);
@@ -264,9 +265,7 @@ DisneyOcarina::DisneyOcarina(void* native_window)
             Float3 x = max(lit - .004f, make_float3(0.f));
             color = x * (6.2f * x + .5f) / (x * (6.2f * x + 1.7f) + .06f);
         };
-        Float3 bytes = clamp(color, 0.f, 1.f) * 255.f + .5f;
-        output.write(pixel, ocarina::cast<unsigned>(bytes.x) | (ocarina::cast<unsigned>(bytes.y) << 8u) |
-                            (ocarina::cast<unsigned>(bytes.z) << 16u) | 0xff000000u);
+        output.write(xy, ocarina::make_float4(ocarina_example::quantize_rgb8(color), 1.f));
     };
     shader = ocarina::compile_kernel(trace, caps, "disney_ocarina");
     const auto &variant = shader.variant();
@@ -286,12 +285,5 @@ void DisneyOcarina::run(float)
 {
     shader.set(eye_uniform, camera_position);
     shader.set(light_uniform, light_direction);
-    const auto args = shader.encode(ocarina::make_uint2(width, height), output_buffer);
-    std::visit([&](const auto &active) {
-        for (const auto &part : args.parts)
-            gpu << active.dispatch(part.groups, part.push, args.bindings, args.uniform,
-                                   args.arguments, args.address_offset, args.pointers);
-    }, pipeline);
-    gpu << output_buffer.copyTo(frame) << display(frame);
-    gpu.commit();
+    ocarina_example::trace_frame(frame, pipeline, shader);
 }

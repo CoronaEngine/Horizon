@@ -24,7 +24,11 @@ CLIENT_DIRS = (
     *(ROOT / "examples" / example / path
       for example in ("Baseline", "Disney", "DrawStress") for path in ("Ocarina", "Raster")),
 )
-CLIENT_FILES = (ROOT / "tests/package/edsl.cpp", ROOT / "tests/core/test_shader_compile_options_api.cpp")
+CLIENT_FILES = (
+    ROOT / "tests/package/edsl.cpp", ROOT / "tests/core/test_shader_compile_options_api.cpp",
+    ROOT / "examples/ExampleOutput.h", ROOT / "examples/ExampleOutput.cpp",
+    ROOT / "examples/ExampleWindow.h", ROOT / "examples/RayExampleSupport.h",
+)
 SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".inl"}
 # Slang source strings use vk:: attributes. Inspect C++ tokens, not quoted
 # shader source or comments. Preserve newlines for actionable diagnostics.

@@ -125,7 +125,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(target_family_for_target("Horizon"), "engine")
         self.assertEqual(target_family_for_target("Helicon"), "engine")
         self.assertEqual(target_family_for_target("ShaderCompileScripts"), "tools")
-        self.assertEqual(target_family_for_target("HorizonExamples"), "examples")
+        for target in (
+            "HorizonExamples", "OcarinaRasterizationExample", "OcarinaRasterReadbackBenchmark", "OcarinaRasterScene"
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(target_family_for_target(target), "examples")
         self.assertEqual(target_family_for_target("horizon-test-legacy"), "engine")
         self.assertEqual(target_family_for_targets(["HorizonExamples", "horizon-tests"]), "examples")
         self.assertEqual(target_family_for_targets(["HorizonExamples", "ShaderCompileScripts"]), "examples")

@@ -11,6 +11,8 @@ state, record indexed draws and present the result.
 | `src/generator/slang/` | Slang generation, compilation and variant caching |
 | `include/Horizon.h` | `RasterPipeline<>`, `HardwareImage`, `HardwareExecutor` and `HardwareDisplayer` |
 | `src/dsl/api/external.h` | External GLSL, HLSL and Slang libraries |
+| [example_ocarina_rasterization.cpp](example_ocarina_rasterization.cpp) | Cube shaders and draw commands shared by the example and benchmark |
+| [ExampleOutput.h](../ExampleOutput.h) | Window presentation and headless snapshots for all seven Ocarina examples |
 
 ## Shaders
 
@@ -152,7 +154,7 @@ each file with Slang and generates a typed C++ header, so there is nothing to
 declare by hand and every call is checked by the C++ compiler:
 
 ```cmake
-ocarina_shader_library(OcarinaRasterizationExample
+ocarina_shader_library(OcarinaRasterScene
     BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/OcarinaRasterization"
     FILES
         shaders/face_tint.glsl
@@ -324,10 +326,11 @@ gpu << display(color);
 gpu.commit().wait();
 ```
 
-For a screenshot, record `gpu << color.copyTo(readback)` before the display
-operation. Allocate `readback` as a mapped `HardwareBuffer` with
-`color.transferByteSize()` bytes. After completion, `readback.copyToData(pixels)`
-copies RGBA bytes to a suitably sized host vector, even on a BGRA surface.
+For a snapshot, the shared frame code allocates
+`HardwareBuffer::readback(color.transferByteSize())`, records
+`gpu << color.copyTo(readback)` and waits for that copy to complete.
+`readback.copyToData(pixels)` copies the RGBA bytes into a host vector for saving.
+Interactive frames go straight to `HardwareDisplayer` without reading back pixels.
 The native window must outlive the displayer. The platform selects supported
 image counts and presentation modes.
 
@@ -341,32 +344,35 @@ cmake --build --preset examples-release --target OcarinaRasterizationExample
 
 The window shows two rotating cubes and reports its frame time in the title bar.
 
-### Frame modes and benchmarking
-
-| Environment | Effect |
-| --- | --- |
-| `OCARINA_RASTER_MODE=swapchain` | default: render, present to the window |
-| `OCARINA_RASTER_MODE=readback` | offscreen target + CPU readback + `HardwareDisplayer` |
-| `OCARINA_RASTER_MODE=draw` | offscreen target only, no readback and no present |
-| `OCARINA_RASTER_BENCHMARK=<frames>` | run that many frames, print average frame time, exit |
-
-```powershell
-$env:OCARINA_RASTER_MODE = "swapchain"
-$env:OCARINA_RASTER_BENCHMARK = "600"
-.\build\examples\release\bin\Release\OcarinaRasterizationExample.exe
-```
-
 ### Headless snapshot
 
-Leave `OCARINA_RASTER_MODE` unset and set `OCARINA_RASTER_SNAPSHOT` for a
-fixed-pose snapshot without creating a window. Explicit `swapchain` mode uses
-a hidden SDL window and reads the render target before presentation.
+Set `OCARINA_SNAPSHOT` to a file path to capture the scene one second into the
+animation. The example renders one frame without a window, saves it and exits.
+The same setting applies to the three `*_raster` and three `*_ocarina` scenes in
+`HorizonExamples`. If the variable is unset or empty, these examples fall back
+to `OCARINA_RASTER_SNAPSHOT`. Clear both variables to resume interactive rendering.
 
 ```powershell
-$env:OCARINA_RASTER_MODE = $null
-$env:OCARINA_RASTER_BENCHMARK = $null
-$env:OCARINA_RASTER_SNAPSHOT = "$PWD\snapshot.png"
+$env:OCARINA_SNAPSHOT = "$PWD\snapshot.png"
 .\build\examples\release\bin\Release\OcarinaRasterizationExample.exe
+$env:OCARINA_SNAPSHOT = $null
+$env:OCARINA_RASTER_SNAPSHOT = $null
+```
+
+### Readback benchmark
+
+The [standalone benchmark](benchmark_raster_readback.cpp) requires a window
+and ignores both snapshot variables.
+It replays the same sequence of cube poses twice, with the same display and
+swapchain settings. The `direct` run presents the color target. The `readback`
+run copies each frame to the CPU, uploads those pixels to another image and
+presents that image. Each run warms up both shader variants before timing.
+The reported times include drawing, presentation and synchronization. The
+optional argument sets the number of measured frames per run (default 300).
+
+```powershell
+cmake --build --preset examples-release --target OcarinaRasterReadbackBenchmark
+.\build\examples\release\bin\Release\OcarinaRasterReadbackBenchmark.exe 600
 ```
 
 ## Requirements

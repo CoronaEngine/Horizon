@@ -2,6 +2,7 @@
 
 #include "dsl/dsl.h"
 #include "math/ktm_bridge.h"
+#include "math/base.h"
 #include "dsl/arguments/software_scene.h"
 
 #include <ktm/ktm.h>
@@ -22,8 +23,10 @@
 #include <vector>
 
 BaselineOcarina::BaselineOcarina(void* native_window)
-    : ExampleBase(native_window), display(native_window)
+    : ExampleBase(native_window),
+      frame(native_window, HardwareImage::Format::RGBA16_FLOAT, HardwareImage::Usage::StorageImage)
 {
+    auto &gpu = frame.gpu;
     const auto caps = ComputePipeline<>::capabilities();
     constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
     using ocarina::Float, ocarina::Float3, ocarina::cast, ocarina::make_float3;
@@ -105,10 +108,9 @@ BaselineOcarina::BaselineOcarina(void* native_window)
     }
 
     // Ocarina compiles this function for the GPU. Each invocation writes one pixel.
-    ocarina::Kernel trace = [&](ocarina::BufferVar<uint32_t> output) {
+    ocarina::Kernel trace = [&](ocarina::Texture2DVar output) {
         ocarina::Uint2 xy = ocarina::dispatch_idx().xy();
         ocarina::Uint2 extent = ocarina::dispatch_dim().xy();
-        auto pixel = xy.y * extent.x + xy.x;
         Float3 forward = normalize(-eye_uniform);
         Float3 right = normalize(cross(forward, make_float3(0.f, 0.f, 1.f)));
         Float3 up = cross(right, forward);
@@ -124,9 +126,13 @@ BaselineOcarina::BaselineOcarina(void* native_window)
             ocarina::Float2 uv = hit->triangle_lerp(texcoords.read(tri.i), texcoords.read(tri.j), texcoords.read(tri.k));
             color = texture.sample(4, uv).as_vec4().xyz();
         };
-        Float3 bytes = clamp(color, 0.f, 1.f) * 255.f + .5f;
-        output.write(pixel, cast<uint32_t>(bytes.x) | (cast<uint32_t>(bytes.y) << 8u) |
-                            (cast<uint32_t>(bytes.z) << 16u) | 0xff000000u);
+        // The filtered PNG values are sRGB codes. Decode after quantization so the
+        // linear storage image presents like the previous sRGB color target.
+        Float3 code = ocarina_example::quantize_rgb8(color);
+        Float3 linear = make_float3(ocarina::srgb_to_linear<Float>(code.x),
+                                    ocarina::srgb_to_linear<Float>(code.y),
+                                    ocarina::srgb_to_linear<Float>(code.z));
+        output.write(xy, ocarina::make_float4(linear, 1.f));
     };
     shader = ocarina::compile_kernel(trace, caps, "baseline_ocarina");
     const auto &variant = shader.variant();
@@ -143,12 +149,5 @@ void BaselineOcarina::run(float seconds)
     const float radius = ktm::sqrt(8.f); // Start at (2, 2, 2), as in the raster example.
     const ktm::fvec3 eye{radius * ktm::cos(angle), radius * ktm::sin(angle), 2.f};
     shader.set(eye_uniform, ocarina::bridge::from_ktm(eye));
-    const auto args = shader.encode(ocarina::make_uint2(width, height), output_buffer);
-    std::visit([&](const auto &active) {
-        for (const auto &part : args.parts)
-            gpu << active.dispatch(part.groups, part.push, args.bindings, args.uniform,
-                                   args.arguments, args.address_offset, args.pointers);
-    }, pipeline);
-    gpu << output_buffer.copyTo(frame) << display(frame);
-    gpu.commit();
+    ocarina_example::trace_frame(frame, pipeline, shader);
 }

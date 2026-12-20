@@ -42,7 +42,9 @@ def target_family_for_target(target: str) -> str:
         return "engine"
     if target == "ShaderCompileScripts":
         return "tools"
-    if target == "HorizonExamples":
+    if target in {
+        "HorizonExamples", "OcarinaRasterizationExample", "OcarinaRasterReadbackBenchmark", "OcarinaRasterScene"
+    }:
         return "examples"
     if target.startswith("test-"):
         return "ocarina-tests"

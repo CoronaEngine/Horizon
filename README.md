@@ -190,15 +190,19 @@ $examples = Resolve-Path build/examples/release/bin/Release/HorizonExamples.exe
 | `baseline_ocarina` | 载入 Viking Room，建立三角形加速结构，为每个像素发出相机射线。命中后插值 UV、采样模型纹理，与 Tutorial 显示相同的无光照材质。[源码](examples/Baseline/Ocarina/example_baseline_ocarina.cpp) |
 | `disney_ocarina` | 110 个实例共用一个球体，用命中的实例编号选择 Disney 材质。三个 Disney 模式都使用同一束方向光，并从两张 DDS 环境贴图采样漫反射和镜面光照。相机固定在材质球阵列前。[源码](examples/Disney/Ocarina/example_disney_ocarina.cpp) |
 | `drawstress_ocarina` | 默认 40³ 个立方体共用一份底层加速结构（BLAS）。每帧更新变换并更新顶层加速结构（TLAS）。三个 DrawStress 示例各自的类头文件中都有 `dim` 常量，可将网格边长设为 2 到 40。[源码](examples/DrawStress/Ocarina/example_drawstress_ocarina.cpp) |
-| `baseline_raster` | 同一份 Viking Room 改用光栅管线呈现：顶点/片元 Kernel、深度测试和 HardwareDisplayer 呈现。albedo 纹理由片元 Kernel 直接捕获采样，着色用逐帧 bound 的 tint uniform，顶点只携带 clip 位置、UV 和顶点光照系数。[源码](examples/Baseline/Raster/example_baseline_raster.cpp) |
-| `disney_raster` | Disney 材质球阵列的光栅版本：110 个球体合并为一次索引绘制，CPU 侧按 Disney 风格烘焙漫反射和高光到逐顶点颜色，再乘以逐帧的 tint uniform。[源码](examples/Disney/Raster/example_disney_raster.cpp) |
-| `drawstress_raster` | 40³ 个立方体合并为一次索引绘制（约 150 万三角形），压测光栅化和索引绘制路径；场景为静态，避免每帧重传顶点，颜色经 tint uniform 调制。[源码](examples/DrawStress/Raster/example_drawstress_raster.cpp) |
+| `baseline_raster` | CPU 按动画时间变换 Viking Room 的顶点，片元 Kernel 根据 UV 采样模型纹理。[源码](examples/Baseline/Raster/example_baseline_raster.cpp) |
+| `disney_raster` | 逐个绘制 110 个材质球，根据材质选择清漆变体，片元 Kernel 计算直接光照和环境光照。[源码](examples/Disney/Raster/example_disney_raster.cpp) |
+| `drawstress_raster` | 每帧更新 40³ 个立方体的变换矩阵，复用顶点和索引缓冲，一次索引绘制整个网格。[源码](examples/DrawStress/Raster/example_drawstress_raster.cpp) |
 
-三个 `*_raster` 模式共用 [RasterExampleSupport.h](examples/RasterExamples/RasterExampleSupport.h) 中的脚手架（设备、队列、swapchain、深度目标和帧循环）。设置 `OCARINA_RASTER_SNAPSHOT=<file.png>` 会在渲染数帧后截图退出，便于无显示环境验证。
+上表六个场景和独立的 [OcarinaRasterizationExample](examples/OcarinaRasterization/README.md) 共用 [ExampleOutput.h](examples/ExampleOutput.h)。默认通过 `HardwareDisplayer` 在 800 × 600 的窗口中显示。光追示例用 `gpu.commit()` 异步提交，光栅示例用 `gpu.commit().wait()` 等待本帧完成。
 
-各模式使用固定 800 × 600 的带边框窗口和渲染目标。三个光追模式将 RGBA 像素读回并交给 Horizon 窗口呈现。[Disney 光追](examples/Disney/Ocarina/example_disney_ocarina.cpp)
+将 `OCARINA_SNAPSHOT` 设为图片路径即可无窗截图。程序按动画时间 1 秒的姿态渲染一帧，保存后退出。若该变量未设置或为空，程序会读取旧变量 `OCARINA_RASTER_SNAPSHOT`。清空两者即可恢复窗口显示。
 
-窗口标题每帧显示模式、实时帧率和本帧实际耗时，例如 `baseline_slang | 125.0 FPS | 8.00 ms`。Baseline 和 DrawStress 的动画从首帧零秒开始。将主循环中的 `fixed_dt` 设为正数可指定动画每帧推进的秒数，帧率和耗时仍按实际时间计算。[主循环](examples/main.cpp)
+三个 Ocarina 光追场景的 Kernel 直接写入 `StorageImage`。Baseline 将线性颜色写入 `RGBA16_FLOAT`，截图时转回 sRGB。Disney 和 DrawStress 将颜色四舍五入到 8 位后写入 `RGBA8_UNORM`。
+
+需要比较显示开销时，单独构建并运行 [OcarinaRasterReadbackBenchmark](examples/OcarinaRasterization/README.md#readback-benchmark)。它忽略两个截图变量，在相同的场景和显示配置下，依次测量直接显示和逐帧读回 CPU、重新上传再显示的耗时。
+
+窗口标题每半秒更新一次，显示模式、平均帧率和平均帧耗时，例如 `baseline_slang | 125.0 FPS | 8.00 ms`。Baseline 和 DrawStress 的动画从首帧零秒开始。将[主循环](examples/ExampleWindow.h)中的 `fixed_dt` 设为正数可指定动画每帧推进的秒数，帧率和耗时仍按实际时间计算。
 
 构建实现位于 `build_tools/`：Python 入口、CMake 模块、子模块/二进制依赖准备脚本和构建工具测试均在这里。
 根目录 `CMakeLists.txt`、`CMakePresets.json` 保留薄入口；构建输出写入根目录的 `build/<目标族>/<配置>/`。

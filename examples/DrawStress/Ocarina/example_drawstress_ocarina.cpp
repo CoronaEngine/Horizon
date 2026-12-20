@@ -9,8 +9,10 @@
 #include <cstdint>
 
 DrawStressOcarina::DrawStressOcarina(void* native_window)
-    : ExampleBase(native_window), display(native_window)
+    : ExampleBase(native_window),
+      frame(native_window, HardwareImage::Format::RGBA8_UNORM, HardwareImage::Usage::StorageImage)
 {
+    auto &gpu = frame.gpu;
     const auto caps = ComputePipeline<>::capabilities();
     constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
     using ocarina::Float3, ocarina::make_float3;
@@ -50,10 +52,9 @@ DrawStressOcarina::DrawStressOcarina(void* native_window)
         }
     }
 
-    ocarina::Kernel trace = [&](ocarina::Var<ocarina::Accel> grid, ocarina::BufferVar<uint32_t> output) {
+    ocarina::Kernel trace = [&](ocarina::Var<ocarina::Accel> grid, ocarina::Texture2DVar output) {
         ocarina::Uint2 xy = ocarina::dispatch_idx().xy();
         ocarina::Uint2 extent = ocarina::dispatch_dim().xy();
-        auto pixel = xy.y * extent.x + xy.x;
         ocarina::Float screen_x = (cast<float>(xy.x) + .5f) / ocarina::cast<float>(extent.x) * 2.f - 1.f;
         ocarina::Float screen_y = 1.f - (cast<float>(xy.y) + .5f) / ocarina::cast<float>(extent.y) * 2.f;
         ocarina::Float aspect = ocarina::cast<float>(extent.x) / ocarina::cast<float>(extent.y);
@@ -67,9 +68,7 @@ DrawStressOcarina::DrawStressOcarina(void* native_window)
             Float3 local = hit->triangle_lerp(vertices.read(tri.i), vertices.read(tri.j), vertices.read(tri.k));
             color = local * make_float3(.5f, -.5f, -.5f) + .5f;
         };
-        Float3 bytes = ocarina::clamp(color, 0.f, 1.f) * 255.f + .5f;
-        output.write(pixel, cast<uint32_t>(bytes.x) | (cast<uint32_t>(bytes.y) << 8u) |
-                            (cast<uint32_t>(bytes.z) << 16u) | 0xff000000u);
+        output.write(xy, ocarina::make_float4(ocarina_example::quantize_rgb8(color), 1.f));
     };
     shader = ocarina::compile_kernel(trace, caps, "drawstress_ocarina");
     const auto &variant = shader.variant();
@@ -97,6 +96,7 @@ void DrawStressOcarina::run(float seconds)
             }
         }
     }
+    auto &gpu = frame.gpu;
     ocarina::Accel grid;
     if (instances.empty()) {
         const auto data = ocarina::build_software_scene(software_mesh, software_instances);
@@ -111,12 +111,5 @@ void DrawStressOcarina::run(float seconds)
     }
     const auto eye = ocarina::make_float3(0.f, 0.f, -35.f);
     shader.set(eye_uniform, eye);
-    const auto args = shader.encode(ocarina::make_uint2(width, height), grid, output_buffer);
-    std::visit([&](const auto &active) {
-        for (const auto &part : args.parts)
-            gpu << active.dispatch(part.groups, part.push, args.bindings, args.uniform,
-                                   args.arguments, args.address_offset, args.pointers);
-    }, pipeline);
-    gpu << output_buffer.copyTo(frame) << display(frame);
-    gpu.commit();
+    ocarina_example::trace_frame(frame, pipeline, shader, grid);
 }

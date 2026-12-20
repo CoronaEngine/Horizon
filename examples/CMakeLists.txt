@@ -1,5 +1,6 @@
 add_executable(HorizonExamples
     main.cpp
+    ExampleOutput.cpp
     Baseline/Tutorial/28_model_loading.cpp
     Baseline/EDSL/example_baseline_edsl.cpp
     Baseline/Slang/BaselineSlang.h
@@ -56,24 +57,26 @@ target_link_libraries(HorizonExamples PRIVATE
 helicon_install_runtime_deps(HorizonExamples)
 
 if(HORIZON_BUILD_OCARINA)
-    add_executable(OcarinaRasterizationExample
+    # Compile the scene and its external shader proxies once for both executables.
+    add_library(OcarinaRasterScene OBJECT
+        ExampleOutput.cpp
         OcarinaRasterization/example_ocarina_rasterization.cpp)
-    target_include_directories(OcarinaRasterizationExample PRIVATE "${PROJECT_SOURCE_DIR}/src")
-    target_link_libraries(OcarinaRasterizationExample PRIVATE
-        Horizon
-        ocarina-native
-        horizon::sdl)
-    # Reflect the external shader files into typed C++ proxies at build time.
-    ocarina_shader_library(OcarinaRasterizationExample
+    target_include_directories(OcarinaRasterScene PUBLIC "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(OcarinaRasterScene PUBLIC Horizon ocarina-native horizon::sdl)
+    ocarina_shader_library(OcarinaRasterScene
         OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/ocarina_shader_library"
         BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/OcarinaRasterization"
         FILES
             shaders/face_tint.glsl
             shaders/lighting.hlsl
             shaders/pattern.slang)
-    set_target_properties(OcarinaRasterizationExample PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-    helicon_install_runtime_deps(OcarinaRasterizationExample)
+    add_executable(OcarinaRasterizationExample OcarinaRasterization/main.cpp)
+    add_executable(OcarinaRasterReadbackBenchmark OcarinaRasterization/benchmark_raster_readback.cpp)
+    foreach(target IN ITEMS OcarinaRasterizationExample OcarinaRasterReadbackBenchmark)
+        target_link_libraries(${target} PRIVATE OcarinaRasterScene)
+        set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        helicon_install_runtime_deps(${target})
+    endforeach()
 endif()
 
 helicon_compile_shaders(HorizonExamples
