@@ -192,15 +192,15 @@ if(NOT TARGET Horizon::hotfix-api)
         INTERFACE_INCLUDE_DIRECTORIES "${_horizon_include_dir};${_horizon_include_dir}/horizon/src/hotfix"
         INTERFACE_COMPILE_FEATURES "cxx_std_20")
 endif()
-_horizon_import_static(Horizon::hotfix-build-cmake horizon-hotfix-build-cmake)
+_horizon_import_static(Horizon::hotfix-build-cmake "${CMAKE_STATIC_LIBRARY_PREFIX}horizon-hotfix-build-cmake")
 set_target_properties(Horizon::hotfix-build-cmake PROPERTIES
     INTERFACE_LINK_LIBRARIES "Horizon::hotfix-api")
 if(WIN32)
-    _horizon_import_static(Horizon::hotfix-process-windows horizon-hotfix-process-windows)
+    _horizon_import_static(Horizon::hotfix-process-windows "${CMAKE_STATIC_LIBRARY_PREFIX}horizon-hotfix-process-windows")
     set_target_properties(Horizon::hotfix-process-windows PROPERTIES
         INTERFACE_LINK_LIBRARIES "Horizon::hotfix-api")
 elseif(UNIX)
-    _horizon_import_static(Horizon::hotfix-process-posix horizon-hotfix-process-posix)
+    _horizon_import_static(Horizon::hotfix-process-posix "${CMAKE_STATIC_LIBRARY_PREFIX}horizon-hotfix-process-posix")
     set_target_properties(Horizon::hotfix-process-posix PROPERTIES
         INTERFACE_LINK_LIBRARIES "Horizon::hotfix-api;Threads::Threads")
 endif()
