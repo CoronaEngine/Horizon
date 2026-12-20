@@ -29,7 +29,7 @@ SLANG_ASSETS = {
         "windows-aarch64",
         "8380746b38cff5c727f7ff6a73a9d9608eee7230a886540244b977af3596d8ec",
     ),
-    ("Darwin", "x86_64"): (
+    ("Darwin", "AMD64"): (
         "macos-x86_64",
         "764ae0e20714930db2e319f7e6339b233d4a7d668dc9bfa2f37772838d6ecaaa",
     ),
@@ -37,7 +37,7 @@ SLANG_ASSETS = {
         "macos-aarch64",
         "595f06cb9c1c306609cd61d9ced20dc75d56c0153d7c1bf1e509834edf133c75",
     ),
-    ("Linux", "x86_64"): (
+    ("Linux", "AMD64"): (
         "linux-x86_64",
         "d83ef21fc08d2c035ed15b5ce7541f27de8ec8d1db42b27c72bdc1567e5c4b37",
     ),
