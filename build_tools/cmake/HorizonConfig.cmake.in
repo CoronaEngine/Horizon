@@ -16,6 +16,7 @@ foreach(_var IN ITEMS _horizon_include_dir _horizon_lib_dir _horizon_bin_dir _ho
 endforeach()
 
 set(_horizon_vendor_include "${_horizon_include_dir}/horizon/vendor")
+set(_horizon_dsl_include_dir "${_horizon_include_dir}/horizon/src/dsl")
 set(_horizon_vendor_lib "${_horizon_lib_dir}/horizon/vendor")
 set(_horizon_static_suffix "${CMAKE_STATIC_LIBRARY_SUFFIX}")
 set(Horizon_PACKAGE_RUNTIME_DIR "${_horizon_bin_dir}")
@@ -141,13 +142,13 @@ if(@HORIZON_PACKAGE_HAS_OCARINA@)
         endif()
         set_target_properties(${target_name} PROPERTIES
             INTERFACE_INCLUDE_DIRECTORIES
-                "${_horizon_include_dir};${_horizon_include_dir}/horizon/src;${_horizon_vendor_include}")
+                "${_horizon_include_dir};${_horizon_include_dir}/horizon/src;${_horizon_dsl_include_dir};${_horizon_vendor_include}")
     endfunction()
 
     add_library(Horizon::ocarina-include INTERFACE IMPORTED GLOBAL)
     set_target_properties(Horizon::ocarina-include PROPERTIES
         INTERFACE_INCLUDE_DIRECTORIES
-            "${_horizon_include_dir};${_horizon_include_dir}/horizon/src;${_horizon_vendor_include}")
+            "${_horizon_include_dir};${_horizon_include_dir}/horizon/src;${_horizon_dsl_include_dir};${_horizon_vendor_include}")
     _horizon_import_ocarina_shared(Horizon::ocarina-core ocarina-core)
     set_target_properties(Horizon::ocarina-core PROPERTIES
         INTERFACE_LINK_LIBRARIES
@@ -166,7 +167,8 @@ if(@HORIZON_PACKAGE_HAS_OCARINA@)
         add_library(Horizon::${_lib} STATIC IMPORTED GLOBAL)
         set_target_properties(Horizon::${_lib} PROPERTIES
             IMPORTED_LOCATION "${_horizon_lib_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}${_lib}${CMAKE_STATIC_LIBRARY_SUFFIX}"
-            INTERFACE_INCLUDE_DIRECTORIES "${_horizon_include_dir}/horizon/src")
+            INTERFACE_INCLUDE_DIRECTORIES
+                "${_horizon_include_dir}/horizon/src;${_horizon_dsl_include_dir}")
     endforeach()
     set_target_properties(Horizon::ocarina-generator PROPERTIES
         INTERFACE_LINK_LIBRARIES "Horizon::ocarina-ast;Horizon::ocarina-math;Horizon::vendor::slang;Horizon::Horizon")
@@ -189,7 +191,7 @@ endif()
 if(NOT TARGET Horizon::hotfix-api)
     add_library(Horizon::hotfix-api INTERFACE IMPORTED GLOBAL)
     set_target_properties(Horizon::hotfix-api PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_horizon_include_dir};${_horizon_include_dir}/horizon/src/hotfix"
+        INTERFACE_INCLUDE_DIRECTORIES "${_horizon_include_dir};${_horizon_include_dir}/horizon/src/hotfix;${_horizon_dsl_include_dir}"
         INTERFACE_COMPILE_FEATURES "cxx_std_20")
 endif()
 _horizon_import_static(Horizon::hotfix-build-cmake "${CMAKE_STATIC_LIBRARY_PREFIX}horizon-hotfix-build-cmake")
@@ -208,7 +210,7 @@ if(NOT TARGET Horizon::hotfix-runtime-api)
     add_library(Horizon::hotfix-runtime-api INTERFACE IMPORTED GLOBAL)
     set_target_properties(Horizon::hotfix-runtime-api PROPERTIES
         INTERFACE_INCLUDE_DIRECTORIES
-            "${_horizon_include_dir};${_horizon_include_dir}/horizon/src;${_horizon_include_dir}/horizon/src/hotfix;${_horizon_vendor_include}"
+            "${_horizon_include_dir};${_horizon_include_dir}/horizon/src;${_horizon_dsl_include_dir};${_horizon_include_dir}/horizon/src/hotfix;${_horizon_vendor_include}"
         INTERFACE_LINK_LIBRARIES "Horizon::hotfix-api;Horizon::vendor::fmt")
 endif()
 
