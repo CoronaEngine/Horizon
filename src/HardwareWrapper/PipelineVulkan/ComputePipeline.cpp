@@ -65,6 +65,7 @@ auto ComputePipeline<CS>::capabilities() -> Capabilities
     result.subgroupArithmetic = (ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
     result.subgroupBallot = (ops & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
     result.drawIndirectFirstInstance = features.core().drawIndirectFirstInstance;
+    result.shaderDrawParameters = features.vulkan11().shaderDrawParameters;
     result.bufferDeviceAddress = features.supportsBufferAddress();
     result.scalarBlockLayout = features.vulkan12().scalarBlockLayout;
     result.shaderInt64 = features.core().shaderInt64;

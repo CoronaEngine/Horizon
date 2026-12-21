@@ -434,6 +434,16 @@ const RefExpr *Function::dispatch_id() noexcept {
     return _builtin(Variable::Tag::DISPATCH_ID, Type::of<uint>());
 }
 
+const RefExpr *Function::draw_id() noexcept {
+    OC_ERROR_IF(!is_kernel(), "draw_id() must be read in a vertex kernel");
+    return _builtin(Variable::Tag::DRAW_ID, Type::of<uint>());
+}
+
+bool Function::uses_draw_id() const noexcept {
+    return std::any_of(builtin_vars_.begin(), builtin_vars_.end(),
+                       [](const Variable &v) { return v.tag() == Variable::Tag::DRAW_ID; });
+}
+
 const RefExpr *Function::thread_id() noexcept {
     return _builtin(Variable::Tag::THREAD_ID, Type::of<uint>());
 }

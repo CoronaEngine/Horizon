@@ -19,6 +19,7 @@ namespace ocarina {
         {Type::of<uint>(), Format::UInt, 4}, {Type::of<uint2>(), Format::UInt2, 8},
         {Type::of<uint3>(), Format::UInt3, 12}, {Type::of<uint4>(), Format::UInt4, 16}};
     ::RasterPipeline<>::RuntimeShader layout;
+    layout.usesDrawIndex = vertex.uses_draw_id();
     uint32_t location = 0;
     for (const Variable &input : vertex.input_vars()) {
         const auto *attr = std::ranges::find(formats, input.type(), &Attribute::type);

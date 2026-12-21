@@ -336,6 +336,8 @@ public:
     [[nodiscard]] const RefExpr *thread_id() noexcept;
     [[nodiscard]] const RefExpr *dispatch_idx() noexcept;
     [[nodiscard]] const RefExpr *dispatch_id() noexcept;
+    [[nodiscard]] const RefExpr *draw_id() noexcept;
+    [[nodiscard]] bool uses_draw_id() const noexcept;
     [[nodiscard]] const RefExpr *dispatch_dim() noexcept;
     [[nodiscard]] const RefExpr *argument(const Type *type) noexcept;
     [[nodiscard]] const RefExpr *argument(const Type *type, VarClass var_class) noexcept;

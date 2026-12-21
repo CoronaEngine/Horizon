@@ -625,6 +625,7 @@ namespace {
 struct RasterPairSetup {
     vector<Variable> uniforms;
     vector<Variable> resources;
+    uint32_t push_bytes{};
 };
 
 // Validate the vertex/fragment pair and collect the shared uniform/resource
@@ -702,8 +703,10 @@ struct RasterPairSetup {
         });
     }
     const UniformLayout uniform_layout = pipeline_uniform_layout(vertex, fragment);
-    OC_ERROR_IF(uniform_layout.value_size > 128u,
-                "Raster value uniforms need ", uniform_layout.value_size,
+    setup.push_bytes = uniform_layout.value_size;
+    const auto push_size = setup.push_bytes + (vertex.uses_draw_id() ? 4u : 0u);
+    OC_ERROR_IF(push_size > 128u,
+                "Raster value uniforms need ", push_size,
                 " bytes, more than the 128-byte push constant limit");
     OC_ERROR_IF(uniform_layout.resource_size > 65536u,
                 "Raster resource descriptors need ", uniform_layout.resource_size,
@@ -731,6 +734,7 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
         emitter.entry_kind_ = kind;
         emitter.entry_function_ = &function;
         emitter.raster_pipeline_uniforms_ = &uniforms;
+        emitter.raster_push_bytes_ = setup.push_bytes;
         emitter.raster_pipeline_resources_ = &resources;
         auto requirements = analyze_function_requirements(function);
         OC_ERROR_IF(requirements.uses_trace, "Raster pipeline shaders cannot use trace operations");
@@ -795,6 +799,7 @@ EmittedSlangPrunedPipeline AstToSlangSource::generate_raster_pruned(
         emitter.entry_kind_ = kind;
         emitter.entry_function_ = &function;
         emitter.raster_pipeline_uniforms_ = &setup.uniforms;
+        emitter.raster_push_bytes_ = setup.push_bytes;
         emitter.raster_pipeline_resources_ = &setup.resources;
         auto requirements = analyze_function_requirements(function);
         OC_ERROR_IF(requirements.uses_trace, "Raster pipeline shaders cannot use trace operations");
@@ -2617,6 +2622,10 @@ void AstToSlangSource::_emit_arguments(const Function &f) noexcept {
     if (is_raster_entry(f)) {
         if (is_pipeline_vertex()) {
             if (!f.input_vars().empty()) current_scratch() << "OcarinaVertexInput oc_input";
+            if (f.uses_draw_id()) {
+                if (!f.input_vars().empty()) current_scratch() << ", ";
+                current_scratch() << "uint oc_draw_index : SV_DrawIndex";
+            }
         } else if (is_pipeline_fragment()) {
             if (!f.input_vars().empty()) current_scratch() << "OcarinaFragmentInput oc_input";
         } else if (!f.input_vars().empty()) {
@@ -2713,7 +2722,7 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
     };
 
     const bool has_resources = raster_pipeline_resources_ != nullptr && !raster_pipeline_resources_->empty();
-    if (!raster_pipeline_uniforms_->empty()) {
+    if (!raster_pipeline_uniforms_->empty() || f.uses_draw_id()) {
         current_scratch() << "struct OcarinaUniforms {";
         _emit_newline();
         indent_inc();
@@ -2724,6 +2733,11 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
             _emit_space();
             _emit_variable_name(var);
             current_scratch() << ";";
+            _emit_newline();
+        }
+        if (f.uses_draw_id()) {
+            _emit_indent();
+            current_scratch() << spirv::member_offset(raster_push_bytes_) << "uint oc_draw_base;";
             _emit_newline();
         }
         indent_dec();
@@ -2866,6 +2880,14 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
 
 void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
     const bool vertex_stage = is_pipeline_vertex();
+    for (const Variable &var : f.builtin_vars()) {
+        if (var.tag() != Variable::Tag::DRAW_ID) continue;
+        _emit_indent();
+        current_scratch() << "uint ";
+        _emit_variable_name(var);
+        current_scratch() << " = oc_uniforms.oc_draw_base + oc_draw_index;";
+        _emit_newline();
+    }
     const char *output_struct = vertex_stage ? "OcarinaVertexOutput" : "OcarinaFragmentOutput";
     for (const Variable &var : f.input_vars()) {
         _emit_indent();
@@ -2911,6 +2933,7 @@ void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
 }
 
 void AstToSlangSource::_emit_builtin_vars_define(const Function &f) noexcept {
+    OC_ERROR_IF(f.uses_draw_id() && !is_pipeline_vertex(), "draw_id() is only available in a vertex kernel");
     if (is_raster_entry(f)) {
         _emit_raster_locals(f);
         return;

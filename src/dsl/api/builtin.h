@@ -23,6 +23,9 @@ OC_MAKE_BUILTIN_FUNC(dispatch_idx, uint3)
 OC_MAKE_BUILTIN_FUNC(block_idx, uint3)
 OC_MAKE_BUILTIN_FUNC(thread_id, uint)
 OC_MAKE_BUILTIN_FUNC(dispatch_id, uint)
+// Vertex kernel only. Zero-based packet index within one indirect draw call,
+// even when the backend splits it into multiple native commands.
+OC_MAKE_BUILTIN_FUNC(draw_id, uint)
 OC_MAKE_BUILTIN_FUNC(thread_idx, uint3)
 OC_MAKE_BUILTIN_FUNC(dispatch_dim, uint3)
 

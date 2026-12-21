@@ -89,6 +89,7 @@ private:
     [[nodiscard]] EmittedSlangPrunedStage _pruned_result(const Function &function, ShaderLibraries libraries,
                                                          uint64_t stage_hash) noexcept;
     const vector<Variable> *raster_pipeline_uniforms_{nullptr};
+    uint32_t raster_push_bytes_{};
     // Captured textures/buffers of both stages, appended to the same block.
     const vector<Variable> *raster_pipeline_resources_{nullptr};
     [[nodiscard]] bool native_pipeline() const noexcept {

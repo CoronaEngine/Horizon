@@ -74,6 +74,7 @@ public:
         // raster SV outputs
         RASTER_POSITION,
         RASTER_TARGET,
+        DRAW_ID,
     };
 
     struct Data {

@@ -349,6 +349,7 @@ public:
         ktm::uvec3 maxRayDimensions{};
         bool accelerationStructureCompaction{};
         bool drawIndirectFirstInstance{}; // Otherwise all indirect packets must use firstInstance == 0.
+        bool shaderDrawParameters{}; // Required by vertex kernels that read draw_id().
         uint64_t deviceLocalMemoryBytes{}; // Sum of device-local heaps, including shared memory on UMA.
         std::array<uint32_t, RuntimeShaderLayout::tableCount> bindlessCapacity{}; // Indexed by the set constants.
 
@@ -431,6 +432,9 @@ public:
         std::string vertexEntry{"main"}, fragmentEntry{"main"};
         uint32_t pushBytes{}, uniformBytes{}, vertexStride{};
         std::vector<VertexAttribute> vertexAttributes;
+        // A vertex stage using DrawIndex reads a backend-supplied batch base
+        // immediately after the caller's pushBytes.
+        bool usesDrawIndex{};
     };
     explicit RasterPipeline(RuntimeShader shader, State state = {});
 

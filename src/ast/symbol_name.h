@@ -57,6 +57,8 @@ template<typename T>
             return "position";
         case Tag::RASTER_TARGET:
             return "target";
+        case Tag::DRAW_ID:
+            return "draw_id";
         case Tag::BUFFER:
             return "b";
         case Tag::BYTE_BUFFER:

@@ -72,8 +72,12 @@ RasterPipelineVulkan::RasterPipelineVulkan(Raster::RuntimeShader shader, Raster:
     };
     checkStage(runtime.vertex, runtime.vertexEntry);
     checkStage(runtime.fragment, runtime.fragmentEntry);
-    const auto& limits = getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils().supportedProperties.properties.limits;
-    if (runtime.pushBytes % 4 || runtime.pushBytes > limits.maxPushConstantsSize ||
+    const auto& caps = getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils();
+    const auto& limits = caps.supportedProperties.properties.limits;
+    if (runtime.usesDrawIndex && !caps.featuresChain.vulkan11().shaderDrawParameters)
+        throw std::invalid_argument("draw_id() requires shader draw parameters");
+    const auto pushSize = uint64_t(runtime.pushBytes) + (runtime.usesDrawIndex ? sizeof(uint32_t) : 0u);
+    if (runtime.pushBytes % 4 || pushSize > limits.maxPushConstantsSize ||
         runtime.uniformBytes > limits.maxUniformBufferRange)
         throw std::invalid_argument("Invalid runtime raster parameter sizes");
     if (runtime.vertexStride > limits.maxVertexInputBindingStride || runtime.vertexStride % 4)
@@ -313,7 +317,7 @@ void RasterPipelineVulkan::createGraphicsPipeline(GraphicsState& state)
     VkPushConstantRange pushConstantRange{};
     pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pushConstantRange.offset = 0;
-    pushConstantRange.size = runtime.pushBytes;
+    pushConstantRange.size = runtime.pushBytes + (runtime.usesDrawIndex ? 4u : 0u);
 
     // 获取描述符集布局
     // 创建 per-pipeline UBO 描述符（如果有 UBO）
@@ -571,8 +575,8 @@ void HardwareExecutor::Command::Impl::Draw::commitCommand(HardwareExecutorVulkan
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.pipeline);
     bindShaderTables(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
                      uniform ? uniform->set : VK_NULL_HANDLE);
+    constexpr VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     if (!pushConstants.empty()) {
-        constexpr VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         vkCmdPushConstants(commandBuffer, pipelineLayout, stages, 0,
                            static_cast<uint32_t>(pushConstants.size()), pushConstants.data());
     }
@@ -594,12 +598,21 @@ void HardwareExecutor::Command::Impl::Draw::commitCommand(HardwareExecutorVulkan
     if (mode != Mode::Indirect)
         vkCmdBindIndexBuffer(commandBuffer, ResourceManager::get(draw.indices)->bufferHandle, 0,
                              draw.index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    // SV_DrawIndex restarts at zero on every native command, including
+    // devices that can submit only one indirect packet at a time.
+    const auto setDrawBase = [&](uint32_t first) {
+        if (pipeline->runtime.usesDrawIndex)
+            vkCmdPushConstants(commandBuffer, pipelineLayout, stages, pipeline->runtime.pushBytes,
+                               sizeof(first), &first);
+    };
     if (mode == Mode::Indexed) {
+        setDrawBase(0);
         vkCmdDrawIndexed(commandBuffer, draw.indexCount, 1, draw.firstIndex, draw.vertexOffset, 0);
     } else {
         const auto buffer = ResourceManager::get(commands)->bufferHandle;
         const auto limit = maxDrawIndirectCount();
         for (uint32_t first = 0; first < commandCount;) {
+            setDrawBase(first);
             const auto count = std::min(limit, commandCount - first);
             const auto offset = commandOffset + VkDeviceSize(first) * commandStride;
             if (mode == Mode::IndexedIndirect)
