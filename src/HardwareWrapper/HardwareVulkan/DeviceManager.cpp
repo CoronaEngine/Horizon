@@ -4,6 +4,21 @@
 
 DeviceManager::DeviceManager() = default;
 
+uint32_t DeviceManager::computeTimestampBits() const
+{
+    // Compute batches rotate between dedicated queues. A mixed batch or a
+    // graphics fallback uses the first compute-capable graphics queue.
+    uint32_t bits = 64;
+    for (const auto& queue : computeQueues)
+        bits = std::min(bits, queueFamilies[queue.queueFamilyIndex].timestampValidBits);
+    for (const auto& queue : graphicsQueues) {
+        const auto& family = queueFamilies[queue.queueFamilyIndex];
+        if (family.queueFlags & VK_QUEUE_COMPUTE_BIT)
+            return std::min(bits, family.timestampValidBits);
+    }
+    return computeQueues.empty() ? 0 : bits;
+}
+
 DeviceManager::~DeviceManager()
 {
     cleanUpDeviceManager();

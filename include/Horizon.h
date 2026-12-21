@@ -63,10 +63,13 @@ public:
     };
     [[nodiscard]] static DeviceMemoryStats deviceMemoryStats();
 
+    class TimestampPool;
+
     // Copying a command retains its captured resources and parameters for later enqueue.
     class Command
     {
         friend struct HardwareExecutor;
+        friend class TimestampPool;
         friend struct HardwareBuffer;
         friend struct HardwareImage;
         friend struct HardwareDisplayer;
@@ -78,6 +81,26 @@ public:
         struct Impl;
         explicit Command(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
         std::shared_ptr<Impl> impl_;
+    };
+
+    // Main-device compute timestamps. Write each index once, starting at zero
+    // (which resets the pool). Complete the submission before reading or reusing it.
+    class TimestampPool
+    {
+    public:
+        explicit TimestampPool(uint32_t capacity);
+        [[nodiscard]] bool supported() const { return bool(state_); }
+        [[nodiscard]] Command write(uint32_t index) const;
+        // Nonblocking read of the first ticks.size() timestamps. Elapsed nanoseconds
+        // are ((end - begin) & validMask()) * periodNs().
+        [[nodiscard]] bool read(std::span<uint64_t> ticks) const;
+        [[nodiscard]] double periodNs() const;
+        [[nodiscard]] uint64_t validMask() const;
+
+    private:
+        struct State;
+        struct Marker;
+        std::shared_ptr<State> state_;
     };
 
     // Assign to a shader field to retain the resource and its intended use.

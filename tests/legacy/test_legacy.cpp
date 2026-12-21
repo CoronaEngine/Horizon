@@ -1398,6 +1398,35 @@ void test_padded_storage_buffer()
     }
 }
 
+void test_compute_timestamps()
+{
+    using Pool = HardwareExecutor::TimestampPool;
+    HardwareExecutor gpu;
+    std::array<uint64_t, 3> ticks{};
+    const Pool disabled(0);
+    gpu << disabled.write(0);
+    expect(!disabled.supported() && !disabled.read(ticks) && HardwareBackendAccess::state(gpu).pending.empty(),
+           "an unavailable timestamp pool records no work");
+
+    const Pool pool(3);
+    if (!pool.supported()) return;
+    expect(pool.periodNs() > 0 && pool.validMask() && throws<std::out_of_range>([&] { (void)pool.write(3); }),
+           "timestamp capabilities and index bounds");
+    auto buffer = HardwareBuffer::deviceLocal(1024, 4, HardwareBuffer::Usage::StorageBuffer);
+    const auto first = pool.write(0);
+    for (unsigned round = 0; round < 2; ++round) {
+        gpu << first << buffer.fill(1) << pool.write(1);
+        if (!round) gpu << pool.write(2);
+        gpu.commit().wait();
+        expect(pool.read(std::span(ticks).first(2)) &&
+               ((ticks[1] - ticks[0]) & pool.validMask()) <= pool.validMask() / 2,
+               "completed timestamps are ordered within a compute submission");
+        expect(pool.read(ticks) == (round == 0), "reset must invalidate unused timestamps on reuse");
+    }
+    gpu << Pool(1).write(0);
+    gpu.commit().wait(); // The queued command owns the pool until GPU completion.
+}
+
 void test_gpu()
 {
     std::cerr << "GPU: initializing buffers\n";
@@ -1709,6 +1738,7 @@ int main(int argc, char** argv)
             test_device_local_buffers();
             test_resource_capabilities();
             test_padded_storage_buffer();
+            test_compute_timestamps();
             test_gpu();
             test_present_retry();
             test_indirect_draws(false);

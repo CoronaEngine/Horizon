@@ -106,6 +106,7 @@ class DeviceManager
     {
         return static_cast<uint16_t>(queueFamilies.size());
     }
+    [[nodiscard]] uint32_t computeTimestampBits() const;
 
     bool operator==(const DeviceManager &other) const
     {

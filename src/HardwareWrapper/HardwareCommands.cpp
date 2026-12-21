@@ -5,6 +5,78 @@
 #include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 #include <optional>
 
+struct HardwareExecutor::TimestampPool::State
+{
+    VkDevice device{};
+    VkQueryPool pool{};
+    uint32_t capacity{};
+    double period{};
+    uint64_t mask{};
+
+    ~State()
+    {
+        if (pool) vkDestroyQueryPool(device, pool, nullptr);
+    }
+};
+
+struct HardwareExecutor::TimestampPool::Marker final : HardwareExecutor::Command::Impl, CommandRecordVulkan
+{
+    std::shared_ptr<State> state;
+    uint32_t index;
+
+    Marker(std::shared_ptr<State> state, uint32_t index) : state(std::move(state)), index(index) {}
+
+    Entry queueEntry(std::shared_ptr<Impl> owner) override { return RecordedCommand(*this, std::move(owner)); }
+    ExecutorType getExecutorType() override { return ExecutorType::Compute; }
+    void resolveResourceUses(ResourceAccessList&) override {}
+    void commitCommand(HardwareExecutorVulkan& executor) override
+    {
+        const auto cmd = executor.currentRecordQueue->commandBuffer;
+        if (index == 0) vkCmdResetQueryPool(cmd, state->pool, 0, state->capacity);
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, state->pool, index);
+    }
+};
+
+HardwareExecutor::TimestampPool::TimestampPool(uint32_t capacity)
+{
+    if (!capacity) return;
+    const auto& device = getHardwareContext().getMainDevice()->deviceManager;
+    const auto bits = device.computeTimestampBits();
+    const auto period = device.getFeaturesUtils().supportedProperties.properties.limits.timestampPeriod;
+    if (!bits || !period || !vkCmdWriteTimestamp2) return;
+
+    auto state = std::make_shared<State>();
+    state->device = device.getLogicalDevice();
+    state->capacity = capacity;
+    state->period = period;
+    state->mask = UINT64_MAX >> (64 - bits);
+    VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = capacity;
+    VkQueryPool pool{};
+    if (vkCreateQueryPool(state->device, &info, nullptr, &pool) != VK_SUCCESS) return;
+    state->pool = pool;
+    state_ = std::move(state);
+}
+
+HardwareExecutor::Command HardwareExecutor::TimestampPool::write(uint32_t index) const
+{
+    if (!state_) return Command(nullptr);
+    if (index >= state_->capacity) throw std::out_of_range("Timestamp index exceeds pool capacity");
+    return Command(std::make_shared<Marker>(state_, index));
+}
+
+bool HardwareExecutor::TimestampPool::read(std::span<uint64_t> ticks) const
+{
+    if (!state_ || ticks.empty() || ticks.size() > state_->capacity) return false;
+    return vkGetQueryPoolResults(state_->device, state_->pool, 0, static_cast<uint32_t>(ticks.size()),
+                                 ticks.size_bytes(), ticks.data(), sizeof(uint64_t),
+                                 VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+}
+
+double HardwareExecutor::TimestampPool::periodNs() const { return state_ ? state_->period : 0.; }
+uint64_t HardwareExecutor::TimestampPool::validMask() const { return state_ ? state_->mask : 0; }
+
 struct HardwareExecutor::Command::Impl::FillBuffer final : HardwareExecutor::Command::Impl, CommandRecordVulkan
 {
     HardwareBuffer dst, edges;
