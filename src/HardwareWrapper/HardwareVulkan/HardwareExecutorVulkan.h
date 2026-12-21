@@ -51,6 +51,9 @@ struct RecordedCommand
 struct HardwareExecutor::Command::Impl
 {
     struct Draw;
+#ifdef HORIZON_ENABLE_HELICON
+    struct PulledDraw;
+#endif
     struct Dispatch;
     struct BuildAS;
     struct Trace;

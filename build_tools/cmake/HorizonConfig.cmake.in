@@ -77,6 +77,49 @@ if(@HORIZON_PACKAGE_HAS_OCARINA@)
     endif()
 endif()
 
+if(@HORIZON_BUILD_TOOLS@)
+    set(_horizon_slang_bin_dir "${_horizon_bin_dir}")
+    if(NOT WIN32)
+        set(_horizon_slang_bin_dir "${_horizon_slang_dir}/bin")
+    endif()
+    add_library(Horizon::vendor::pfr INTERFACE IMPORTED GLOBAL)
+    set_target_properties(Horizon::vendor::pfr PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_horizon_vendor_include}")
+    _horizon_import_static(Horizon::vendor::spirv-tools-link SPIRV-Tools-link)
+    _horizon_import_static(Horizon::vendor::spirv-tools-opt SPIRV-Tools-opt)
+    _horizon_import_static(Horizon::vendor::spirv-tools SPIRV-Tools-static)
+    set_target_properties(Horizon::vendor::spirv-tools-link PROPERTIES
+        INTERFACE_LINK_LIBRARIES "Horizon::vendor::spirv-tools-opt")
+    set_target_properties(Horizon::vendor::spirv-tools-opt PROPERTIES
+        INTERFACE_LINK_LIBRARIES "Horizon::vendor::spirv-tools")
+    function(_horizon_import_slang component file_name)
+        if(TARGET Horizon::vendor::${component})
+            return()
+        endif()
+        add_library(Horizon::vendor::${component} SHARED IMPORTED GLOBAL)
+        set_target_properties(Horizon::vendor::${component} PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${_horizon_vendor_include}")
+        if(WIN32)
+            set_target_properties(Horizon::vendor::${component} PROPERTIES
+                IMPORTED_IMPLIB "${_horizon_slang_dir}/lib/${file_name}.lib"
+                IMPORTED_LOCATION "${_horizon_slang_bin_dir}/${file_name}.dll")
+        elseif(APPLE)
+            set_target_properties(Horizon::vendor::${component} PROPERTIES
+                IMPORTED_LOCATION "${_horizon_slang_dir}/lib/lib${file_name}.dylib")
+        else()
+            set_target_properties(Horizon::vendor::${component} PROPERTIES
+                IMPORTED_LOCATION "${_horizon_slang_dir}/lib/lib${file_name}.so")
+        endif()
+    endfunction()
+
+    _horizon_import_slang(slang-rt slang-rt)
+    _horizon_import_slang(gfx gfx)
+    set_target_properties(Horizon::vendor::slang-rt PROPERTIES
+        INTERFACE_LINK_LIBRARIES "Horizon::vendor::slang")
+    set_target_properties(Horizon::vendor::gfx PROPERTIES
+        INTERFACE_LINK_LIBRARIES "Horizon::vendor::slang"
+        INTERFACE_COMPILE_DEFINITIONS "SLANG_GFX_DYNAMIC")
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/HorizonTargets.cmake")
 
 # ------------------------------------------------------------------------------
@@ -219,6 +262,16 @@ function(horizon_install_vulkan_runtime target_name)
             VERBATIM)
     endif()
 endfunction()
+
+if(@HORIZON_BUILD_TOOLS@)
+    set(HORIZON_SHADER_COMPILE_SCRIPTS_TARGET Horizon::ShaderCompileScripts)
+    set(HORIZON_SHADER_COMPILE_SCRIPTS_EXECUTABLE "${_horizon_bin_dir}/ShaderCompileScripts${CMAKE_EXECUTABLE_SUFFIX}")
+    include("${CMAKE_CURRENT_LIST_DIR}/HeliconShaderCompile.cmake")
+
+    function(helicon_install_runtime_deps target_name)
+        horizon_install_runtime_deps(${target_name})
+    endfunction()
+endif()
 
 unset(_horizon_prefix)
 unset(_horizon_vendor_include)

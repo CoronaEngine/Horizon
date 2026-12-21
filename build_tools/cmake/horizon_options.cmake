@@ -22,3 +22,7 @@ if(NOT HORIZON_BUILD_ENGINE AND (HORIZON_BUILD_EXAMPLES OR HORIZON_BUILD_OCARINA
     message(FATAL_ERROR
         "HORIZON_BUILD_ENGINE=OFF is incompatible with examples and Ocarina targets")
 endif()
+
+# CoronaEngine still consumes the generated shader bindings.
+cmake_dependent_option(HORIZON_BUILD_TOOLS "Build Helicon shader bindings for existing clients" OFF
+    "HORIZON_BUILD_OCARINA;HORIZON_BUILD_ENGINE" OFF)

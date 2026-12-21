@@ -1,0 +1,778 @@
+#include "HeliconRasterPipeline.h"
+
+#include <algorithm>
+#include <span>
+#include <stdexcept>
+
+#include "HardwareWrapper/HardwareUtilsVulkan.h"
+#include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
+#include "Compiler/ShaderUtils.h"
+
+namespace {
+using Raster = HeliconRasterPipeline<>;
+using Module = EmbeddedShader::ShaderCodeModule;
+
+VkImageLayout colorAttachmentLayout(const ResourceManager::ImageHardwareWrap& image)
+{
+    // Descriptor-backed targets stay in their descriptor layout through the pass.
+    // The planner orders the color write against the stages that consume it.
+    return (image.imageUsage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
+bool coversRenderArea(const ResourceManager::ImageHardwareWrap& image, ktm::uvec2 extent, uint32_t views)
+{
+    return !image.depth && image.imageSize.x >= extent.x && image.imageSize.y >= extent.y && image.arrayLayers >= views;
+}
+
+uint32_t maxDrawIndirectCount()
+{
+    auto& caps = getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils();
+    return caps.featuresChain.getChainHead()->features.multiDrawIndirect
+        ? caps.supportedProperties.properties.limits.maxDrawIndirectCount : 1;
+}
+
+bool sameAttachment(const HardwareImage& a, const HardwareImage& b)
+{
+    const auto* left = ResourceManager::get(a);
+    const auto* right = ResourceManager::get(b);
+    if (left == right) return true;
+    if (!left || !right) return false;
+    // Framebuffers use only the first mip of each view.
+    return left->imageHandle == right->imageHandle && left->imageFormat == right->imageFormat &&
+           left->aspectMask == right->aspectMask && left->baseMipLevel == right->baseMipLevel &&
+           left->baseArrayLayer == right->baseArrayLayer && left->arrayLayers == right->arrayLayers;
+}
+
+}
+
+HeliconRasterPipelineVulkan::HeliconRasterPipelineVulkan(EmbeddedShader::ShaderCodeModule vertexSpirV,
+                                           EmbeddedShader::ShaderCodeModule fragmentSpirV, Raster::State state, uint32_t viewCount)
+    : rasterState(state), vertexCode(std::move(vertexSpirV)), fragShaderCode(std::move(fragmentSpirV))
+{
+    initializeStageBindings(viewCount);
+}
+
+HeliconRasterPipelineVulkan::HeliconRasterPipelineVulkan(const EmbeddedShader::RasterPipelineObject& shaders,
+                                           const ConditionInfo& vertexConditions, const ConditionInfo& fragmentConditions,
+                                           Raster::State state, uint32_t viewCount)
+    : rasterState(state),
+      vertexCode(shaders.vertex->getShaderCode(EmbeddedShader::ShaderLanguage::SpirV, vertexConditions)),
+      fragShaderCode(shaders.fragment->getShaderCode(EmbeddedShader::ShaderLanguage::SpirV, fragmentConditions))
+{
+    EmbeddedShader::linkRasterDrawParameter(vertexCode, fragShaderCode);
+    initializeStageBindings(viewCount);
+}
+
+void HeliconRasterPipelineVulkan::initializeStageBindings(uint32_t viewCount)
+{
+    if (viewCount != 1) throw std::invalid_argument("Generated raster bindings require one view");
+    renderTargets.resize(std::ranges::count(fragShaderCode.shaderResources.bindInfoPool, Module::ShaderResources::stageOutputs,
+                                            &Module::ShaderResources::ShaderBindInfo::bindType));
+    multiviewCount = viewCount;
+    for (const auto* stage : {&vertexCode, &fragShaderCode}) {
+        const auto& resources = stage->shaderResources;
+        bindings.addLayout(resources);
+        uboSize = std::max(uboSize, resources.uniformBufferSize);
+    }
+    if (uboSize) tempUBO = std::make_unique<uint8_t[]>(uboSize);
+}
+
+HeliconRasterPipelineVulkan::GraphicsState::~GraphicsState()
+{
+    if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
+    if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
+    if (renderPass) vkDestroyRenderPass(device, renderPass, nullptr);
+}
+
+HeliconRasterPipelineVulkan::FramebufferState::~FramebufferState()
+{
+    if (framebuffer) vkDestroyFramebuffer(device, framebuffer, nullptr);
+}
+
+HeliconRasterPipelineVulkan::~HeliconRasterPipelineVulkan()
+{
+    if (uboDescriptorSetLayout)
+        vkDestroyDescriptorSetLayout(getHardwareContext().getMainDevice()->deviceManager.getLogicalDevice(),
+                                     uboDescriptorSetLayout, nullptr);
+}
+
+void HeliconRasterPipelineVulkan::createRenderPass(GraphicsState& state)
+{
+    auto& renderPass = state.renderPass;
+    const auto mainDevice = getHardwareContext().getMainDevice();
+    if (!mainDevice)
+    {
+        throw std::runtime_error("No main device available");
+    }
+
+    // 配置附件描述
+    const bool hasDepth = state.depthFormat != VK_FORMAT_UNDEFINED;
+    std::vector<VkAttachmentDescription> attachments;
+    attachments.reserve(state.colorFormats.size() + hasDepth);
+
+    for (size_t i = 0; i < state.colorFormats.size(); ++i)
+    {
+        VkAttachmentDescription attachment{};
+        attachment.format = state.colorFormats[i];
+        attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        attachment.loadOp = state.pass.loadColor ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+        attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachment.initialLayout = state.finalLayouts[i];
+        attachment.finalLayout = state.finalLayouts[i];
+        attachments.push_back(attachment);
+    }
+
+    // 深度附件
+    if (hasDepth) {
+        VkAttachmentDescription depthAttachment{};
+        depthAttachment.format = state.depthFormat;
+        depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        depthAttachment.loadOp = state.pass.loadDepth ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        depthAttachment.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        attachments.push_back(depthAttachment);
+    }
+
+    // 配置颜色附件引用
+    std::vector<VkAttachmentReference> colorReferences;
+    colorReferences.reserve(state.colorFormats.size());
+    for (uint32_t i = 0; i < state.colorFormats.size(); ++i)
+    {
+        colorReferences.push_back({i, state.finalLayouts[i]});
+    }
+
+    // 配置深度附件引用
+    VkAttachmentReference depthAttachmentRef{};
+    depthAttachmentRef.attachment = static_cast<uint32_t>(colorReferences.size());
+    depthAttachmentRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    // 配置子通道
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = static_cast<uint32_t>(colorReferences.size());
+    subpass.pColorAttachments = colorReferences.data();
+    subpass.pDepthStencilAttachment = hasDepth ? &depthAttachmentRef : nullptr;
+
+    // 配置子通道依赖
+    VkSubpassDependency dependency{};
+    dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependency.dstSubpass = 0;
+    dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    if (hasDepth) {
+        dependency.srcStageMask |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dependency.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+    dependency.dstStageMask = dependency.srcStageMask;
+
+    // 配置多视图
+    const uint32_t viewMask = UINT32_MAX >> (32 - multiviewCount);
+    VkRenderPassMultiviewCreateInfo multiviewCreateInfo{};
+    multiviewCreateInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO;
+    multiviewCreateInfo.subpassCount = 1;
+    multiviewCreateInfo.pViewMasks = &viewMask;
+    multiviewCreateInfo.correlationMaskCount = 0;
+
+    // 创建渲染通道
+    VkRenderPassCreateInfo renderPassInfo{};
+    renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    renderPassInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
+    renderPassInfo.pAttachments = attachments.data();
+    renderPassInfo.subpassCount = 1;
+    renderPassInfo.pSubpasses = &subpass;
+    renderPassInfo.dependencyCount = 1;
+    renderPassInfo.pDependencies = &dependency;
+    renderPassInfo.pNext = multiviewCount > 1 ? &multiviewCreateInfo : nullptr;
+
+    coronaHardwareCheck(vkCreateRenderPass(mainDevice->deviceManager.getLogicalDevice(), &renderPassInfo, nullptr, &renderPass));
+}
+
+void HeliconRasterPipelineVulkan::createGraphicsPipeline(GraphicsState& state)
+{
+    auto& graphicsPipeline = state.pipeline;
+    auto& pipelineLayout = state.layout;
+    const auto renderPass = state.renderPass;
+    const auto mainDevice = getHardwareContext().getMainDevice();
+    if (!mainDevice)
+    {
+        throw std::runtime_error("No main device available");
+    }
+
+    const VkDevice device = mainDevice->deviceManager.getLogicalDevice();
+
+    {
+        const auto& features = mainDevice->deviceManager.getFeaturesUtils().featuresChain;
+        if (!features.vulkan11().shaderDrawParameters || !features.vulkan12().bufferDeviceAddress)
+            throw std::runtime_error("Legacy raster requires bufferDeviceAddress and shaderDrawParameters");
+        if (std::ranges::find(vertexCode.shaderResources.bindInfoPool, Module::ShaderResources::stageInputs,
+                              &Module::ShaderResources::ShaderBindInfo::bindType) != vertexCode.shaderResources.bindInfoPool.end())
+            throw std::invalid_argument("Legacy vertex shaders must use BDA vertex pulling");
+        for (const auto* stage : {&vertexCode, &fragShaderCode}) {
+            if (stage->shaderResources.pushConstantSize > sizeof(Root))
+                throw std::invalid_argument("Raster shader push constants exceed the indirect draw root size");
+        }
+    }
+
+    VkPipelineVertexInputStateCreateInfo vertexInputInfo{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+
+    // 配置输入装配
+    VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
+    inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    switch (rasterState.topology) {
+    case Raster::Topology::TriangleList: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
+    case Raster::Topology::TriangleStrip: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
+    case Raster::Topology::LineList: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
+    case Raster::Topology::LineStrip: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
+    case Raster::Topology::PointList: inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
+    }
+    inputAssembly.primitiveRestartEnable = VK_FALSE;
+
+    // 配置视口状态
+    VkPipelineViewportStateCreateInfo viewportState{};
+    viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewportState.viewportCount = 1;
+    viewportState.scissorCount = 1;
+
+    // 配置光栅化
+    VkPipelineRasterizationStateCreateInfo rasterInfo{};
+    rasterInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rasterInfo.depthClampEnable = VK_FALSE;
+    rasterInfo.rasterizerDiscardEnable = VK_FALSE;
+    rasterInfo.polygonMode = VK_POLYGON_MODE_FILL;
+    rasterInfo.lineWidth = 1.0f;
+    rasterInfo.cullMode = VK_CULL_MODE_NONE;
+    rasterInfo.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rasterInfo.depthBiasEnable = VK_FALSE;
+
+    // 配置多重采样
+    VkPipelineMultisampleStateCreateInfo multisampling{};
+    multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisampling.sampleShadingEnable = VK_FALSE;
+    multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    // 配置深度模板
+    VkPipelineDepthStencilStateCreateInfo depthStencil{};
+    depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depthStencil.depthTestEnable = rasterState.depthTest;
+    depthStencil.depthWriteEnable = rasterState.depthWrite ? VK_TRUE : VK_FALSE;
+    switch (rasterState.compare) {
+    case Raster::Compare::Less: depthStencil.depthCompareOp = VK_COMPARE_OP_LESS; break;
+    case Raster::Compare::LessEqual: depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL; break;
+    case Raster::Compare::Equal: depthStencil.depthCompareOp = VK_COMPARE_OP_EQUAL; break;
+    case Raster::Compare::Always: depthStencil.depthCompareOp = VK_COMPARE_OP_ALWAYS; break;
+    case Raster::Compare::Greater: depthStencil.depthCompareOp = VK_COMPARE_OP_GREATER; break;
+    case Raster::Compare::GreaterEqual: depthStencil.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL; break;
+    case Raster::Compare::NotEqual: depthStencil.depthCompareOp = VK_COMPARE_OP_NOT_EQUAL; break;
+    case Raster::Compare::Never: depthStencil.depthCompareOp = VK_COMPARE_OP_NEVER; break;
+    }
+    depthStencil.depthBoundsTestEnable = VK_FALSE;
+    depthStencil.stencilTestEnable = VK_FALSE;
+
+    // 配置颜色混合
+    VkPipelineColorBlendAttachmentState colorBlendAttachment{};
+    colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    colorBlendAttachment.blendEnable = rasterState.blend != Raster::Blend::Opaque;
+    colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    colorBlendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+    colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+
+    if (rasterState.blend == Raster::Blend::Additive) {
+        colorBlendAttachment.srcColorBlendFactor = colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    }
+
+    std::vector<VkPipelineColorBlendAttachmentState> colorBlendAttachments(state.colorFormats.size(), colorBlendAttachment);
+
+    VkPipelineColorBlendStateCreateInfo colorBlending{};
+    colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    colorBlending.logicOpEnable = VK_FALSE;
+    colorBlending.logicOp = VK_LOGIC_OP_COPY;
+    colorBlending.attachmentCount = static_cast<uint32_t>(colorBlendAttachments.size());
+    colorBlending.pAttachments = colorBlendAttachments.data();
+
+    // 配置动态状态
+    std::vector<VkDynamicState> dynamicStates =
+        {
+            VK_DYNAMIC_STATE_VIEWPORT,
+            VK_DYNAMIC_STATE_SCISSOR};
+
+    VkPipelineDynamicStateCreateInfo dynamicState{};
+    dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamicState.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
+    dynamicState.pDynamicStates = dynamicStates.data();
+
+    // 配置推送常量
+    VkPushConstantRange pushConstantRange{};
+    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pushConstantRange.offset = 0;
+    pushConstantRange.size = sizeof(Root);
+
+    // 获取描述符集布局
+    // 创建 per-pipeline UBO 描述符（如果有 UBO）
+    if (uboSize > 0)
+    {
+        if (!uboDescriptorSetLayout)
+            uboDescriptorSetLayout = createUniformSnapshotLayout(device);
+    }
+
+    std::vector<VkDescriptorSetLayout> setLayouts;
+    setLayouts.reserve(RuntimeShaderLayout::tableCount + 1);
+    for (size_t i = 0; i < RuntimeShaderLayout::tableCount; ++i)
+    {
+        setLayouts.push_back(mainDevice->resourceManager.bindlessDescriptors[i].descriptorSetLayout);
+    }
+    if (uboSize > 0)
+    {
+        setLayouts.push_back(uboDescriptorSetLayout);
+    }
+
+    // 创建管线布局
+    VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
+    pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipelineLayoutInfo.setLayoutCount = static_cast<uint32_t>(setLayouts.size());
+    pipelineLayoutInfo.pSetLayouts = setLayouts.data();
+    pipelineLayoutInfo.pushConstantRangeCount = pushConstantRange.size ? 1 : 0;
+    pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
+
+    coronaHardwareCheck(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout));
+
+    // 创建图形管线
+    VkGraphicsPipelineCreateInfo pipelineInfo{};
+    pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pipelineInfo.pVertexInputState = &vertexInputInfo;
+    pipelineInfo.pInputAssemblyState = &inputAssembly;
+    pipelineInfo.pViewportState = &viewportState;
+    pipelineInfo.pRasterizationState = &rasterInfo;
+    pipelineInfo.pMultisampleState = &multisampling;
+    pipelineInfo.pDepthStencilState = state.depthFormat != VK_FORMAT_UNDEFINED ? &depthStencil : nullptr;
+    pipelineInfo.pColorBlendState = &colorBlending;
+    pipelineInfo.pDynamicState = &dynamicState;
+    pipelineInfo.layout = pipelineLayout;
+    pipelineInfo.renderPass = renderPass;
+    pipelineInfo.subpass = 0;
+    pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
+
+    struct ShaderStages {
+        VkDevice device;
+        std::array<VkPipelineShaderStageCreateInfo, 3> infos{};
+        uint32_t count{};
+        ~ShaderStages() {
+            for (uint32_t i = 0; i < count; ++i)
+                vkDestroyShaderModule(device, infos[i].module, nullptr);
+        }
+    } stages{device};
+    const auto addStage = [&](const Module& module, VkShaderStageFlagBits stage) {
+        VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        info.stage = stage;
+        info.pName = "main";
+        info.module = mainDevice->resourceManager.createShaderModule(std::get<std::vector<uint32_t>>(module.shaderCode));
+        stages.infos[stages.count++] = info;
+    };
+    addStage(vertexCode, VK_SHADER_STAGE_VERTEX_BIT);
+    addStage(fragShaderCode, VK_SHADER_STAGE_FRAGMENT_BIT);
+    pipelineInfo.stageCount = stages.count;
+    pipelineInfo.pStages = stages.infos.data();
+    coronaHardwareCheck(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &graphicsPipeline));
+}
+
+HardwareExecutor::Command::Impl::PulledDraw::PulledDraw(std::shared_ptr<HeliconRasterPipelineVulkan> backend, const HardwareImage& depth,
+                                            std::optional<ktm::uvec2> extent, std::optional<Raster::Pass> requestedPass,
+                                            const HardwareImage* color)
+    : pipeline(std::move(backend)), pass(requestedPass.value_or(Raster::Pass{})),
+      startsPass(requestedPass.has_value()), depthImage(depth),
+      renderTargets(color ? std::vector<HardwareImage>{*color} : pipeline->renderTargets)
+{
+    if (!extent) {
+        const auto first = std::find_if(renderTargets.begin(), renderTargets.end(), [](const HardwareImage& image) { return bool(image); });
+        const HardwareImage& target = first != renderTargets.end() ? *first : depthImage;
+        if (!target)
+            throw std::invalid_argument("An inferred raster extent requires a bound color or depth image");
+        extent = ResourceManager::get(target)->imageSize;
+    }
+    imageSize = *extent;
+    if (!imageSize.x || !imageSize.y) throw std::invalid_argument("Raster draw requires a nonzero extent");
+    clearValues.reserve(renderTargets.size() + static_cast<bool>(depthImage));
+    for (const auto& target : renderTargets)
+        clearValues.push_back(target ? ResourceManager::get(target)->clearValue : VkClearValue{});
+    if (depthImage) {
+        const auto& image = *ResourceManager::get(depthImage);
+        if (!(image.imageUsage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+            (image.imageFormat != VK_FORMAT_D16_UNORM && image.imageFormat != VK_FORMAT_D32_SFLOAT))
+            throw std::invalid_argument("Raster depth attachment requires a depth image with a depth format");
+        if (!coversRenderArea(image, imageSize, pipeline->multiviewCount))
+            throw std::invalid_argument("Raster depth attachment is smaller than the invocation extent or view count");
+        clearValues.push_back(image.clearValue);
+    } else {
+        pass.loadDepth = false;
+    }
+}
+
+bool HardwareExecutor::Command::Impl::PulledDraw::canMerge(const PulledDraw& next) const
+{
+    if (!bindings || !next.bindings || pipeline != next.pipeline ||
+        uniformBytes != next.uniformBytes || pushConstants != next.pushConstants)
+        return false;
+    if (bindings != next.bindings && !std::ranges::equal(bindings->values, next.bindings->values,
+        [](const PipelineBinding& a, const PipelineBinding& b) {
+            return a.offset == b.offset && a.size == b.size && a.uniform == b.uniform &&
+                   a.fixedSlot == b.fixedSlot && a.table == b.table && a.stages == b.stages &&
+                   a.access == b.access && sameResource(a.resource, b.resource);
+        })) return false;
+
+    return std::ranges::none_of(bindings->values, [](const PipelineBinding& binding) {
+        return (binding.access & VK_ACCESS_2_SHADER_WRITE_BIT) != 0;
+    });
+}
+
+bool HardwareExecutor::Command::Impl::PulledDraw::sameAttachments(const PulledDraw& next) const
+{
+    return imageSize == next.imageSize && pipeline->multiviewCount == next.pipeline->multiviewCount &&
+           sameAttachment(depthImage, next.depthImage) &&
+           std::ranges::equal(renderTargets, next.renderTargets, sameAttachment);
+}
+
+void HardwareExecutor::Command::Impl::PulledDraw::prepareFramebuffer()
+{
+    if (framebuffer) return;
+    auto& lastFramebuffer = pipeline->lastFramebuffer;
+    if (lastFramebuffer && lastFramebuffer->graphics->pass == pass &&
+        lastFramebuffer->size.x == imageSize.x && lastFramebuffer->size.y == imageSize.y &&
+        sameAttachment(lastFramebuffer->depth, depthImage) &&
+        std::equal(lastFramebuffer->targets.begin(), lastFramebuffer->targets.end(),
+                   renderTargets.begin(), renderTargets.end(), sameAttachment)) {
+        framebuffer = lastFramebuffer;
+        return;
+    }
+    auto* depth = ResourceManager::get(depthImage);
+    std::vector<VkFormat> formats;
+    std::vector<VkImageLayout> finalLayouts;
+    std::vector<VkImageView> views;
+    const auto attachmentView = [](auto* image) {
+        if (image->mipLevels == 1 && !image->cube) return image->imageView;
+        return image->resourceManager->createImageView(*image, UINT32_MAX, 0);
+    };
+    for (const auto& target : renderTargets)
+    {
+        if (!target) throw std::runtime_error("Raster invocation has an unbound color attachment");
+        auto* image = ResourceManager::get(target);
+        if (!coversRenderArea(*image, imageSize, pipeline->multiviewCount))
+            throw std::runtime_error("Raster attachment is smaller than the invocation extent or view count");
+        formats.push_back(image->imageFormat);
+        finalLayouts.push_back(colorAttachmentLayout(*image));
+        views.push_back(attachmentView(image));
+    }
+    const auto depthFormat = depth ? depth->imageFormat : VK_FORMAT_UNDEFINED;
+    if (depth) views.push_back(attachmentView(depth));
+    std::shared_ptr<HeliconRasterPipelineVulkan::GraphicsState> graphics;
+    for (const auto& cached : pipeline->graphicsStates)
+        if (cached->colorFormats == formats && cached->finalLayouts == finalLayouts &&
+            cached->depthFormat == depthFormat && cached->pass == pass)
+        { graphics = cached; break; }
+    const auto device = getHardwareContext().getMainDevice()->deviceManager.getLogicalDevice();
+    if (!graphics)
+    {
+        graphics = std::make_shared<HeliconRasterPipelineVulkan::GraphicsState>();
+        graphics->device = device;
+        graphics->colorFormats = std::move(formats);
+        graphics->finalLayouts = std::move(finalLayouts);
+        graphics->depthFormat = depthFormat;
+        graphics->pass = pass;
+        pipeline->createRenderPass(*graphics);
+        pipeline->createGraphicsPipeline(*graphics);
+        pipeline->graphicsStates.push_back(graphics);
+    }
+    auto next = std::make_shared<HeliconRasterPipelineVulkan::FramebufferState>();
+    next->device = device;
+    next->graphics = graphics;
+    next->targets = renderTargets;
+    next->depth = depthImage;
+    next->size = imageSize;
+    VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    info.renderPass = graphics->renderPass;
+    info.attachmentCount = static_cast<uint32_t>(views.size());
+    info.pAttachments = views.data();
+    info.width = imageSize.x;
+    info.height = imageSize.y;
+    info.layers = 1;
+    coronaHardwareCheck(vkCreateFramebuffer(device, &info, nullptr, &next->framebuffer));
+    framebuffer = lastFramebuffer = std::move(next);
+}
+
+void HeliconRasterPipelineVulkan::setPushConstantDirect(uint64_t byteOffset, const void *data, size_t size, int32_t bindType)
+{
+    bindings.writeValue(pushConstants, {tempUBO.get(), uboSize},
+                        bindType, byteOffset, data, size);
+}
+
+void HeliconRasterPipelineVulkan::setResourceDirect(uint64_t byteOffset, uint32_t typeSize, PipelineBinding value,
+                                            int32_t bindType, uint32_t slot)
+{
+    bindings.writeResource(pushConstants, {tempUBO.get(), uboSize}, bindType, byteOffset, typeSize, std::move(value),
+                           shaderStages, slot);
+}
+
+void HeliconRasterPipelineVulkan::setRenderTarget(uint32_t location, const HardwareImage& image)
+{
+    renderTargets.at(location) = image;
+}
+
+auto HardwareExecutor::Command::Impl::PulledDraw::captureGroup(const HardwareBuffer& packets, uint32_t count,
+    std::optional<Raster::ScissorRect> scissor, std::span<const EmbeddedShader::AutoBindEntry> entries) -> IndirectGroup*
+{
+    if (!count) return nullptr;
+    const auto stride = sizeof(Raster::IndirectPacket);
+    if (!packets || packets.getElementSize() != stride || count > packets.getElementCount() ||
+        !(ResourceManager::get(packets)->bufferUsage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT))
+        throw std::invalid_argument("Invalid indirect packet buffer or draw count");
+    VkRect2D clip{{0, 0}, {imageSize.x, imageSize.y}};
+    if (scissor) {
+        const auto x = std::max(0, scissor->x);
+        const auto y = std::max(0, scissor->y);
+        const auto right = std::min<int64_t>(imageSize.x, int64_t(scissor->x) + scissor->width);
+        const auto bottom = std::min<int64_t>(imageSize.y, int64_t(scissor->y) + scissor->height);
+        if (right <= x || bottom <= y) return nullptr;
+        clip = {{x, y}, {uint32_t(right - x), uint32_t(bottom - y)}};
+    }
+    for (const auto& entry : entries)
+        if (entry.bindType != EmbeddedShader::ShaderCodeModule::ShaderResources::stageOutputs)
+            pipeline->bindings.bindAuto({}, {pipeline->tempUBO.get(), pipeline->uboSize}, entry);
+    uniformBytes = copyParameterBytes(pipeline->tempUBO.get(), pipeline->uboSize);
+    pushConstants = pipeline->pushConstants;
+    bindings = pipeline->bindings.snapshot();
+    drawCount = count;
+    auto& group = groups.emplace_back();
+    group.packets = packets;
+    group.scissor = clip;
+    group.count = count;
+    return &group;
+}
+
+void HardwareExecutor::Command::Impl::PulledDraw::appendIndirect(const HardwareBuffer& vertices, const HardwareBuffer& indices,
+    const HardwareBuffer& packets, uint32_t count, const HardwareBuffer& parameters,
+    std::optional<Raster::ScissorRect> scissor, std::span<const EmbeddedShader::AutoBindEntry> entries)
+{
+    if (!count) return;
+    if (!vertices || !indices || vertices.getElementSize() % 4 ||
+        (indices.getElementSize() != 2 && indices.getElementSize() != 4))
+        throw std::invalid_argument("Invalid GPU raster geometry");
+    auto* group = captureGroup(packets, count, scissor, entries);
+    if (!group) return;
+    group->vertices = vertices;
+    group->indices = indices;
+    group->parameters = parameters;
+    auto& pool = pipeline->uploadPool;
+    {
+        std::lock_guard lock(pipeline->uploadMutex);
+        auto free = std::find_if(pool.begin(), pool.end(), [](const auto& buffer) { return buffer.use_count() == 1; });
+        if (free == pool.end()) {
+            group->geometryUpload = pool.emplace_back(std::make_shared<HardwareBuffer>(HardwareBuffer::parameterUpload(sizeof(GeometryEntry))));
+        } else {
+            group->geometryUpload = *free;
+        }
+    }
+
+    const GeometryEntry geometry{ResourceManager::addressOf(vertices), ResourceManager::addressOf(indices), uint32_t(vertices.getElementSize() / 4),
+                                 uint32_t(indices.getElementSize()), uint32_t(vertices.getElementCount())};
+    if (!group->geometryUpload->copyFromData(&geometry, sizeof(geometry)))
+        throw std::runtime_error("Raster geometry upload requires host-visible memory");
+    const auto geometryAddress = ResourceManager::addressOf(*group->geometryUpload);
+    // Use the reserved zero word as a valid base for shaders with no per-draw parameters.
+    const auto parameterAddress = parameters ? ResourceManager::addressOf(parameters) : geometryAddress + offsetof(GeometryEntry, reserved);
+    group->root = {ResourceManager::addressOf(packets), geometryAddress, parameterAddress, 0, 0};
+}
+
+void HardwareExecutor::Command::Impl::PulledDraw::resolveResourceUses(ResourceAccessList& result)
+{
+    constexpr auto shaderStages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    if (bindings) bindings->resolveResourceUses(result);
+    for (const auto& group : groups) {
+        result.buffer(*ResourceManager::get(group.packets), VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | shaderStages,
+                      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        result.buffer(*ResourceManager::get(*group.geometryUpload), shaderStages, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        if (group.parameters)
+            result.buffer(*ResourceManager::get(group.parameters), shaderStages, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        for (const auto* buffer : {&group.vertices, &group.indices})
+            result.buffer(*ResourceManager::get(*buffer), shaderStages, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    }
+    for (const auto& target : renderTargets)
+        if (target)
+        {
+            auto* image = ResourceManager::get(target);
+            auto range = imageViewRange(*image);
+            range.levelCount = 1;
+            range.layerCount = pipeline->multiviewCount;
+            result.image(*image, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                         colorAttachmentLayout(*image), range);
+        }
+    if (depthImage)
+    {
+        auto* image = ResourceManager::get(depthImage);
+        auto range = imageViewRange(*image);
+        range.levelCount = 1;
+        range.layerCount = pipeline->multiviewCount;
+        result.image(*image, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, range);
+    }
+}
+
+void HardwareExecutor::Command::Impl::PulledDraw::commitCommand(HardwareExecutorVulkan& hardwareExecutor)
+{
+    prepareFramebuffer();
+    const auto& graphics = *framebuffer->graphics;
+    const auto pipelineLayout = graphics.layout;
+    const auto commandBuffer = hardwareExecutor.currentRecordQueue->commandBuffer;
+    if (bindings) {
+        bindings->prepareDescriptors();
+        bindings->writeParameters(pushConstants, uniformBytes);
+        if (!uniform) uniform = pipeline->uniformPool.acquire(uniformBytes, pipeline->uboDescriptorSetLayout);
+    }
+    VkRenderPassBeginInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    info.renderPass = graphics.renderPass;
+    info.framebuffer = framebuffer->framebuffer;
+    info.renderArea.extent = {imageSize.x, imageSize.y};
+    info.clearValueCount = static_cast<uint32_t>(clearValues.size());
+    info.pClearValues = clearValues.data();
+    vkCmdBeginRenderPass(commandBuffer, &info, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport viewport{0, 0, static_cast<float>(imageSize.x), static_cast<float>(imageSize.y), 0, 1};
+    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.pipeline);
+    bindShaderTables(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, bindings.get(),
+                     uniform ? uniform->set : VK_NULL_HANDLE);
+    const uint32_t limit = maxDrawIndirectCount();
+    for (const auto& group : groups) {
+        vkCmdSetScissor(commandBuffer, 0, 1, &group.scissor);
+        const VkBuffer commands = ResourceManager::get(group.packets)->bufferHandle;
+        auto root = group.root;
+        for (uint32_t first = 0; first < group.count;) {
+            const auto count = std::min(group.count - first, limit);
+            root.groupBase = first;
+            vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(root), &root);
+            vkCmdDrawIndirect(commandBuffer, commands, VkDeviceSize(first) * sizeof(Raster::IndirectPacket),
+                              count, sizeof(Raster::IndirectPacket));
+            first += count;
+        }
+    }
+
+    vkCmdEndRenderPass(commandBuffer);
+    for (size_t i = 0; i < renderTargets.size(); ++i)
+    {
+        auto* image = ResourceManager::get(renderTargets[i]);
+        auto range = imageViewRange(*image);
+        range.levelCount = 1;
+        range.layerCount = pipeline->multiviewCount;
+        setImageSubresourceLayout(*image, range, graphics.finalLayouts[i]);
+    }
+}
+
+std::shared_ptr<HeliconRasterPipelineVulkan> HeliconRasterPipelineVulkan::variant(
+    const EmbeddedShader::RasterPipelineObject& shaders, const ConditionInfo& vertexConditions,
+    const ConditionInfo& fragmentConditions) const
+{
+    auto next = std::make_shared<HeliconRasterPipelineVulkan>(shaders, vertexConditions, fragmentConditions, rasterState, multiviewCount);
+    if (next->renderTargets.size() == renderTargets.size()) next->renderTargets = renderTargets;
+    return next;
+}
+
+template<class VS, class FS>
+struct HeliconRasterPipeline<VS, FS>::Impl
+{
+    std::shared_ptr<HeliconRasterPipelineVulkan> backend;
+    std::unique_ptr<EmbeddedShader::RasterPipelineObject> variants;
+    EmbeddedShader::ShaderCodeCompiler::ConditionInfo vertexConditions, fragmentConditions;
+    std::vector<EmbeddedShader::AutoBindEntry> autoBindEntries;
+
+    static Impl& checked(const std::unique_ptr<Impl>& impl)
+    {
+        if (!impl || !impl->backend) throw std::logic_error("Empty raster pipeline handle");
+        return *impl;
+    }
+
+    void refreshShaderVariant();
+};
+
+template<class VS, class FS>
+HeliconRasterPipeline<VS, FS>::HeliconRasterPipeline() = default;
+
+template<class VS, class FS>
+HeliconRasterPipeline<VS, FS>::HeliconRasterPipeline(EmbeddedShader::VertexEntry vertex, EmbeddedShader::FragmentEntry fragment,
+                                       State state, EmbeddedShader::CompilerOption options, uint32_t views,
+                                       std::source_location location)
+    : impl_(std::make_unique<Impl>())
+{
+    if (vertex.module || fragment.module) {
+        if (!vertex.module || !fragment.module)
+            throw std::invalid_argument("Raster pipeline requires two EDSL stages or two precompiled stages");
+        impl_->backend = std::make_shared<HeliconRasterPipelineVulkan>(*vertex.module, *fragment.module, state, views);
+        return;
+    }
+
+    auto shaders = EmbeddedShader::RasterPipelineObject::compile(
+        std::move(vertex), std::move(fragment), std::move(options), location);
+    impl_->vertexConditions = shaders.vertex->getCurrentConditionInfo();
+    impl_->fragmentConditions = shaders.fragment->getCurrentConditionInfo();
+    impl_->backend = std::make_shared<HeliconRasterPipelineVulkan>(shaders, impl_->vertexConditions, impl_->fragmentConditions, state, views);
+    impl_->autoBindEntries = std::move(shaders.autoBindEntries);
+    if (!impl_->vertexConditions.empty() || !impl_->fragmentConditions.empty())
+        impl_->variants = std::make_unique<EmbeddedShader::RasterPipelineObject>(std::move(shaders));
+}
+
+template<class VS, class FS>
+HeliconRasterPipeline<VS, FS>::~HeliconRasterPipeline() = default;
+
+template<class VS, class FS>
+HeliconRasterPipeline<VS, FS>::HeliconRasterPipeline(HeliconRasterPipeline&&) noexcept = default;
+
+template<class VS, class FS>
+HeliconRasterPipeline<VS, FS>& HeliconRasterPipeline<VS, FS>::operator=(HeliconRasterPipeline&&) noexcept = default;
+
+template<class VS, class FS>
+HardwareExecutor::Command HeliconRasterPipeline<VS, FS>::operator()(
+    const HardwareBuffer& vertices, const HardwareBuffer& indices, const HardwareBuffer& packets, uint32_t count,
+    const HardwareBuffer& parameters, const HardwareImage& depth, std::optional<ScissorRect> scissor,
+    std::optional<Pass> pass, std::optional<ktm::uvec2> extent)
+{
+    if (!count && !pass) return HardwareExecutor::Command(nullptr);
+    auto& pipeline = Impl::checked(impl_);
+    if (pipeline.variants) pipeline.refreshShaderVariant();
+    auto& backend = *pipeline.backend;
+    for (const auto& entry : pipeline.autoBindEntries) {
+        if (entry.bindType == EmbeddedShader::ShaderCodeModule::ShaderResources::stageOutputs && entry.boundResourceRef) {
+            auto* image = static_cast<HardwareImage*>(*entry.boundResourceRef);
+            backend.setRenderTarget(entry.location, image ? *image : HardwareImage{});
+        }
+    }
+    auto draw = std::make_shared<HardwareExecutor::Command::Impl::PulledDraw>(pipeline.backend, depth, extent, pass);
+    draw->appendIndirect(vertices, indices, packets, count, parameters, scissor, pipeline.autoBindEntries);
+    if (!draw->drawCount && !pass) return HardwareExecutor::Command(nullptr);
+    return HardwareExecutor::Command(std::move(draw));
+}
+
+template<class VS, class FS>
+void HeliconRasterPipeline<VS, FS>::Impl::refreshShaderVariant()
+{
+    auto vertex = variants->vertex->getCurrentConditionInfo();
+    auto fragment = variants->fragment->getCurrentConditionInfo();
+    if (vertex == vertexConditions && fragment == fragmentConditions) return;
+    auto next = backend->variant(*variants, vertex, fragment);
+    variants->updateAutoBind(vertex, fragment);
+    autoBindEntries = std::move(variants->autoBindEntries);
+    backend = std::move(next);
+    vertexConditions = std::move(vertex);
+    fragmentConditions = std::move(fragment);
+}
+
+template struct HeliconRasterPipeline<void, void>;
+template struct EmbeddedShader::BoundField<HeliconRasterPipeline<>>;

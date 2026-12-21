@@ -73,6 +73,17 @@ if(HORIZON_BUILD_OCARINA)
     install(FILES "${HORIZON_THIRD_PARTY_DIR}/xxhash/xxhash.h"
         DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
 endif()
+if(HORIZON_BUILD_TOOLS)
+    list(APPEND _horizon_vendor_libraries SPIRV-Tools-static SPIRV-Tools-opt SPIRV-Tools-link)
+    foreach(_dir IN ITEMS pfr/include/boost spirv-tools/include/spirv-tools spirv-headers/include/spirv)
+        install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/${_dir}" DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
+    endforeach()
+    install(TARGETS Helicon EXPORT HorizonTargets ARCHIVE DESTINATION "${HORIZON_PACKAGE_LIB_DIR}")
+    install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/Helicon/" DESTINATION "${HORIZON_PACKAGE_INCLUDE_DIR}/horizon"
+        FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
+    install(TARGETS ShaderCompileScripts RUNTIME DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
+    install(FILES "${CMAKE_CURRENT_LIST_DIR}/HeliconShaderCompile.cmake" DESTINATION "${HORIZON_PACKAGE_CMAKE_DIR}")
+endif()
 foreach(_target IN LISTS _horizon_vendor_libraries)
     if(NOT TARGET ${_target})
         message(FATAL_ERROR "[Horizon] Required bundled dependency target is missing: ${_target}")
@@ -195,6 +206,9 @@ foreach(_hotfix_helper IN ITEMS horizon-hotfix-build-cmake
         list(APPEND _horizon_package_artifacts ${_hotfix_helper})
     endif()
 endforeach()
+if(HORIZON_BUILD_TOOLS)
+    list(APPEND _horizon_package_artifacts ShaderCompileScripts)
+endif()
 add_custom_target(HorizonPackageArtifacts DEPENDS ${_horizon_package_artifacts})
 
 configure_package_config_file(
