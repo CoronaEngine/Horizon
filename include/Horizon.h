@@ -352,6 +352,7 @@ public:
         bool shaderDrawParameters{}; // Required by vertex kernels that read draw_id().
         uint64_t deviceLocalMemoryBytes{}; // Sum of device-local heaps, including shared memory on UMA.
         std::array<uint32_t, RuntimeShaderLayout::tableCount> bindlessCapacity{}; // Indexed by the set constants.
+        uint32_t maxColorAttachments{}; // Effective limit for simultaneous fragment color outputs.
 
         // Same validation as RayTracePipeline::dispatch. A zero axis skips the dispatch.
         void validateRayDispatch(ktm::uvec3 dimensions) const;
@@ -421,7 +422,7 @@ public:
         uint32_t width{}, height{};
     };
 
-    // Runtime stages use ordinary vertex inputs, one color output and optional depth.
+    // Runtime stages use ordinary vertex inputs, ordered color outputs and optional depth.
     enum class VertexFormat { Float, Float2, Float3, Float4, UInt, UInt2, UInt3, UInt4 };
     struct VertexAttribute {
         uint32_t location{}, offset{};
@@ -435,9 +436,14 @@ public:
         // A vertex stage using DrawIndex reads a backend-supplied batch base
         // immediately after the caller's pushBytes.
         bool usesDrawIndex{};
+        uint32_t colorTargetCount{1};
     };
     explicit RasterPipeline(RuntimeShader shader, State state = {});
 
+    struct ColorAttachment {
+        HardwareImage image;
+        std::array<float, 4> clearColor{0.f, 0.f, 0.f, 1.f};
+    };
     struct DrawInfo {
         HardwareImage color, depth;
         HardwareBuffer vertices, indices;
@@ -448,6 +454,8 @@ public:
         uint32_t firstIndex{};
         int32_t vertexOffset{};
         std::optional<ScissorRect> scissor;
+        // Bind target(i) to colors[i]. When empty, use color and clearColor for target(0).
+        std::vector<ColorAttachment> colors;
     };
     [[nodiscard]] HardwareExecutor::Command drawIndexed(
         const DrawInfo& info, std::span<const std::byte> push = {},

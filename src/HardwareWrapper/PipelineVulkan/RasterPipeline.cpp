@@ -28,9 +28,19 @@ VkImageLayout colorAttachmentLayout(const ResourceManager::ImageHardwareWrap& im
         ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 }
 
-bool coversRenderArea(const ResourceManager::ImageHardwareWrap& image, ktm::uvec2 extent, uint32_t views)
+// Ocarina's indexed target() outputs are float4. A single return-valued
+// fragment kernel may also use an integer output.
+bool integerColor(HardwareImage::Format format)
 {
-    return !image.depth && image.imageSize.x >= extent.x && image.imageSize.y >= extent.y && image.arrayLayers >= views;
+    using enum HardwareImage::Format;
+    switch (format) {
+    case R8_UINT: case RG8_UINT: case RGBA8_UINT: case RGBA8_SINT:
+    case R16_UINT: case RG16_UINT: case RGBA16_UINT: case RGBA16_SINT:
+    case R32_UINT: case RG32_UINT: case RGBA32_UINT: case RGBA32_SINT:
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool sameAttachment(const HardwareImage& a, const HardwareImage& b)
@@ -39,10 +49,10 @@ bool sameAttachment(const HardwareImage& a, const HardwareImage& b)
     const auto* right = ResourceManager::get(b);
     if (left == right) return true;
     if (!left || !right) return false;
-    // Framebuffers use only the first mip of each view.
+    // A framebuffer binds the first mip and layer of each supplied view.
     return left->imageHandle == right->imageHandle && left->imageFormat == right->imageFormat &&
            left->aspectMask == right->aspectMask && left->baseMipLevel == right->baseMipLevel &&
-           left->baseArrayLayer == right->baseArrayLayer && left->arrayLayers == right->arrayLayers;
+           left->baseArrayLayer == right->baseArrayLayer;
 }
 
 struct VertexType { VkFormat format; uint32_t bytes; };
@@ -74,6 +84,9 @@ RasterPipelineVulkan::RasterPipelineVulkan(Raster::RuntimeShader shader, Raster:
     checkStage(runtime.fragment, runtime.fragmentEntry);
     const auto& caps = getHardwareContext().getMainDevice()->deviceManager.getFeaturesUtils();
     const auto& limits = caps.supportedProperties.properties.limits;
+    if (!runtime.colorTargetCount || runtime.colorTargetCount >
+        std::min(limits.maxColorAttachments, limits.maxFragmentOutputAttachments))
+        throw std::invalid_argument("Invalid raster color target count for this device");
     if (runtime.usesDrawIndex && !caps.featuresChain.vulkan11().shaderDrawParameters)
         throw std::invalid_argument("draw_id() requires shader draw parameters");
     const auto pushSize = uint64_t(runtime.pushBytes) + (runtime.usesDrawIndex ? sizeof(uint32_t) : 0u);
@@ -177,7 +190,7 @@ void RasterPipelineVulkan::createRenderPass(GraphicsState& state)
     dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
     dependency.dstSubpass = 0;
     dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     if (hasDepth) {
         dependency.srcStageMask |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
         dependency.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -393,31 +406,46 @@ HardwareExecutor::Command::Impl::Draw::Draw(
     std::span<const std::byte> uniforms, std::span<const std::byte> arguments, uint32_t argumentAddressOffset,
     std::span<const ComputePipeline<>::ArgumentPointer> pointers,
     Mode drawMode, const Raster::IndirectDrawInfo* indirect)
-    : pipeline(std::move(backend)), pass{!info.clear, !info.clear}, depthImage(info.depth),
-      renderTargets{info.color}, draw(info), mode(drawMode)
+    : pipeline(std::move(backend)), pass{!info.clear, !info.clear && info.depth}, depthImage(info.depth),
+      draw{.vertices = info.vertices, .indices = info.indices, .indexCount = info.indexCount,
+           .index32 = info.index32, .firstIndex = info.firstIndex, .vertexOffset = info.vertexOffset,
+           .scissor = info.scissor}, mode(drawMode)
 {
     const auto& shader = pipeline->runtime;
-    if (!info.color || !(ResourceManager::get(info.color)->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
-        throw std::invalid_argument("Raster draw requires a color attachment");
-    imageSize = ResourceManager::get(info.color)->imageSize;
+    if (info.color && !info.colors.empty())
+        throw std::invalid_argument("Specify either color or colors for a raster draw");
+    const auto& first = info.colors.empty() ? info.color : info.colors.front().image;
+    if (!first || (info.colors.empty() ? 1u : info.colors.size()) != shader.colorTargetCount)
+        throw std::invalid_argument("Raster color attachments must match the fragment outputs");
+    imageSize = ResourceManager::get(first)->imageSize;
     if (!imageSize.x || !imageSize.y) throw std::invalid_argument("Raster draw requires a nonzero extent");
-    clearValues.reserve(renderTargets.size() + static_cast<bool>(depthImage));
-    for (const auto& target : renderTargets)
-        clearValues.push_back(target ? ResourceManager::get(target)->clearValue : VkClearValue{});
+    renderTargets.reserve(shader.colorTargetCount);
+    clearValues.resize(shader.colorTargetCount + static_cast<bool>(depthImage));
+    const auto appendColor = [&](const HardwareImage& target, const std::array<float, 4>& clear) {
+        const auto* image = ResourceManager::get(target);
+        if (!image || image->depth || !(image->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+            image->imageSize != imageSize)
+            throw std::invalid_argument("Raster color attachments must be 2D color targets with matching extents");
+        if (!info.colors.empty() && integerColor(image->format))
+            throw std::invalid_argument("The float4 target list requires floating-point or normalized color formats");
+        if (pipeline->rasterState.blend != Raster::Blend::Opaque && !image->allocationOwner->supportsColorBlend)
+            throw std::invalid_argument("Raster color attachment does not support blending");
+        if (std::ranges::any_of(renderTargets, [&](const auto& other) { return sameAttachment(other, target); }))
+            throw std::invalid_argument("Raster color attachments must use distinct image subresources");
+        std::ranges::copy(clear, clearValues[renderTargets.size()].color.float32);
+        renderTargets.push_back(target);
+    };
+    if (info.colors.empty()) appendColor(info.color, info.clearColor);
+    for (const auto& color : info.colors) appendColor(color.image, color.clearColor);
     if (depthImage) {
         const auto& image = *ResourceManager::get(depthImage);
-        if (!(image.imageUsage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+        if (image.depth || !(image.imageUsage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
             (image.imageFormat != VK_FORMAT_D16_UNORM && image.imageFormat != VK_FORMAT_D32_SFLOAT))
             throw std::invalid_argument("Raster depth attachment requires a depth image with a depth format");
-        if (!coversRenderArea(image, imageSize, 1))
-            throw std::invalid_argument("Raster depth attachment is smaller than the invocation extent or view count");
-        clearValues.push_back(image.clearValue);
-    } else {
-        pass.loadDepth = false;
+        if (image.imageSize != imageSize || !(info.clearDepth >= 0.f && info.clearDepth <= 1.f))
+            throw std::invalid_argument("Invalid depth extent or clear depth");
+        clearValues.back().depthStencil.depth = info.clearDepth;
     }
-    if (info.depth && (ResourceManager::get(info.depth)->imageSize != imageSize ||
-                       !(info.clearDepth >= 0.f && info.clearDepth <= 1.f)))
-        throw std::invalid_argument("Invalid depth extent or clear depth");
     if (push.size() != shader.pushBytes || uniforms.size() != shader.uniformBytes)
         throw std::invalid_argument("Raster parameter size differs from the runtime shader layout");
     if (indirect) {
@@ -446,8 +474,6 @@ HardwareExecutor::Command::Impl::Draw::Draw(
         !(ResourceManager::get(info.vertices)->bufferUsage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
         info.vertices.getElementCount() * info.vertices.getElementSize() < shader.vertexStride))
         throw std::invalid_argument("Raster draw requires a valid vertex stream");
-    std::ranges::copy(info.clearColor, clearValues.front().color.float32);
-    if (info.depth) clearValues.back().depthStencil.depth = info.clearDepth;
     pushConstants = copyParameterBytes(reinterpret_cast<const uint8_t*>(push.data()), push.size());
     uniformBytes = copyParameterBytes(reinterpret_cast<const uint8_t*>(uniforms.data()), uniforms.size());
     bindings = std::make_shared<BindingSnapshot>();
@@ -472,15 +498,12 @@ void HardwareExecutor::Command::Impl::Draw::prepareFramebuffer()
     std::vector<VkImageLayout> finalLayouts;
     std::vector<VkImageView> views;
     const auto attachmentView = [](auto* image) {
-        if (image->mipLevels == 1 && !image->cube) return image->imageView;
-        return image->resourceManager->createImageView(*image, UINT32_MAX, 0);
+        if (image->mipLevels == 1 && image->arrayLayers == 1) return image->imageView;
+        return image->resourceManager->createImageView(*image, 0, 0);
     };
     for (const auto& target : renderTargets)
     {
-        if (!target) throw std::runtime_error("Raster invocation has an unbound color attachment");
         auto* image = ResourceManager::get(target);
-        if (!coversRenderArea(*image, imageSize, 1))
-            throw std::runtime_error("Raster attachment is smaller than the invocation extent or view count");
         formats.push_back(image->imageFormat);
         finalLayouts.push_back(colorAttachmentLayout(*image));
         views.push_back(attachmentView(image));

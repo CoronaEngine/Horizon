@@ -20,6 +20,7 @@ struct ResourceManager
         VmaAllocation allocation{VK_NULL_HANDLE};
         std::vector<VkImageView> views;
         uint32_t mipLevels{1};
+        bool supportsColorBlend{};
         std::vector<VkImageLayout> layouts;
         ~ImageAllocation();
     };

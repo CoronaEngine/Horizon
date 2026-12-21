@@ -66,6 +66,7 @@ auto ComputePipeline<CS>::capabilities() -> Capabilities
     result.subgroupBallot = (ops & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
     result.drawIndirectFirstInstance = features.core().drawIndirectFirstInstance;
     result.shaderDrawParameters = features.vulkan11().shaderDrawParameters;
+    result.maxColorAttachments = std::min(limits.maxColorAttachments, limits.maxFragmentOutputAttachments);
     result.bufferDeviceAddress = features.supportsBufferAddress();
     result.scalarBlockLayout = features.vulkan12().scalarBlockLayout;
     result.shaderInt64 = features.core().shaderInt64;

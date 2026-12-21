@@ -55,6 +55,17 @@ struct RasterProgram::Stages {
         : vertex(std::move(v)), fragment(std::move(f)),
           uniforms(pipeline_uniform_layout(*vertex, *fragment)),
           layout(vertex_input_layout(*vertex)) {
+        // semantic_output() interns each target by index. A dense set can
+        // therefore be validated without allocating by the highest index.
+        const auto outputs = fragment->semantic_outputs();
+        for (const auto &output : outputs) {
+            if (output.tag() != Variable::Tag::RASTER_TARGET || output.output_index() >= outputs.size())
+                throw std::invalid_argument("Fragment targets must be contiguous starting at target(0)");
+        }
+        // A return-valued fragment has one implicit output at location zero.
+        layout.colorTargetCount = outputs.empty() ? 1u : static_cast<uint32_t>(outputs.size());
+        if (caps.maxColorAttachments && layout.colorTargetCount > caps.maxColorAttachments)
+            throw std::invalid_argument("Fragment color target count exceeds device capabilities");
         auto compiler = detail::shader_compiler(caps);
         layout.pushBytes = uniforms.value_size;
         layout.uniformBytes = uniforms.resource_size;

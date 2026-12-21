@@ -577,6 +577,15 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
     resultImage.allocationOwner->image = resultImage.imageHandle;
     resultImage.allocationOwner->allocation = resultImage.imageAlloc;
     resultImage.allocationOwner->mipLevels = mipLevels;
+    if (imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+        // All views of this allocation share its format and tiling. Check once
+        // so an invalid blend can be rejected before the draw is queued.
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(device->getPhysicalDevice(), imageFormat, &properties);
+        const auto features = tiling == VK_IMAGE_TILING_LINEAR
+            ? properties.linearTilingFeatures : properties.optimalTilingFeatures;
+        resultImage.allocationOwner->supportsColorBlend = (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+    }
     resultImage.allocationOwner->layouts.assign(size_t(mipLevels) * arrayLayers, VK_IMAGE_LAYOUT_UNDEFINED);
 
     // 创建图像视图
