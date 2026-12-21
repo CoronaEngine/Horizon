@@ -510,6 +510,7 @@ void DisplayManager::createSwapChain()
     coronaHardwareCheck(result);
     if (swapChain) vkDestroySwapchainKHR(displayDevice->deviceManager.getLogicalDevice(), swapChain, nullptr);
     swapChain = replacement;
+    framePresented = false;
     if (!presentProfile) {
         if (auto output = presentProfileOutput())
             presentProfile = std::make_unique<PresentProfile>(std::move(output));
@@ -644,6 +645,7 @@ VkFormat DisplayManager::prepareSurface(void* surface)
 
 void DisplayManager::displayFrame(void *surface, const HardwareImage& source, HardwareExecutorVulkan& producer)
 {
+    framePresented = false;
     try
     {
 #ifdef _WIN32
@@ -797,6 +799,9 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
         }
         if (presentProfile && presentEntry != 0)
             presentProfile->record(displaySurface, presentEntry, presentResult, displaySize);
+        // SUBOPTIMAL still presented this frame. The replacement swapchain
+        // will require its own first frame when prepareSurface creates it.
+        framePresented = presentResult == VK_SUCCESS || presentResult == VK_SUBOPTIMAL_KHR;
         if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_ERROR_SURFACE_LOST_KHR || presentResult == VK_SUBOPTIMAL_KHR ||
             (presentResult == VK_SUCCESS && result == VK_SUBOPTIMAL_KHR))
         {

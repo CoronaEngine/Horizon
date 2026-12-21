@@ -320,6 +320,9 @@ public:
     HardwareDisplayer(void* surface, uint32_t imageCount, bool vsync);
     // Format of the swapchain on the selected presentation device.
     uint32_t vulkanSurfaceFormat() const;
+    // True after an accepted present. A skipped attempt or preparing a new
+    // swapchain clears this even when the extent and format stay the same.
+    [[nodiscard]] bool hasPresentedFrame() const;
     HardwareDisplayer(HardwareDisplayer&&) noexcept = default;
     HardwareDisplayer& operator=(HardwareDisplayer&&) noexcept = default;
 

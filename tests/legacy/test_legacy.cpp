@@ -1481,6 +1481,7 @@ void test_gpu()
     }
     {
         HardwareDisplayer display;
+        expect(!display.hasPresentedFrame(), "a fresh display has no presented frame");
         HardwareImage target(4, 2, HardwareImage::Format::RGBA8_UNORM);
         HardwareBuffer first(zeros, HardwareBuffer::Usage::StorageBuffer);
         HardwareBuffer second(input, HardwareBuffer::Usage::StorageBuffer);
@@ -1488,6 +1489,8 @@ void test_gpu()
         const auto frame = display(target);
         {
             HardwareDisplayer moved(std::move(display));
+            expect(!display.hasPresentedFrame() && !moved.hasPresentedFrame(),
+                   "moving an unused display does not create a presented frame");
             producer << source.copyTo(target) << frame << target.copyTo(first)
                      << moved(emptyImage) << display(target) << target.copyFrom(zeros.data())
                      << frame << target.copyTo(second);

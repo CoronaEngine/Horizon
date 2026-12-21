@@ -17,6 +17,7 @@ class DisplayManager
     DisplayManager &operator=(DisplayManager &&) = delete;
 
     VkFormat prepareSurface(void* surface);
+    [[nodiscard]] bool hasPresentedFrame() const noexcept { return framePresented; }
     void displayFrame(void *surface, const HardwareImage& source, HardwareExecutorVulkan& producer);
 
   private:
@@ -26,6 +27,7 @@ class DisplayManager
     // Vulkan 核心资源
     VkSurfaceKHR vkSurface{VK_NULL_HANDLE};
     VkSwapchainKHR swapChain{VK_NULL_HANDLE};
+    bool framePresented{};
     VkSurfaceFormatKHR surfaceFormat{};
 
     // 显示参数

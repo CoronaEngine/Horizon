@@ -30,6 +30,13 @@ uint32_t HardwareDisplayer::vulkanSurfaceFormat() const
     return impl_->manager.prepareSurface(impl_->surface);
 }
 
+bool HardwareDisplayer::hasPresentedFrame() const
+{
+    if (!impl_) return false;
+    std::lock_guard lock(impl_->mutex);
+    return impl_->manager.hasPresentedFrame();
+}
+
 HardwareExecutor::Command HardwareDisplayer::operator()(const HardwareImage& image) const
 {
     if (image && ResourceManager::get(image)->depth)
