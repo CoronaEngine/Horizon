@@ -386,9 +386,6 @@ float3 oc_offset_ray_origin(float3 p, float3 n) {
 // ── Buffer helpers ────────────────────────────────────────────────────────────
 
 bool oc_is_null_buffer<T>(OCBuffer<T> buf)  { return buf.handle == 0; }
-// Missing indices have all bits set. Both tables can use slot zero.
-bool oc_is_null_texture(OCTextureDesc desc) { return desc.tex_index == ~uint64_t(0); }
-bool oc_has_surface(OCTextureDesc desc) { return desc.surf_index != ~uint64_t(0); }
 
 uint64_t oc_buffer_size<T>(OCBuffer<T> buf) { return buf.size; }
 
@@ -840,7 +837,7 @@ float4 oc_sample_components(float4 value, uint storage) {
 }
 
 OCTextureDesc oc_sampled_slot(uint packed) {
-    uint64_t index = packed == ~0u ? ~uint64_t(0) : uint64_t(packed & OC_DESCRIPTOR_MASK);
+    uint64_t index = uint64_t(packed & OC_DESCRIPTOR_MASK);
     OCTextureDesc desc = {index, ~uint64_t(0), packed >> OC_DESCRIPTOR_BITS, 0u};
     return desc;
 }
@@ -849,13 +846,11 @@ uint oc_point_clamp(OCTextureDesc desc) { return uint(desc.tex_index >> 32); }
 
 float4 oc_tex2d_sample_clamp<uint Linear>(OCTextureDesc desc, float2 uv) {
     uint index = Linear != 0 ? desc.linear_clamp : oc_point_clamp(desc);
-    if (index == ~0u) return float4(0);
     float4 value = g_bindless_tex2d[NonUniformResourceIndex(index)].SampleLevel(uv, 0);
     return oc_sample_components(value, desc.pixel_storage);
 }
 
 float4 oc_tex2d_gather_float4<uint C>(OCTextureDesc desc, float2 uv) {
-    if (oc_point_clamp(desc) == ~0u) return float4(0);
     uint i = NonUniformResourceIndex(oc_point_clamp(desc));
     if (C == 0) return g_bindless_tex2d[i].GatherRed(uv);
     if (C == 1) return g_bindless_tex2d[i].GatherGreen(uv);
@@ -866,7 +861,6 @@ float4 oc_tex2d_gather_float4<uint C>(OCTextureDesc desc, float2 uv) {
 }
 
 uint4 oc_tex2d_gather_uint4<uint C>(OCTextureDesc desc, float2 uv) {
-    if (oc_point_clamp(desc) == ~0u) return uint4(0);
     uint i = NonUniformResourceIndex(oc_point_clamp(desc));
     if (C == 0) return g_bindless_uint_tex2d[i].GatherRed(uv);
     if (C == 1) return g_bindless_uint_tex2d[i].GatherGreen(uv);
@@ -876,9 +870,7 @@ uint4 oc_tex2d_gather_uint4<uint C>(OCTextureDesc desc, float2 uv) {
 }
 
 float[N] oc_tex2d_sample_float<uint N>(OCTextureDesc desc, float u, float v) {
-    float4 value = float4(0);
-    if (!oc_is_null_texture(desc))
-        value = g_bindless_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].SampleLevel(float2(u,v), 0);
+    float4 value = g_bindless_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].SampleLevel(float2(u,v), 0);
     value = oc_sample_components(value, desc.pixel_storage);
     float result[N]; for(uint i=0;i<N;++i) result[i]=value[i]; return result;
 }
@@ -892,9 +884,7 @@ float[N] oc_tex3d_sample_float<uint N>(OCTextureDesc desc, float u, float v, flo
     // BC7_UNORM=17 and BC7_SRGB=18 are sampled-only 2D images at depth one.
     if (desc.pixel_storage == 17u || desc.pixel_storage == 18u)
         return oc_tex2d_sample_float<N>(desc, u, v);
-    float4 value = float4(0);
-    if (!oc_is_null_texture(desc))
-        value = g_bindless_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].SampleLevel(float3(u,v,w), 0);
+    float4 value = g_bindless_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].SampleLevel(float3(u,v,w), 0);
     value = oc_sample_components(value, desc.pixel_storage);
     float result[N]; for(uint i=0;i<N;++i) result[i]=value[i]; return result;
 }
@@ -910,14 +900,13 @@ bool oc_read_surface(OCTextureDesc desc) {
 #ifdef OC_SAMPLED_TEXTURE_INPUTS
     return false;
 #else
-    return oc_has_surface(desc);
+    return desc.surf_index != ~uint64_t(0);
 #endif
 }
 
 float4 oc_tex2d_read_float4(OCTextureDesc desc, int2 p) {
     if (oc_read_surface(desc))
         return oc_sample_components(g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p], desc.pixel_storage);
-    if (oc_is_null_texture(desc)) return float4(0);
     float4 value = g_bindless_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int3(p, 0));
     return oc_sample_components(value, desc.pixel_storage);
 }
@@ -928,7 +917,6 @@ float4 oc_tex3d_read_float4(OCTextureDesc desc, int3 p) {
     // Block-compressed depth-one textures are represented by 2D views.
     if (desc.pixel_storage == 17u || desc.pixel_storage == 18u)
         return oc_tex2d_read_float4(desc, p.xy);
-    if (oc_is_null_texture(desc)) return float4(0);
     float4 value = g_bindless_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int4(p, 0));
     return oc_sample_components(value, desc.pixel_storage);
 }
@@ -946,9 +934,8 @@ uint4 oc_tex2d_read_uint4(OCTextureDesc desc, int2 p) {
     uint4 value;
     if (oc_read_surface(desc))
         value = g_bindless_uint_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p];
-    else if (!oc_is_null_texture(desc))
+    else
         value = g_bindless_uint_tex2d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int3(p, 0));
-    else return uint4(0);
     // UINT1, UINT2 and USHORT1 have no alpha channel.
     if (desc.pixel_storage != 5u) value.w = 0u;
     return value;
@@ -965,20 +952,17 @@ uint8_t oc_tex2d_read_uchar(OCTextureDesc desc, int2 p) { return oc_tex2d_read_u
 vector<uint8_t, 2> oc_tex2d_read_uchar2(OCTextureDesc desc, int2 p) { return oc_tex2d_read_uchar4(desc, p).xy; }
 
 void oc_tex2d_write(OCTextureDesc desc, int2 p, float4 value) {
-    if (oc_has_surface(desc))
-        g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = oc_pack_float_texel(value, desc.pixel_storage);
+    g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = oc_pack_float_texel(value, desc.pixel_storage);
 }
 void oc_tex2d_write(OCTextureDesc desc, int2 p, uint4 value) {
-    if (oc_has_surface(desc))
-        g_bindless_uint_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = value;
+    g_bindless_uint_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = value;
 }
 void oc_tex2d_write(OCTextureDesc desc, int2 p, float value) { oc_tex2d_write(desc, p, float4(value, 0.f, 0.f, 0.f)); }
 void oc_tex2d_write(OCTextureDesc desc, int2 p, float2 value) { oc_tex2d_write(desc, p, float4(value, 0.f, 0.f)); }
 void oc_tex2d_write(OCTextureDesc desc, int2 p, uint value) { oc_tex2d_write(desc, p, uint4(value, 0u, 0u, 0u)); }
 void oc_tex2d_write(OCTextureDesc desc, int2 p, uint2 value) { oc_tex2d_write(desc, p, uint4(value, 0u, 0u)); }
 void oc_tex2d_write(OCTextureDesc desc, int2 p, vector<uint8_t, 4> value) {
-    if (oc_has_surface(desc))
-        g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = float4(value) / 255.f;
+    g_bindless_surf2d[NonUniformResourceIndex(uint(desc.surf_index))][p] = float4(value) / 255.f;
 }
 void oc_tex2d_write(OCTextureDesc desc, int2 p, uint8_t value) {
     oc_tex2d_write(desc, p, vector<uint8_t, 4>(value, 0, 0, 0));
@@ -991,9 +975,8 @@ uint4 oc_tex3d_read_uint4(OCTextureDesc desc, int3 p) {
     uint4 value;
     if (oc_read_surface(desc))
         value = g_bindless_uint_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p];
-    else if (!oc_is_null_texture(desc))
+    else
         value = g_bindless_uint_tex3d[NonUniformResourceIndex(uint(desc.tex_index))].Load(int4(p, 0));
-    else return uint4(0);
     // UINT1, UINT2 and USHORT1 have no alpha channel.
     if (desc.pixel_storage != 5u) value.w = 0u;
     return value;
@@ -1010,20 +993,17 @@ uint8_t oc_tex3d_read_uchar(OCTextureDesc desc, int3 p) { return oc_tex3d_read_u
 vector<uint8_t, 2> oc_tex3d_read_uchar2(OCTextureDesc desc, int3 p) { return oc_tex3d_read_uchar4(desc, p).xy; }
 
 void oc_tex3d_write(OCTextureDesc desc, int3 p, float4 value) {
-    if (oc_has_surface(desc))
-        g_bindless_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = oc_pack_float_texel(value, desc.pixel_storage);
+    g_bindless_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = oc_pack_float_texel(value, desc.pixel_storage);
 }
 void oc_tex3d_write(OCTextureDesc desc, int3 p, uint4 value) {
-    if (oc_has_surface(desc))
-        g_bindless_uint_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = value;
+    g_bindless_uint_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = value;
 }
 void oc_tex3d_write(OCTextureDesc desc, int3 p, float value) { oc_tex3d_write(desc, p, float4(value, 0.f, 0.f, 0.f)); }
 void oc_tex3d_write(OCTextureDesc desc, int3 p, float2 value) { oc_tex3d_write(desc, p, float4(value, 0.f, 0.f)); }
 void oc_tex3d_write(OCTextureDesc desc, int3 p, uint value) { oc_tex3d_write(desc, p, uint4(value, 0u, 0u, 0u)); }
 void oc_tex3d_write(OCTextureDesc desc, int3 p, uint2 value) { oc_tex3d_write(desc, p, uint4(value, 0u, 0u)); }
 void oc_tex3d_write(OCTextureDesc desc, int3 p, vector<uint8_t, 4> value) {
-    if (oc_has_surface(desc))
-        g_bindless_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = float4(value) / 255.f;
+    g_bindless_surf3d[NonUniformResourceIndex(uint(desc.surf_index))][p] = float4(value) / 255.f;
 }
 void oc_tex3d_write(OCTextureDesc desc, int3 p, uint8_t value) {
     oc_tex3d_write(desc, p, vector<uint8_t, 4>(value, 0, 0, 0));

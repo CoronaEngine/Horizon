@@ -1453,7 +1453,6 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
         case CallOp::TRACE_CLOSEST:     OC_SLANG_WRAP(trace_closest);     break;
         case CallOp::TRACE_CLOSEST_WITH_DISTANCE: OC_SLANG_WRAP(trace_closest_with_distance); break;
         case CallOp::IS_NULL_BUFFER:    OC_SLANG_WRAP(is_null_buffer);    break;
-        case CallOp::IS_NULL_TEXTURE:   OC_SLANG_WRAP(is_null_texture);   break;
         case CallOp::BUFFER_SIZE:       OC_SLANG_WRAP(buffer_size);       break;
         case CallOp::BYTE_BUFFER_SIZE:  OC_SLANG_WRAP(buffer_size);       break;
 

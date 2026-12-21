@@ -614,14 +614,22 @@ void test_nonuniform_bindless_textures() {
     BindlessArray bindless;
     bindless.emplace(Texture2D{a});
     bindless.emplace(Texture2D{b});
-    bindless.emplace(Texture2D{});
+    try {
+        bindless.emplace(Texture2D{});
+        require(false, "accepted an unbound bindless texture slot");
+    } catch (const std::invalid_argument &) {}
+    require(bindless.texture2d_num() == 2u, "invalid insertion changed the slot count");
     HardwareBuffer output(64u, sizeof(float4), storage);
     Kernel kernel = [&bindless](BufferVar<float4> out) {
         Uint i = dispatch_id();
-        auto sampled = bindless.tex2d_var(i % 3u).sample(4u, make_float2(0.5f));
+        auto sampled = bindless.tex2d_var(i % 2u).sample(4u, make_float2(0.5f));
         out.write(i, make_float4(sampled[0], sampled[1], sampled[2], sampled[3]));
     };
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "backend-parity-nonuniform-textures");
+    try {
+        bindless.set_texture2d(1u, Texture2D{});
+        require(false, "accepted an unbound texture replacement");
+    } catch (const std::invalid_argument &) {}
     const ComputePipeline<> pipeline(shader.variant().compute);
     array<float4, 64> host{};
     HardwareExecutor gpu;
@@ -634,7 +642,7 @@ void test_nonuniform_bindless_textures() {
     require(output.copyToData(host), "failed to read output");
     for (uint i = 0; i < host.size(); ++i)
         for (uint j = 0; j < 4u; ++j)
-            require(close(host[i][j], (i % 3u == 2u ? 0.f : (i % 3u ? color_b[0] : color_a)[j])),
+            require(close(host[i][j], (i % 2u ? color_b[0] : color_a)[j]),
                     "nonuniform bindless texture selection differs");
 }
 

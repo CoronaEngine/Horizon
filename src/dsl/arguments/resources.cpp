@@ -95,7 +95,7 @@ ImageArgument::ImageArgument(const HardwareImage &image, PixelStorage storage, b
         const bool writes = is_write(usage);
         if (writes && !binding.storage)
             throw std::invalid_argument("Texture write requires a storage image");
-        if (usage == Usage::NONE || binding.format == PixelStorage::UNKNOWN) return;
+        if (usage == Usage::NONE) return;
 
         // A read-only texel load can share the sampled view. When the shader
         // also writes this argument, read() uses the storage view for visibility.
@@ -194,14 +194,8 @@ void BindlessArray::Slots::encode(detail::Parameters &params, detail::Target tar
         auto start = params.allocate(entries.size(), sizeof(uint32_t));
         params.pointers.push_back({target, offset + field, start});
         for (const auto &entry : entries) {
-            if (entry.sampled) {
-                const auto tag = static_cast<uint32_t>(entry.format) << RuntimeShaderLayout::indexBits;
-                params.bindings.push_back({*entry.sampled, Target::Arguments, start, 0u, true, tag});
-            } else {
-                if (entry.format != PixelStorage::UNKNOWN)
-                    throw std::invalid_argument("Bindless texture slots require sampled images");
-                std::memset(params.arguments.data() + start, 0xff, sizeof(uint32_t));
-            }
+            const auto tag = static_cast<uint32_t>(entry.format) << RuntimeShaderLayout::indexBits;
+            params.bindings.push_back({*entry.sampled, Target::Arguments, start, 0u, true, tag});
             start += sizeof(uint32_t);
         }
     };
@@ -213,24 +207,33 @@ void BindlessArray::check_capacity(size_t size) {
     if (size >= UINT32_MAX) throw std::length_error("Bindless slot index exceeds 32 bits");
 }
 
+namespace {
+// Validate once when the slot changes, outside the per-dispatch packing loop.
+const detail::ImageBinding &sampled_slot(const detail::ImageBinding &binding) {
+    if (!binding.sampled)
+        throw std::invalid_argument("Bindless texture slots require sampled images");
+    return binding;
+}
+}// namespace
+
 size_t BindlessArray::emplace(const Texture2D &texture) {
     check_capacity(slots_->images2d.size());
-    slots_->images2d.push_back(texture.binding_);
+    slots_->images2d.push_back(sampled_slot(texture.binding_));
     return slots_->images2d.size() - 1u;
 }
 
 size_t BindlessArray::emplace(const Texture3D &texture) {
     check_capacity(slots_->images3d.size());
-    slots_->images3d.push_back(texture.binding_);
+    slots_->images3d.push_back(sampled_slot(texture.binding_));
     return slots_->images3d.size() - 1u;
 }
 
 void BindlessArray::set_texture2d(size_t index, const Texture2D &texture) {
-    slots_->images2d.at(index) = texture.binding_;
+    slots_->images2d.at(index) = sampled_slot(texture.binding_);
 }
 
 void BindlessArray::set_texture3d(size_t index, const Texture3D &texture) {
-    slots_->images3d.at(index) = texture.binding_;
+    slots_->images3d.at(index) = sampled_slot(texture.binding_);
 }
 
 namespace {
