@@ -8,12 +8,11 @@
 #include <array>
 #include <cstdint>
 
-DrawStressOcarina::DrawStressOcarina(void* native_window)
-    : ExampleBase(native_window),
-      frame(native_window, HardwareImage::Format::RGBA8_UNORM, HardwareImage::Usage::StorageImage)
+DrawStressOcarina::DrawStressOcarina(void* native_window, ocarina::TraceMode mode)
+    : frame(native_window, HardwareImage::Format::RGBA8_UNORM, HardwareImage::Usage::StorageImage)
 {
     auto &gpu = frame.gpu;
-    const auto caps = ComputePipeline<>::capabilities();
+    const auto caps = ocarina_example::trace_target(mode);
     constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
     using ocarina::Float3, ocarina::make_float3;
     using ocarina::cast;
@@ -70,12 +69,8 @@ DrawStressOcarina::DrawStressOcarina(void* native_window)
         };
         output.write(xy, ocarina::make_float4(ocarina_example::quantize_rgb8(color), 1.f));
     };
-    shader = ocarina::compile_kernel(trace, caps, "drawstress_ocarina");
-    const auto &variant = shader.variant();
-    if (shader.execution_mode() == ocarina::ShaderExecutionMode::RayTracingPipeline)
-        pipeline.emplace<RayTracePipeline<>>(variant.rays);
-    else
-        pipeline.emplace<ComputePipeline<>>(variant.compute);
+    shader = ocarina::compile_kernel(trace, caps, "drawstress_ocarina", {.trace_mode = mode});
+    ocarina_example::init_trace_pipeline(pipeline, shader);
     gpu.commit();
 }
 

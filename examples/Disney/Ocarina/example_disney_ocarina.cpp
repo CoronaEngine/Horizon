@@ -13,12 +13,11 @@
 #include <utility>
 #include <vector>
 
-DisneyOcarina::DisneyOcarina(void* native_window)
-    : ExampleBase(native_window),
-      frame(native_window, HardwareImage::Format::RGBA8_UNORM, HardwareImage::Usage::StorageImage)
+DisneyOcarina::DisneyOcarina(void* native_window, ocarina::TraceMode mode)
+    : frame(native_window, HardwareImage::Format::RGBA8_UNORM, HardwareImage::Usage::StorageImage)
 {
     auto &gpu = frame.gpu;
-    const auto caps = ComputePipeline<>::capabilities();
+    const auto caps = ocarina_example::trace_target(mode);
     constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
     using ocarina::Float, ocarina::Float2, ocarina::Float3, ocarina::Float4;
     using ocarina::make_float2, ocarina::make_float3, ocarina::make_float4;
@@ -267,12 +266,8 @@ DisneyOcarina::DisneyOcarina(void* native_window)
         };
         output.write(xy, ocarina::make_float4(ocarina_example::quantize_rgb8(color), 1.f));
     };
-    shader = ocarina::compile_kernel(trace, caps, "disney_ocarina");
-    const auto &variant = shader.variant();
-    if (shader.execution_mode() == ocarina::ShaderExecutionMode::RayTracingPipeline)
-        pipeline.emplace<RayTracePipeline<>>(variant.rays);
-    else
-        pipeline.emplace<ComputePipeline<>>(variant.compute);
+    shader = ocarina::compile_kernel(trace, caps, "disney_ocarina", {.trace_mode = mode});
+    ocarina_example::init_trace_pipeline(pipeline, shader);
     gpu.commit();
 
     light_direction = ocarina::bridge::from_ktm(ktm::normalize(ktm::fvec3(-0.35f, 0.55f, -0.75f)));

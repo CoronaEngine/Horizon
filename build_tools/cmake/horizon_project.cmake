@@ -39,6 +39,7 @@ endif()
 if(HORIZON_BUILD_EXAMPLES)
     include(horizon_tracy)
     include(horizon_example_dependencies)
+    add_subdirectory(examples)
 endif()
 
 if (MSVC)

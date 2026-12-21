@@ -1,17 +1,15 @@
 #pragma once
 
-#include "../../ExampleBase.h"
 #include "../../RayExampleSupport.h"
 #include "dsl/arguments/software_scene.h"
 
 #include <array>
 #include <vector>
 
-class DrawStressOcarina final : public ExampleBase {
+class DrawStressOcarina final {
 public:
-    explicit DrawStressOcarina(void* native_window);
-    ~DrawStressOcarina() override = default;
-    void run(float seconds) override;
+    explicit DrawStressOcarina(void* native_window, ocarina::TraceMode mode = ocarina::TraceMode::Auto);
+    void run(float seconds);
 
 private:
     static constexpr int dim = 40;

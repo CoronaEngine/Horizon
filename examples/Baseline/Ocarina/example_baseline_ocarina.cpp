@@ -22,12 +22,11 @@
 #include <memory>
 #include <vector>
 
-BaselineOcarina::BaselineOcarina(void* native_window)
-    : ExampleBase(native_window),
-      frame(native_window, HardwareImage::Format::RGBA16_FLOAT, HardwareImage::Usage::StorageImage)
+BaselineOcarina::BaselineOcarina(void* native_window, ocarina::TraceMode mode)
+    : frame(native_window, HardwareImage::Format::RGBA16_FLOAT, HardwareImage::Usage::StorageImage)
 {
     auto &gpu = frame.gpu;
-    const auto caps = ComputePipeline<>::capabilities();
+    const auto caps = ocarina_example::trace_target(mode);
     constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
     using ocarina::Float, ocarina::Float3, ocarina::cast, ocarina::make_float3;
 
@@ -134,12 +133,8 @@ BaselineOcarina::BaselineOcarina(void* native_window)
                                     ocarina::srgb_to_linear<Float>(code.z));
         output.write(xy, ocarina::make_float4(linear, 1.f));
     };
-    shader = ocarina::compile_kernel(trace, caps, "baseline_ocarina");
-    const auto &variant = shader.variant();
-    if (shader.execution_mode() == ocarina::ShaderExecutionMode::RayTracingPipeline)
-        pipeline.emplace<RayTracePipeline<>>(variant.rays);
-    else
-        pipeline.emplace<ComputePipeline<>>(variant.compute);
+    shader = ocarina::compile_kernel(trace, caps, "baseline_ocarina", {.trace_mode = mode});
+    ocarina_example::init_trace_pipeline(pipeline, shader);
     gpu.commit();
 }
 

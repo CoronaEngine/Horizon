@@ -1,6 +1,5 @@
 #pragma once
 
-#include "../../ExampleBase.h"
 #include "../../RasterExamples/RasterExampleSupport.h"
 
 #include <ktm/ktm.h>
@@ -9,14 +8,12 @@
 #include <cstdint>
 #include <vector>
 
-// Raster-API variant of the Disney example: the material sphere grid shaded with
-// the Disney BRDF evaluated per pixel. Each instance is one draw so the fragment
-// kernel can fetch its own material from a captured storage buffer.
-class DisneyRaster final : public ExampleBase {
+// All three modes draw the same material grid. Raster specializes the clearcoat
+// branch per sphere. Edsl and Slang share a sphere mesh across indirect draws.
+class DisneyRaster final {
 public:
-    explicit DisneyRaster(void *native_window);
-    ~DisneyRaster() override = default;
-    void run(float) override;
+    explicit DisneyRaster(void *native_window, ocarina_example::RasterMode mode = ocarina_example::RasterMode::Raster);
+    void run(float seconds);
 
 private:
     static constexpr int rows = 10;
@@ -32,6 +29,8 @@ private:
     std::array<::RasterPipeline<>, 2> pipelines_;
     HardwareBuffer vertex_buffer_;
     HardwareBuffer index_buffer_;
+    HardwareBuffer command_buffer_;
+    ocarina_example::RasterMode mode_;
     HardwareBuffer material_buffer_;
     HardwareImage radiance_atlas_;
     HardwareImage irradiance_atlas_;

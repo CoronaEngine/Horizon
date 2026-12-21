@@ -10,7 +10,6 @@ state, record indexed draws and present the result.
 | `src/dsl/compiler/raster.h` | Vertex inputs, shader variants and per-draw parameter encoding |
 | `src/generator/slang/` | Slang generation, compilation and variant caching |
 | `include/Horizon.h` | `RasterPipeline<>`, `HardwareImage`, `HardwareExecutor` and `HardwareDisplayer` |
-| `src/dsl/api/external.h` | External GLSL, HLSL and Slang libraries |
 | [example_ocarina_rasterization.cpp](example_ocarina_rasterization.cpp) | Cube shaders and draw commands shared by the example and benchmark |
 | [ExampleOutput.h](../ExampleOutput.h) | Window presentation and headless snapshots for all seven Ocarina examples |
 
@@ -53,8 +52,8 @@ padded vertex records, copy `program.variant()` and adjust `vertexStride` and
 the usual Ocarina statement nodes. They expand to plain C++ `for`/`if`
 statements whose header declares an RAII guard, and the `{ ... }` block is the
 statement body, so the DSL code runs in the caller's stack (no lambda per
-statement) and each line can be stepped through in a debugger. There is no
-`$elif`: write `$else $if (...)` like Helicon.
+statement) and each line can be stepped through in a debugger. Use
+`$else $if (...)` to chain conditions.
 
 `$for` takes a native C++ header. The loop variable must be a DSL variable
 (`Uint`, `Int`, ...), the condition a device bool expression and the step an
@@ -145,100 +144,50 @@ Branch-pruning details and limits:
 See the branch-pruning codegen/compiler in
 `src/generator/slang/ast_to_slang_source.cpp` and
 `src/generator/slang/slang_compiler.cpp`, and the runtime tests
-`test-branch-pruning` and `test-raster-branch-pruning`.
+`test-runtime-branch-pruning` and `test-runtime-raster-branch-pruning`.
 
-## External shader libraries
+## Calling GLSL, HLSL and Slang functions
 
-A kernel can call into separate GLSL, HLSL or Slang files. The build reflects
-each file with Slang and generates a typed C++ header, so there is nothing to
-declare by hand and every call is checked by the C++ compiler:
+The fragment kernel combines the face tint from [GLSL](shaders/face_tint.glsl)
+with a [Slang checkerboard](shaders/pattern.slang). The [HLSL library](shaders/lighting.hlsl)
+defines a `Material`, a directional lighting function and the constant `gAmbient`.
+The generated `gAmbient()` accessor reads that constant. Ocarina owns both stage
+entry points and all resource bindings.
+
+The example and benchmark share the same object library. Register each shader
+path relative to `BASE_DIR` on that target.
 
 ```cmake
 ocarina_shader_library(OcarinaRasterScene
     BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/OcarinaRasterization"
-    FILES
-        shaders/face_tint.glsl
-        shaders/lighting.hlsl
-        shaders/pattern.slang)
+    FILES shaders/face_tint.glsl shaders/lighting.hlsl shaders/pattern.slang)
 ```
+
+After including the Ocarina DSL headers, use the same paths in C++.
 
 ```cpp
-#include OCARINA_GLSL(shaders/face_tint.glsl)
-#include OCARINA_HLSL(shaders/lighting.hlsl)
-#include OCARINA_SLANG(shaders/pattern.slang)
+#include OCARINA_SHADER(shaders/face_tint.glsl)
+#include OCARINA_SHADER(shaders/lighting.hlsl)
+#include OCARINA_SHADER(shaders/pattern.slang)
 
-Kernel fragment = [&](Float2 uv) {
-    Float3 albedo = shader_library::face_tint_glsl::faceTint(uv) *
-                    shader_library::pattern_slang::checkerFade(uv);
-    Float3 normal = make_float3(uv.x * 2.f - 1.f, uv.y * 2.f - 1.f, 1.f);
-    // The shader's struct as a C++ value: fill it, then pass it by reference.
-    shader_library::lighting_hlsl::Material material{albedo, 0.35f};
-    target() = make_float4(shader_library::lighting_hlsl::shadeMaterial(material, normal) +
-                               shader_library::lighting_hlsl::gAmbient,
-                           1.f);
-};
+// Inside the fragment kernel, with uv, normal and roughness computed by the EDSL.
+Float3 albedo = shader_library::face_tint_glsl::faceTint(uv) *
+                shader_library::pattern_slang::checkerFade(uv);
+auto material = shader_library::lighting_hlsl::buildMaterial(albedo, roughness);
+Float3 shaded = shader_library::lighting_hlsl::shadeMaterial(material, normal) +
+                shader_library::lighting_hlsl::gAmbient();
 ```
 
-What the generator writes for `shaders/lighting.hlsl`:
+During the build, `ocarina_shader_header` generates typed C++ declarations and
+embeds Slang IR in a separate translation unit for each library. Changes to
+included files trigger regeneration. The application needs the Slang runtime
+and Ocarina built-ins, and can run without the example's shader source files.
 
-```cpp
-namespace ocarina::shader_library {
-struct lighting_hlsl {
-    struct impl {
-        // The shader text itself, so the compiled program never reads the file.
-        inline static const ::ocarina::string source = R"OCARINA_SHADER(...)OCARINA_SHADER";
-        inline static const ::ocarina::ExternalShader library{
-            "ocarina_embedded/shaders/lighting.hlsl", source};
-    };
-
-    // Float3 shadeAlbedo(Float3 albedo, Float3 normal)
-    static ::ocarina::Float3 shadeAlbedo(const ::ocarina::Float3 &albedo,
-                                         const ::ocarina::Float3 &normal) noexcept {
-        return impl::library.call<::ocarina::Float3>("shadeAlbedo", albedo, normal);
-    }
-
-    // Float3 gAmbient
-    static ::ocarina::Float3 gAmbient() noexcept {
-        return impl::library.variable_of<::ocarina::Float3>("gAmbient");
-    }
-};
-}
-```
-
-- Every generated header carries the shader text (and the SPIR-V when the file
-  declares entry points). The emitted stage includes the library by name and
-  the Slang session resolves that include from memory, so a built executable
-  never reads shader files and needs no asset directory next to it.
-- The FILES spelling is the include spelling: `FILES shaders/lighting.hlsl`
-  generates `shaders/lighting.hlsl.hpp`, which is exactly what
-  `OCARINA_HLSL(shaders/lighting.hlsl)` expands to, so an editor resolves the
-  macro against the build include directory and only that one header is pulled
-  into a translation unit.
-- The header is regenerated by the build whenever the shader file changes.
-- Signatures come from Slang declaration reflection, so a wrong argument or
-  return type is a compile error at the call site instead of a shader error at
-  run time.
-- Only `in` parameters and scalar/vector/matrix types are exposed; functions
-  with `out`/`inout` parameters or unsupported types are skipped with a message
-  during generation.
-- Functions and globals are static members addressed by class name
-  (`lighting_hlsl::shadeAlbedo`, `lighting_hlsl::gAmbient`). A global is a
-  native `Var` created while the program starts, just like a uniform declared
-  outside a kernel: it generates only a name, no definition, and the kernel that
-  uses it imports the reference together with the library source. Use `static`
-  globals in the library; a non-static one becomes a shader parameter.
-- A struct declared by a shader is mirrored as a C++ struct inside the library
-  (`lighting_hlsl::Material`) whose fields are DSL values: fill it with constants
-  or kernel expressions and pass it to the generated function, which emits the
-  shader-side `Material(...)` for you. Functions may also return it, and the
-  wrapper turns the result back into the C++ struct.
-- The language is chosen by the file extension: the embedded text is handed to
-  the GLSL, HLSL or Slang front-end exactly as a file include would be. Each
-  library is included once, and a callable that uses one propagates the include
-  to the entry point.
-- The low-level API (`ocarina::ExternalShader` with explicit
-  `function<...>()`/`variable<...>()` members) is still available for generated
-  code and for cases the reflection cannot express.
+The same CMake function is available after `find_package(Horizon CONFIG REQUIRED)`
+with an Ocarina-enabled installation. Link the target to `Horizon::ocarina-native`.
+For two libraries with the same file name, register one in a separate call with
+`ALIAS`, for example `ocarina_shader_library(my_app ALIAS rim FILES fx/lighting.hlsl)`.
+The include path stays `fx/lighting.hlsl` and the C++ calls use `shader_library::rim`.
 
 ## Uniforms
 
@@ -314,6 +263,13 @@ gpu << pipeline.drawIndexed(draw, b.push, b.bindings, b.uniform,
 adds a signed vertex offset to each index. The second draw keeps the first
 draw's color and depth. The first draw can set `clearColor` and `clearDepth`.
 
+For indexed indirect drawing, see
+[DrawStressRaster](../DrawStress/Raster/example_drawstress_raster.cpp).
+It uploads 64,000 `RasterPipeline<>::IndexedIndirectPacket` records once
+to a `HardwareBuffer::Usage::RasterIndirect` buffer. Each command uses the
+same 36 indices and a different `vertexOffset` to select its cube. Each
+frame updates the transform buffer and calls `drawIndexedIndirect`.
+
 ## Presentation
 
 `HardwareDisplayer` presents the application's RGBA8 sRGB target to the window.
@@ -379,6 +335,6 @@ cmake --build --preset examples-release --target OcarinaRasterReadbackBenchmark
 
 - A Horizon device with graphics support.
 - A native window supported by `HardwareDisplayer` for interactive presentation.
-- The runtime Slang compiler and Horizon shader libraries installed by the
+- The runtime Slang compiler and Ocarina Slang built-ins installed by the
   example target. Compiled modules and diagnostic sources are cached in
   `slang_cache`.

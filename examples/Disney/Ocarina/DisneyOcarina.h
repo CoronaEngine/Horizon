@@ -1,13 +1,11 @@
 #pragma once
 
-#include "../../ExampleBase.h"
 #include "../../RayExampleSupport.h"
 
-class DisneyOcarina final : public ExampleBase {
+class DisneyOcarina final {
 public:
-    explicit DisneyOcarina(void* native_window);
-    ~DisneyOcarina() override = default;
-    void run(float) override;
+    explicit DisneyOcarina(void* native_window, ocarina::TraceMode mode = ocarina::TraceMode::Auto);
+    void run(float seconds);
 
 private:
     ocarina_example::Output frame;
