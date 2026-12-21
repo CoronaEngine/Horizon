@@ -249,6 +249,7 @@ enum struct CallOp : uint32_t {
     TEX2D_SAMPLE_CLAMP,
     TEX2D_GATHER,
     EXTERNAL,
+    FIRSTBITLOW,
 
     COUNT
 };

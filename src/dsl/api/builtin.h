@@ -216,6 +216,11 @@ OC_MAKE_DSL_UNARY_FUNC(inverse, INVERSE)
     return eval<float>(expr);
 }
 
+// Index of the least significant set bit, or ~0u for zero.
+[[nodiscard]] inline Uint firstbitlow(const Uint &arg) {
+    return eval<uint>(Function::current()->call_builtin(Type::of<uint>(), CallOp::FIRSTBITLOW, {OC_EXPR(arg)}));
+}
+
 // Convert between a float and the binary16 encoding in the low 16 bits of a uint.
 [[nodiscard]] inline Uint f32tof16(const Float &arg) {
     const CallExpr *expr = Function::current()->call_builtin(Type::of<uint>(),
