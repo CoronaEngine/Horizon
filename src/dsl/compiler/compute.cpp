@@ -97,6 +97,7 @@ struct KernelCode {
     ktm::uvec3 limits;
     ShaderExecutionMode mode;
     bool sampled_texture_inputs = false;
+    uint32_t argument_uniform_bytes{};
     std::mutex mutex;
     std::map<string, KernelVariant> variants;
 
@@ -128,7 +129,8 @@ struct KernelCode {
             throw std::runtime_error("Expected a compute entry point");
         auto &module = program.modules.front();
         variant.compute = Compute::RuntimeShader{
-            std::move(module.spirv), std::move(module.entry), layout.push_bytes(), uniforms.value_size};
+            std::move(module.spirv), std::move(module.entry), layout.push_bytes(),
+            argument_uniform_bytes ? argument_uniform_bytes : uniforms.value_size};
         return variant;
     }
 };
@@ -163,8 +165,15 @@ shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabil
             if (in_place(r.expression()->variable())) options.sampled_texture_inputs = false;
         kernel->sampled_texture_inputs = options.sampled_texture_inputs;
     }
-    ShaderCompilationContext context{options, kernel->mode, name};
-    if (AstToSlangSource::has_host_branches(*fn)) {
+    // The argument block can reuse set 3 only when no explicit uniforms occupy it.
+    const bool pruned = AstToSlangSource::has_host_branches(*fn);
+    if (options.prefer_uniform_arguments && kernel->mode == ShaderExecutionMode::Compute &&
+        !pruned && !kernel->layout.is_inline() && !kernel->uniforms.value_size) {
+        const auto bytes = mem_offset(kernel->layout.extent, 16u);
+        if (bytes <= caps.maxUniformBytes) kernel->argument_uniform_bytes = static_cast<uint32_t>(bytes);
+    }
+    ShaderCompilationContext context{options, kernel->mode, name, kernel->argument_uniform_bytes};
+    if (pruned) {
         if (native) throw std::invalid_argument("Branch pruning is unsupported with native ray tracing");
         kernel->pruned = compiler->compile_pruned_stage(*fn, group, context);
     } else
@@ -201,11 +210,15 @@ DispatchArguments encode_dispatches(const KernelCode &code, ShaderArgumentPack &
     params.uniform = uniforms;
     const bool inline_args = layout.is_inline();
     const auto base = inline_args ? Layout::inline_offset : 0u;
-    const auto target = inline_args ? detail::Target::Push : detail::Target::Arguments;
+    const auto target = inline_args ? detail::Target::Push :
+                        code.argument_uniform_bytes ? detail::Target::Uniform : detail::Target::Arguments;
     auto data = pack.argument_data();
     if (data.size() != layout.extent) throw std::invalid_argument("EDSL arguments do not match the compiled layout");
     if (inline_args) {
         if (layout.extent) std::memcpy(params.push.data() + base, data.data(), layout.extent);
+    } else if (code.argument_uniform_bytes) {
+        params.uniform.resize(code.argument_uniform_bytes);
+        std::memcpy(params.uniform.data(), data.data(), layout.extent);
     } else {
         // Narrow scalar loads read their enclosing 32-bit word, including the last one.
         params.arguments.resize(mem_offset(layout.extent, sizeof(uint32_t)));

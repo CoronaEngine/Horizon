@@ -108,7 +108,7 @@ protected:
     bool uses_thread_id_{false};
     bool requires_half_rte_{false};
     bool supports_warp32_{true};
-    bool inline_parameters_{false};
+    bool word_parameters_{false};
     Scratch storage_functions_;
     set<const Type *> storage_types_;
     set<string> value_helpers_;

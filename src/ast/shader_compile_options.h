@@ -23,6 +23,9 @@ struct ShaderCompileOptions {
     // Compute kernels with separate input and output textures can require
     // sampled inputs and omit the storage-image fallback on each load.
     bool sampled_texture_inputs = false;
+    // Prefer the uniform buffer for compute arguments that exceed push constants.
+    // An explicit uniform block or a device size limit keeps the address path.
+    bool prefer_uniform_arguments = false;
 };
 
 enum class ShaderExecutionMode {

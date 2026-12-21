@@ -319,6 +319,8 @@ int test_sampled_only_views(HardwareExecutor &gpu) {
     uint actual_ids[4]{};
     gpu << colors.copyFrom(pixels) << id_image.copyFrom(labels) << volume_image.copyFrom(slices);
     const auto args = shader.encode(res, colors, Texture2D{});
+    if (args.arguments.empty() || !args.uniform.empty())
+        throw std::runtime_error("Unexpected default argument placement");
     for (const auto &part : args.parts)
         gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
                                  args.arguments, args.address_offset, args.pointers);
@@ -342,6 +344,35 @@ int test_sampled_only_views(HardwareExecutor &gpu) {
             ++failures;
         }
     }
+
+    // Exercise both explicit and captured descriptors in the uniform block.
+    // Constraining the device limit must leave the same kernel usable via BDA.
+    auto caps = ComputePipeline<>::capabilities();
+    const ShaderCompileOptions uniform_inputs{.sampled_texture_inputs = true, .prefer_uniform_arguments = true};
+    auto uniform_shader = compile_kernel(read, caps, "test_uniform_texture_inputs", uniform_inputs);
+    const auto ubo = uniform_shader.encode(res, colors, Texture2D{});
+    if (!ubo.arguments.empty() || ubo.uniform.empty() || ubo.uniform.size() % 16u != 0u)
+        throw std::runtime_error("Expected a padded uniform argument block");
+    caps.maxUniformBytes = static_cast<uint32_t>(ubo.uniform.size() - 1u);
+    auto limited = compile_kernel(read, caps, "test_uniform_size_fallback", uniform_inputs);
+    const auto fallback = limited.encode(res, colors, Texture2D{});
+    if (!fallback.uniform.empty() || fallback.arguments.size() != args.arguments.size())
+        throw std::runtime_error("Uniform size limit did not restore address-based arguments");
+    const ComputePipeline<> uniform_pipeline{uniform_shader.variant().compute};
+    const float4 reversed[]{pixels[1], pixels[0]};
+    gpu << colors.copyFrom(reversed);
+    for (const auto &part : ubo.parts)
+        gpu << uniform_pipeline.dispatch(part.groups, part.push, ubo.bindings, ubo.uniform,
+                                         ubo.arguments, ubo.address_offset, ubo.pointers);
+    gpu.commit().wait();
+    if (!value_buffer.copyToData(actual) || !integer_buffer.copyToData(actual_ids))
+        throw std::runtime_error("Uniform texture test readback failed");
+    for (uint x = 0; x < res.x; ++x) {
+        if (!equal_float4(actual[x], reversed[x]) || !equal_float4(actual[x + 2u], reversed[x]) ||
+            !equal_float4(actual[x + 4u], linear[x]) || actual_ids[x] != labels[x] || actual_ids[x + 2u] != labels[x])
+            throw std::runtime_error("Uniform texture descriptor patch mismatch");
+    }
+    gpu << colors.copyFrom(pixels);
 
     // Reject invalid bindings while encoding, before creating a native GPU command.
     auto reject_binding = [&](const char *label, const auto &program, const auto &...args) {

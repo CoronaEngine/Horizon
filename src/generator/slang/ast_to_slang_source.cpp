@@ -2459,7 +2459,8 @@ void AstToSlangSource::_emit_struct_name(const Type *type) noexcept {
 
 void AstToSlangSource::_emit_kernel_params(const Function &f) noexcept {
     const ShaderParameterLayout layout{f};
-    inline_parameters_ = layout.is_inline();
+    const auto uniform_bytes = context_.argument_uniform_bytes;
+    word_parameters_ = layout.is_inline() || uniform_bytes;
     current_scratch() << "struct OCPushConstants {";
     _emit_newline();
     indent_inc();
@@ -2485,7 +2486,7 @@ void AstToSlangSource::_emit_kernel_params(const Function &f) noexcept {
     _emit_indent();
     current_scratch() << "uint group_base_z;";
     _emit_newline();
-    if (inline_parameters_ && layout.inline_word_count()) {
+    if (layout.inline_word_count()) {
         _emit_indent();
         // Push constants use std430: a scalar uint array has a 4-byte stride.
         current_scratch() << "uint words[" << layout.inline_word_count() << "];";
@@ -2496,10 +2497,20 @@ void AstToSlangSource::_emit_kernel_params(const Function &f) noexcept {
     _emit_newline();
     current_scratch() << spirv::push_constant << "OCPushConstants oc_push;";
     _emit_newline();
-    if (inline_parameters_) {
-        if (layout.inline_word_count()) {
+    if (word_parameters_) {
+        if (uniform_bytes) {
+            // A uint4 array preserves the host word offsets with a 16-byte UBO stride.
+            current_scratch() << "struct OCArgumentWords { uint4 words[" << uniform_bytes / 16u << "]; };";
+            _emit_newline();
+            current_scratch() << spirv::uniform_binding() << " ConstantBuffer<OCArgumentWords> oc_arguments;";
+            _emit_newline();
+            current_scratch() << "uint oc_param_word(uint offset) { return oc_arguments.words[offset / 16u][(offset / 4u) % 4u]; }";
+            _emit_newline();
+        } else if (layout.inline_word_count()) {
             current_scratch() << "uint oc_param_word(uint offset) { return oc_push.words[offset / 4u]; }";
             _emit_newline();
+        }
+        if (layout.extent) {
             current_scratch() << "uint64_t oc_param_u64(uint offset) { return uint64_t(oc_param_word(offset)) | (uint64_t(oc_param_word(offset + 4u)) << 32u); }";
             _emit_newline();
             current_scratch() << "uint oc_param_bits(uint word_offset, uint shift) { return oc_param_word(word_offset) >> shift; }";
@@ -2985,9 +2996,9 @@ void AstToSlangSource::_emit_parameter_load(const Type *type, size_t offset) noe
         current_scratch() << ")";
     } else if (auto scalar = narrow_scalar_load(type, offset); !scalar.empty()) {
         current_scratch() << scalar;
-    } else if (inline_parameters_) {
+    } else if (word_parameters_) {
         // Resource descriptors have a host ABI distinct from Type::size().
-        // Decode their fields explicitly; a push-constant pointer cannot be
+        // Decode their fields explicitly. A push or uniform pointer cannot be
         // converted into a PhysicalStorageBuffer pointer.
         auto fields = [&](std::initializer_list<size_t> widths) {
             current_scratch() << "{";
@@ -3020,7 +3031,7 @@ void AstToSlangSource::_emit_parameter_load(const Type *type, size_t offset) noe
                 current_scratch() << ocarina::format("oc_param_word({}u)", offset);
                 break;
             default:
-                OC_ERROR("Unsupported inline shader parameter type '{}'", type->name());
+                OC_ERROR("Unsupported word-addressed shader parameter type '{}'", type->name());
                 break;
         }
     } else {
@@ -3058,8 +3069,8 @@ void AstToSlangSource::_emit_kernel_argument_loads(const Function &f) noexcept {
     lazy_parameter_function_ = &f;
     lazy_parameter_offsets_.clear();
     ReadOnlyParameterLeaves reads{f};
-    if (!inline_parameters_) reads.statement(f.body());
-    if (inline_parameters_ || !reads.complete) reads.candidates.clear();
+    if (!word_parameters_) reads.statement(f.body());
+    if (word_parameters_ || !reads.complete) reads.candidates.clear();
     // Branch modules receive referenced values as parameters; a deferred
     // aggregate member load would bypass the entry-side variable.
     if (pruned_) reads.candidates.clear();

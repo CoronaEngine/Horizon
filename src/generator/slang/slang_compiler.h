@@ -32,6 +32,7 @@ struct ShaderCompilationContext {
     ShaderCompileOptions options{};
     ShaderExecutionMode execution_mode{ShaderExecutionMode::Compute};
     string description;
+    uint32_t argument_uniform_bytes{};
 };
 
 // One stage of a branch-pruned shader: the shared type header module, the core
