@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ast/function.h"
+#include "ast/shader_library.h"
 #include "shader_program.h"
 #include <array>
 #include <functional>
@@ -10,6 +11,8 @@
 namespace slang { struct IGlobalSession; struct ISession; }
 
 namespace ocarina {
+
+using ShaderLibraries = vector<std::shared_ptr<const ShaderLibrary>>;
 
 // Resolved once from the public hardware capabilities. Compilation and cache
 // lookup never need a graphics context, a queue, or a native device handle.
@@ -62,11 +65,12 @@ private:
     // compilations serialize access to the Slang global session.
     mutable std::shared_ptr<std::mutex> compile_mutex_{std::make_shared<std::mutex>()};
     mutable slang::IGlobalSession *global_session_{};
+    mutable slang::IGlobalSession *library_global_session_{};
     mutable std::array<slang::ISession *, 4> sessions_{};
 
-    slang::ISession *session_for(ShaderExecutionMode mode) const noexcept;
-    slang::ISession *create_session(ShaderExecutionMode mode, const Function *first = nullptr,
-                                    const Function *second = nullptr) const noexcept;
+    slang::ISession *acquire_session(ShaderExecutionMode mode, const ShaderLibraries &libraries) const noexcept;
+    slang::IGlobalSession *global_for(const ShaderLibraries &libraries) const noexcept;
+    slang::ISession *create_session(ShaderExecutionMode mode, const ShaderLibraries &libraries = {}) const noexcept;
     [[nodiscard]] std::shared_ptr<SlangPrunedStage> compile_pruned_impl(
         const Function &vertex, const Function &fragment, bool raster, bool vertex_stage,
         uint3 workgroup_size, const ShaderCompilationContext &context) const noexcept;

@@ -4,6 +4,7 @@
 
 #include "expression.h"
 #include "function.h"
+#include "shader_library.h"
 
 namespace ocarina {
 
@@ -81,6 +82,15 @@ CallExpr::CallExpr(const Type *type, const Function *func,
     const_cast<Function *>(function_)->record_call_expression(this);
 }
 
+CallExpr::CallExpr(const Type *type, std::shared_ptr<const ShaderLibrary> library,
+                   string_view qualified_name, list<const Expression *> &&args)
+    : Expression(Tag::CALL, type), arguments_(std::move(args)), call_op_(CallOp::EXTERNAL),
+      external_(std::make_unique<External>(External{std::move(library), string{qualified_name}})) {
+    OC_ERROR_IF(!external_->library || !external_->library->matches_symbol(qualified_name),
+                "Invalid external shader symbol: ", qualified_name);
+    for (const auto *arg : arguments_) arg->mark(Usage::READ);
+}
+
 vector<const Function *> CallExpr::call_chain() const noexcept {
     vector<const Function *> ret;
     const Function *func = context();
@@ -118,9 +128,16 @@ const CallExpr::Template &CallExpr::template_arg(ocarina::uint index) const noex
 }
 
 uint64_t CallExpr::compute_hash() const noexcept {
+    if (external_) {
+        uint64_t ret = hash64(call_op_, external_->library->hash, external_name(),
+                              type() ? type()->hash() : 0ull, arguments_.size());
+        for (const auto *arg : arguments_) {
+            ret = hash64(ret, arg->type()->hash(), arg->hash());
+        }
+        return ret;
+    }
     uint64_t ret = function_ ? function_->hash() : Hash64::default_seed;
     ret = hash64(call_op_, ret);
-    ret = hash64(function_name_, ret);
     for (auto _template_arg : template_args_) {
         ret = ocarina::visit(
             [&](auto &&arg) {

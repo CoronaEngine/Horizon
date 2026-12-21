@@ -1,12 +1,14 @@
 #include "PipelineSnapshot.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <stdexcept>
+#include <unordered_set>
 
 namespace {
 using Ray = RayTracePipeline<>;
-using Module = EmbeddedShader::ShaderCodeModule;
 using Buffer = ResourceManager::BufferHardwareWrap;
 constexpr auto buildStage = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 constexpr auto traceStage = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
@@ -411,7 +413,7 @@ constexpr VkShaderStageFlags rayStages = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHA
                                          VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
 struct RayTracePipelineVulkan {
     VkDevice device{};
-    VkDescriptorSetLayout sceneLayout{};
+    VkDescriptorSetLayout uniformLayout{};
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
     // Each Trace command retains this backend through GPU completion. Release
@@ -419,47 +421,38 @@ struct RayTracePipelineVulkan {
     // retirement worker and leave the validation layer tracking a live buffer.
     RayBuffer<ResourceManager::BufferRetirement::LastCommand> sbt;
     std::array<VkStridedDeviceAddressRegionKHR, 4> regions{};
-    bool usesScene{};
-    bool runtime{};
-    std::vector<uint8_t> push, uniform;
-    PipelineBindings bindings;
+    uint32_t pushBytes{}, uniformBytes{};
+    UniformSnapshotPool uniformPool;
 
     ~RayTracePipelineVulkan() {
         if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
         if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
-        if (sceneLayout) vkDestroyDescriptorSetLayout(device, sceneLayout, nullptr);
+        if (uniformLayout) vkDestroyDescriptorSetLayout(device, uniformLayout, nullptr);
     }
 
-    void create(const std::array<const Module*, 3>& modules,
-                const std::array<const char*, 3>& names = {"main", "main", "main"})
+    void create(const Ray::RuntimeShader& shader)
     {
         const auto& caps = rayDevice();
         auto& context = *getHardwareContext().getMainDevice();
         device = context.deviceManager.getLogicalDevice();
-        for (const auto* module : modules) {
-            const auto& resources = module->shaderResources;
-            bindings.addLayout(resources);
-            uniform.resize(std::max<size_t>(uniform.size(), resources.uniformBufferSize));
-            push.resize(std::max<size_t>(push.size(), resources.pushConstantSize));
-            for (const auto& field : resources.bindInfoPool)
-                usesScene |= field.bindType == Module::ShaderResources::accelerationStructure;
-        }
-        if (push.size() > caps.supportedProperties.properties.limits.maxPushConstantsSize)
-            throw std::length_error("Ray tracing push constants exceed device limits");
+        pushBytes = shader.pushBytes;
+        uniformBytes = shader.uniformBytes;
         std::array<VkDescriptorSetLayout, RuntimeShaderLayout::tableCount + 1> sets{};
         for (size_t i = 0; i < RuntimeShaderLayout::tableCount; ++i) sets[i] = context.resourceManager.bindlessDescriptors[i].descriptorSetLayout;
-        if (usesScene || !uniform.empty())
-            sets[RuntimeShaderLayout::parameterSet] = sceneLayout = createUniformSnapshotLayout(device, !uniform.empty(), usesScene);
-        VkPushConstantRange range{rayStages, 0, static_cast<uint32_t>(push.size())};
+        if (uniformBytes)
+            sets[RuntimeShaderLayout::parameterSet] = uniformLayout = createUniformSnapshotLayout(device);
+        VkPushConstantRange range{rayStages, 0, pushBytes};
         VkPipelineLayoutCreateInfo pipelineLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pipelineLayout.setLayoutCount = RuntimeShaderLayout::tableCount + uint32_t(sceneLayout != VK_NULL_HANDLE);
+        pipelineLayout.setLayoutCount = RuntimeShaderLayout::tableCount + uint32_t(uniformLayout != VK_NULL_HANDLE);
         pipelineLayout.pSetLayouts = sets.data();
-        pipelineLayout.pushConstantRangeCount = !push.empty();
+        pipelineLayout.pushConstantRangeCount = pushBytes != 0;
         pipelineLayout.pPushConstantRanges = &range;
         coronaHardwareCheck(vkCreatePipelineLayout(device, &pipelineLayout, nullptr, &layout));
 
         constexpr VkShaderStageFlagBits flags[]{VK_SHADER_STAGE_RAYGEN_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR,
                                                VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
+        const std::array modules{&shader.raygen, &shader.miss, &shader.closestHit};
+        const std::array names{shader.raygenEntry.c_str(), shader.missEntry.c_str(), shader.closestHitEntry.c_str()};
         std::array<VkPipelineShaderStageCreateInfo, 3> stages{};
         std::array<VkRayTracingShaderGroupCreateInfoKHR, 3> groups{};
         try {
@@ -467,7 +460,7 @@ struct RayTracePipelineVulkan {
                 auto& stage = stages[i];
                 stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
                 stage.stage = flags[i];
-                stage.module = context.resourceManager.createShaderModule(std::get<std::vector<uint32_t>>(modules[i]->shaderCode));
+                stage.module = context.resourceManager.createShaderModule(*modules[i]);
                 stage.pName = names[i];
                 auto& group = groups[i];
                 group.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
@@ -508,23 +501,12 @@ struct RayTracePipelineVulkan {
         context.resourceManager.flushMapped(sbt.value, bytes);
     }
 
-    void setPushConstantDirect(uint64_t offset, const void* data, size_t size, int32_t type)
-    {
-        bindings.writeValue(push, uniform, type, offset, data, size);
-    }
-    void setResourceDirect(uint64_t offset, uint32_t size, PipelineBinding value, int32_t type, uint32_t slot)
-    {
-        bindings.writeResource(push, uniform, type, offset, size, std::move(value), traceStage, slot);
-    }
 };
 }
 
 template<class... Stages>
 struct RayTracePipeline<Stages...>::Impl {
     std::shared_ptr<RayTracePipelineVulkan> backend = std::make_shared<RayTracePipelineVulkan>();
-    AccelerationStructure scene;
-    // Slots in this pool share the scene descriptor and recycle only after GPU completion.
-    std::shared_ptr<UniformSnapshotPool> parameters = std::make_shared<UniformSnapshotPool>();
 
     static Impl& checked(const std::unique_ptr<Impl>& impl)
     {
@@ -535,39 +517,27 @@ struct RayTracePipeline<Stages...>::Impl {
 
 struct HardwareExecutor::Command::Impl::Trace : HardwareExecutor::Command::Impl, CommandRecordVulkan {
     explicit Trace(Ray::Impl& state, ktm::uvec3 size)
-        : backend(state.backend), scene(state.scene), dimensions(size),
-          bindings(backend->runtime ? std::make_shared<BindingSnapshot>() : backend->bindings.snapshot()),
-          push(backend->push), uniform(backend->uniform), pool(state.parameters) {}
+        : backend(state.backend), dimensions(size), bindings(std::make_shared<BindingSnapshot>()) {}
 
     std::shared_ptr<RayTracePipelineVulkan> backend;
-    Ray::AccelerationStructure scene;
     ktm::uvec3 dimensions;
     std::shared_ptr<BindingSnapshot> bindings;
     std::vector<uint8_t> push, uniform;
-    std::shared_ptr<UniformSnapshotPool> pool;
     std::shared_ptr<UniformSnapshot> parameters;
     Entry queueEntry(std::shared_ptr<HardwareExecutor::Command::Impl> owner) override { return RecordedCommand(*this, std::move(owner)); }
     ExecutorType getExecutorType() override { return ExecutorType::Compute; }
     void resolveResourceUses(ResourceAccessList& uses) override
     {
         bindings->resolveResourceUses(uses);
-        if (scene.impl_) {
-            uses.buffer(scene.impl_->storage.value, traceStage, asRead);
-            for (const auto& child : scene.impl_->geometries) uses.buffer(child.impl_->storage.value, traceStage, asRead);
-        }
         uses.buffer(backend->sbt.value, traceStage, VK_ACCESS_2_SHADER_READ_BIT);
     }
     void commitCommand(HardwareExecutorVulkan& executor) override
     {
         const auto cb = executor.currentRecordQueue->commandBuffer;
-        if (!backend->runtime) {
-            bindings->prepareDescriptors();
-            bindings->writeParameters(push, uniform);
-        }
         if (!parameters)
-            parameters = pool->acquire(uniform, backend->sceneLayout, scene.impl_ ? scene.impl_->handle : VK_NULL_HANDLE);
+            parameters = backend->uniformPool.acquire(uniform, backend->uniformLayout);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, backend->pipeline);
-        bindShaderTables(cb, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, backend->layout, bindings.get(),
+        bindShaderTables(cb, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, backend->layout,
                          parameters ? parameters->set : VK_NULL_HANDLE);
         if (!push.empty()) vkCmdPushConstants(cb, backend->layout, rayStages, 0, static_cast<uint32_t>(push.size()), push.data());
         const auto& regions = backend->regions;
@@ -588,12 +558,7 @@ RayTracePipeline<Stages...>::RayTracePipeline(RuntimeShader shader) : impl_(std:
     const auto& limits = rayDevice().supportedProperties.properties.limits;
     if (shader.pushBytes % 4 || shader.pushBytes > limits.maxPushConstantsSize || shader.uniformBytes > limits.maxUniformBufferRange)
         throw std::invalid_argument("Invalid ray tracing parameter sizes");
-    Module raygen(std::move(shader.raygen)), miss(std::move(shader.miss)), hit(std::move(shader.closestHit));
-    raygen.shaderResources.pushConstantSize = shader.pushBytes;
-    raygen.shaderResources.uniformBufferSize = shader.uniformBytes;
-    impl_->backend->runtime = true;
-    impl_->backend->create({&raygen, &miss, &hit},
-                           {shader.raygenEntry.c_str(), shader.missEntry.c_str(), shader.closestHitEntry.c_str()});
+    impl_->backend->create(shader);
 }
 
 template<class... Stages>
@@ -603,23 +568,15 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::dispatch(
     uint32_t argumentAddressOffset, std::span<const ComputePipeline<>::ArgumentPointer> pointers) const
 {
     auto& state = Impl::checked(impl_);
-    if (!state.backend->runtime) throw std::logic_error("Explicit parameters require runtime ray tracing shaders");
-    if (push.size() != state.backend->push.size() || uniform.size() != state.backend->uniform.size())
+    if (push.size() != state.backend->pushBytes || uniform.size() != state.backend->uniformBytes)
         throw std::invalid_argument("Ray tracing parameter size differs from the runtime shader layout");
     if (!dimensions.x || !dimensions.y || !dimensions.z) return HardwareExecutor::Command(nullptr);
     validateDimensions(dimensions);
     auto trace = std::make_shared<HardwareExecutor::Command::Impl::Trace>(state, dimensions);
-    if (!push.empty()) std::memcpy(trace->push.data(), push.data(), push.size());
-    if (!uniform.empty()) std::memcpy(trace->uniform.data(), uniform.data(), uniform.size());
+    trace->push = copyParameterBytes(reinterpret_cast<const uint8_t*>(push.data()), push.size());
+    trace->uniform = copyParameterBytes(reinterpret_cast<const uint8_t*>(uniform.data()), uniform.size());
     trace->bindings->captureRuntime(traceStage, trace->push, trace->uniform, resources, arguments, argumentAddressOffset, pointers);
     return HardwareExecutor::Command(std::move(trace));
-}
-
-template<class... Stages>
-RayTracePipeline<Stages...>::RayTracePipeline(const Module& raygen, const Module& miss, const Module& hit)
-    : impl_(std::make_unique<Impl>())
-{
-    impl_->backend->create({&raygen, &miss, &hit});
 }
 
 template<class... Stages>
@@ -629,28 +586,4 @@ RayTracePipeline<Stages...>::RayTracePipeline(RayTracePipeline&&) noexcept = def
 template<class... Stages>
 RayTracePipeline<Stages...>& RayTracePipeline<Stages...>::operator=(RayTracePipeline&&) noexcept = default;
 
-template<class... Stages>
-void RayTracePipeline<Stages...>::SceneField::operator=(const AccelerationStructure& scene)
-{
-    if (!scene.impl_ || scene.impl_->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
-        throw std::invalid_argument("Ray tracing scene requires a TLAS");
-    auto& state = Impl::checked(pipeline_.impl_);
-    if (state.scene.impl_ != scene.impl_) {
-        state.parameters = std::make_shared<UniformSnapshotPool>();
-        state.scene = scene;
-    }
-}
-
-template<class... Stages>
-HardwareExecutor::Command RayTracePipeline<Stages...>::operator()(uint32_t width, uint32_t height, uint32_t depth)
-{
-    if (!width || !height || !depth) return HardwareExecutor::Command(nullptr);
-    auto& state = Impl::checked(impl_);
-    if (state.backend->runtime) throw std::logic_error("Use dispatch() for runtime ray tracing shaders");
-    if (state.backend->usesScene && !state.scene.impl_) throw std::logic_error("Ray tracing scene is unbound");
-    validateDimensions(ktm::uvec3(width, height, depth));
-    return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::Trace>(state, ktm::uvec3(width, height, depth)));
-}
-
 template struct RayTracePipeline<>;
-template struct EmbeddedShader::BoundField<RayTracePipeline<>>;

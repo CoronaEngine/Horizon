@@ -21,6 +21,7 @@ class CastExpr;
 class ConditionalExpr;
 
 class Function;
+struct ShaderLibrary;
 
 struct OC_AST_API ExprVisitor {
     virtual void visit(const UnaryExpr *) = 0;
@@ -273,8 +274,12 @@ private:
     ocarina::list<const Expression *> arguments_;
     const Function *function_{};
     CallOp call_op_{CallOp::CUSTOM};
-    string_view function_name_{};
     ocarina::list<Template> template_args_;
+    struct External {
+        std::shared_ptr<const ShaderLibrary> library;
+        string name;
+    };
+    std::unique_ptr<External> external_;
 
 private:
     void _mark(Usage) const noexcept override {}
@@ -283,25 +288,31 @@ private:
 public:
     CallExpr(const Type *type, const Function *func,
              ocarina::list<const Expression *> &&args);
+    CallExpr(const Type *type, std::shared_ptr<const ShaderLibrary> library, string_view qualified_name,
+             ocarina::list<const Expression *> &&args);
     CallExpr(const Type *type, CallOp op,
              ocarina::list<const Expression *> &&args,
              ocarina::list<Template> &&t_args = {})
         : Expression(Tag::CALL, type), call_op_(op),
-          arguments_(std::move(args)), template_args_(ocarina::move(t_args)) {}
-    CallExpr(const Type *type, string_view func_name,
-             ocarina::list<const Expression *> &&args)
-        : Expression(Tag::CALL, type), function_name_(ocarina::move(func_name)),
-          arguments_(ocarina::move(args)) {}
+          arguments_(std::move(args)), template_args_(ocarina::move(t_args)) {
+        OC_ERROR_IF(op == CallOp::EXTERNAL, "External calls require a shader library");
+    }
     OC_MAKE_CHECK_CONTEXT(Expression, arguments_)
     [[nodiscard]] auto arguments() const noexcept { return arguments_; }
     [[nodiscard]] const Expression *argument(uint index) const noexcept;
     [[nodiscard]] auto template_args() const noexcept { return template_args_; }
     [[nodiscard]] const Template &template_arg(uint index) const noexcept;
-    OC_MAKE_MEMBER_GETTER(function_name, &)
     void append_argument(const Expression *expression) noexcept;
     [[nodiscard]] vector<const Function *> call_chain() const noexcept;
     [[nodiscard]] auto call_op() const noexcept { return call_op_; }
     [[nodiscard]] auto function() const noexcept { return function_; }
+    [[nodiscard]] string_view external_name() const noexcept {
+        return external_ ? string_view{external_->name} : string_view{};
+    }
+    [[nodiscard]] const std::shared_ptr<const ShaderLibrary> &external_library() const noexcept {
+        OC_ASSERT(external_);
+        return external_->library;
+    }
     OC_MAKE_EXPRESSION_COMMON
 };
 

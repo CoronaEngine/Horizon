@@ -231,7 +231,7 @@ struct HardwareExecutor::Command::Impl::ImageToImage final : HardwareExecutor::C
             auto* dst = ResourceManager::get(dstImage);
             if (!src || !dst) return RecordedCommand{};
             if (src == dst)
-                throw std::invalid_argument("A legacy image copy requires distinct images");
+                throw std::invalid_argument("Image copies require distinct source and destination images");
             command.emplace(*src, *dst, srcLayer, dstLayer, srcMip, dstMip);
         }
         return RecordedCommand(*command, std::move(owner));

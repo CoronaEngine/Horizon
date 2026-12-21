@@ -20,12 +20,10 @@ if(HORIZON_BUILD_ENGINE)
         "${PROJECT_SOURCE_DIR}/include/corona/pal/cfw_platform.h"
     )
 
-    add_subdirectory(Helicon)
-
     add_library(Horizon STATIC ${SOURCE_FILES} ${PUBLIC_HEADERS})
     target_compile_features(Horizon PUBLIC cxx_std_20)
     if(MSVC)
-        target_compile_options(Horizon PRIVATE /utf-8)
+        target_compile_options(Horizon PUBLIC /utf-8)
     endif()
 
     target_include_directories(Horizon
@@ -38,10 +36,10 @@ if(HORIZON_BUILD_ENGINE)
 
     target_link_libraries(Horizon PUBLIC
         $<BUILD_INTERFACE:horizon-logging>
-        $<BUILD_INTERFACE:Helicon>
+        $<BUILD_INTERFACE:horizon::ktm>
         $<BUILD_INTERFACE:quill::quill>
         $<INSTALL_INTERFACE:Horizon::logging>
-        $<INSTALL_INTERFACE:Horizon::Helicon>
+        $<INSTALL_INTERFACE:Horizon::vendor::ktm>
         $<INSTALL_INTERFACE:Horizon::vendor::quill>
         PRIVATE
         # The static library needs volk at final link, but its consumers

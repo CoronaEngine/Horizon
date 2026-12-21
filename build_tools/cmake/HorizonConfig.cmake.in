@@ -25,14 +25,10 @@ set(Horizon_OCARINA_SOURCE_DIR "${_horizon_include_dir}/horizon/src")
 set(Horizon_HOTFIX_SOURCE_DIR "${_horizon_share_dir}/horizon/hotfix/src/hotfix")
 set(Horizon_HOTFIX_MANIFEST "${_horizon_share_dir}/horizon/hotfix/build_tools/cmake/horizon_hotfix_manifest.cmake")
 set(HORIZON_HOTFIX_RUNTIME_API_TARGET Horizon::hotfix-runtime-api)
-set(_horizon_slang_bin_dir "${_horizon_bin_dir}")
-if(NOT WIN32)
-    set(_horizon_slang_bin_dir "${_horizon_slang_dir}/bin")
-endif()
 
 # Header-only / header-only-style dependencies exposed only through private
 # Horizon::vendor::* targets, never as upstream global target names.
-foreach(_name IN ITEMS ktm pfr quill)
+foreach(_name IN ITEMS ktm quill)
     if(NOT TARGET Horizon::vendor::${_name})
         add_library(Horizon::vendor::${_name} INTERFACE IMPORTED GLOBAL)
         set_target_properties(Horizon::vendor::${_name} PROPERTIES
@@ -40,7 +36,6 @@ foreach(_name IN ITEMS ktm pfr quill)
     endif()
 endforeach()
 set_target_properties(Horizon::vendor::ktm PROPERTIES INTERFACE_COMPILE_FEATURES "cxx_std_17")
-set_target_properties(Horizon::vendor::pfr PROPERTIES INTERFACE_COMPILE_FEATURES "cxx_std_17")
 set_target_properties(Horizon::vendor::quill PROPERTIES
     INTERFACE_COMPILE_FEATURES "cxx_std_20"
     INTERFACE_LINK_LIBRARIES "Threads::Threads")
@@ -59,64 +54,28 @@ _horizon_import_static(Horizon::vendor::volk volk)
 if(UNIX AND NOT APPLE)
     set_property(TARGET Horizon::vendor::volk APPEND PROPERTY INTERFACE_LINK_LIBRARIES "dl")
 endif()
-_horizon_import_static(Horizon::vendor::spirv-tools-link SPIRV-Tools-link)
-_horizon_import_static(Horizon::vendor::spirv-tools-opt SPIRV-Tools-opt)
-_horizon_import_static(Horizon::vendor::spirv-tools SPIRV-Tools-static)
-set_target_properties(Horizon::vendor::spirv-tools-link PROPERTIES
-    INTERFACE_LINK_LIBRARIES "Horizon::vendor::spirv-tools-opt")
-set_target_properties(Horizon::vendor::spirv-tools-opt PROPERTIES
-    INTERFACE_LINK_LIBRARIES "Horizon::vendor::spirv-tools")
 
-if(@HORIZON_PACKAGE_HAS_OCARINA@)
-    _horizon_import_static(Horizon::vendor::fmt fmt)
-    set_target_properties(Horizon::vendor::fmt PROPERTIES INTERFACE_COMPILE_FEATURES "cxx_std_11")
-    if(MSVC)
-        set_property(TARGET Horizon::vendor::fmt APPEND PROPERTY INTERFACE_COMPILE_OPTIONS
-            "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
-    endif()
-    _horizon_import_static(Horizon::vendor::xxhash xxhash)
-    if(NOT TARGET Horizon::vendor::stb)
-        add_library(Horizon::vendor::stb INTERFACE IMPORTED GLOBAL)
-        set_target_properties(Horizon::vendor::stb PROPERTIES
-            INTERFACE_INCLUDE_DIRECTORIES "${_horizon_vendor_include}")
-    endif()
-    if(NOT TARGET Horizon::vendor::tinybvh)
-        add_library(Horizon::vendor::tinybvh INTERFACE IMPORTED GLOBAL)
-        set_target_properties(Horizon::vendor::tinybvh PROPERTIES
-            INTERFACE_INCLUDE_DIRECTORIES "${_horizon_vendor_include}")
-    endif()
+_horizon_import_static(Horizon::vendor::fmt fmt)
+set_target_properties(Horizon::vendor::fmt PROPERTIES INTERFACE_COMPILE_FEATURES "cxx_std_11")
+if(MSVC)
+    set_property(TARGET Horizon::vendor::fmt APPEND PROPERTY INTERFACE_COMPILE_OPTIONS
+        "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
 endif()
 
-function(_horizon_import_slang component file_name)
-    if(TARGET Horizon::vendor::${component})
-        return()
-    endif()
-    add_library(Horizon::vendor::${component} SHARED IMPORTED GLOBAL)
-    set_target_properties(Horizon::vendor::${component} PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_horizon_vendor_include}")
-    if(WIN32)
-        set_target_properties(Horizon::vendor::${component} PROPERTIES
-            IMPORTED_IMPLIB "${_horizon_slang_dir}/lib/${file_name}.lib"
-            IMPORTED_LOCATION "${_horizon_slang_bin_dir}/${file_name}.dll")
-    elseif(APPLE)
-        set_target_properties(Horizon::vendor::${component} PROPERTIES
-            IMPORTED_LOCATION "${_horizon_slang_dir}/lib/lib${file_name}.dylib")
-    else()
-        set_target_properties(Horizon::vendor::${component} PROPERTIES
-            IMPORTED_LOCATION "${_horizon_slang_dir}/lib/lib${file_name}.so")
-    endif()
-endfunction()
+if(@HORIZON_PACKAGE_HAS_OCARINA@)
+    _horizon_import_static(Horizon::vendor::xxhash xxhash)
 
-_horizon_import_slang(slang slang)
-set_target_properties(Horizon::vendor::slang PROPERTIES
-    INTERFACE_COMPILE_DEFINITIONS "SLANG_DYNAMIC")
-_horizon_import_slang(slang-rt slang-rt)
-_horizon_import_slang(gfx gfx)
-set_target_properties(Horizon::vendor::slang-rt PROPERTIES
-    INTERFACE_LINK_LIBRARIES "Horizon::vendor::slang")
-set_target_properties(Horizon::vendor::gfx PROPERTIES
-    INTERFACE_LINK_LIBRARIES "Horizon::vendor::slang"
-    INTERFACE_COMPILE_DEFINITIONS "SLANG_GFX_DYNAMIC")
+    add_library(Horizon::vendor::slang SHARED IMPORTED GLOBAL)
+    set_target_properties(Horizon::vendor::slang PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${_horizon_vendor_include}"
+        INTERFACE_COMPILE_DEFINITIONS "SLANG_DYNAMIC"
+        IMPORTED_LOCATION "${_horizon_slang_dir}/lib/${CMAKE_SHARED_LIBRARY_PREFIX}slang${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    if(WIN32)
+        set_target_properties(Horizon::vendor::slang PROPERTIES
+            IMPORTED_IMPLIB "${_horizon_slang_dir}/lib/slang.lib"
+            IMPORTED_LOCATION "${_horizon_bin_dir}/slang.dll")
+    endif()
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/HorizonTargets.cmake")
 
@@ -124,6 +83,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/HorizonTargets.cmake")
 # Ocarina libraries (when the package was built with it)
 # ------------------------------------------------------------------------------
 if(@HORIZON_PACKAGE_HAS_OCARINA@)
+    include("${CMAKE_CURRENT_LIST_DIR}/OcarinaShaderLibrary.cmake")
+
     function(_horizon_import_ocarina_shared target_name file_name)
         if(TARGET ${target_name})
             return()
@@ -215,14 +176,8 @@ if(NOT TARGET Horizon::hotfix-runtime-api)
 endif()
 
 # ------------------------------------------------------------------------------
-# Helicon shader compiler tool and Horizon helper functions
+# Runtime deployment helpers
 # ------------------------------------------------------------------------------
-if(@HORIZON_PACKAGE_HAS_TOOLS@)
-    set(HORIZON_SHADER_COMPILE_SCRIPTS_TARGET Horizon::ShaderCompileScripts)
-    set(HORIZON_SHADER_COMPILE_SCRIPTS_EXECUTABLE "${_horizon_bin_dir}/ShaderCompileScripts${CMAKE_EXECUTABLE_SUFFIX}")
-    include("${CMAKE_CURRENT_LIST_DIR}/HeliconShaderCompile.cmake")
-endif()
-
 function(horizon_copy_runtime_dependencies target_name)
     if(NOT TARGET ${target_name})
         message(FATAL_ERROR "horizon_copy_runtime_dependencies: unknown target '${target_name}'")
@@ -249,10 +204,6 @@ function(horizon_copy_runtime_dependencies target_name)
 endfunction()
 
 function(horizon_install_runtime_deps target_name)
-    horizon_copy_runtime_dependencies(${target_name})
-endfunction()
-
-function(helicon_install_runtime_deps target_name)
     horizon_copy_runtime_dependencies(${target_name})
 endfunction()
 

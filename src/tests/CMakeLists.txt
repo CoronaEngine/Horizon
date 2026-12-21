@@ -133,14 +133,17 @@ ocarina_add_test(test-control-flow CATEGORY codegen SOURCES
     codegen/test_control_flow.cpp)
 ocarina_add_test(test-raster-pipeline CATEGORY codegen SOURCES
     codegen/test_raster_pipeline.cpp)
-helicon_install_runtime_deps(test-codegen-raster-pipeline)
-ocarina_add_test(test-external-shader CATEGORY codegen SOURCES
-    codegen/test_external_shader.cpp)
-# The generated header exercises the build-time reflection path end to end.
-ocarina_shader_library(test-codegen-external-shader
-    OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/external_shader_headers"
-    BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/codegen"
-    FILES shaders/test_library.hlsl)
+ocarina_add_test(test-shader-library GPU CATEGORY runtime SOURCES runtime/test_shader_library.cpp)
+ocarina_shader_library(test-runtime-shader-library
+    BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
+    FILES shaders/values.hlsl shaders/scale.glsl shaders/color.slang shaders/implicit.slang)
+add_test(NAME ocarina.test-runtime-shader-library.generator
+    COMMAND "${CMAKE_COMMAND}" "-DTOOL=$<TARGET_FILE:Horizon::ocarina_shader_header>"
+            "-DRUNTIME_TEST=$<TARGET_FILE:test-runtime-shader-library>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/library-check"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/codegen/check_shader_library.cmake")
+set_tests_properties(ocarina.test-runtime-shader-library.generator PROPERTIES
+    LABELS "ocarina" RUN_SERIAL TRUE TIMEOUT 120)
 if(TEST ocarina.test-codegen-slang-alias-diagnostics.horizon)
     # Exercise backend and Slang builtin discovery from outside the executable directory.
     set_tests_properties(ocarina.test-codegen-slang-alias-diagnostics.horizon PROPERTIES
@@ -181,6 +184,8 @@ ocarina_add_test(test-compute-dispatch-parity GPU CATEGORY runtime SOURCES runti
 ocarina_add_test(test-compute-math-parity GPU CATEGORY runtime SOURCES runtime/test_compute_math_parity.cpp)
 ocarina_add_test(test-branch-pruning GPU CATEGORY runtime SOURCES runtime/test_branch_pruning.cpp)
 ocarina_add_test(test-raster-branch-pruning GPU CATEGORY runtime SOURCES runtime/test_raster_branch_pruning.cpp)
+ocarina_add_test(test-indirect-draw GPU CATEGORY runtime SOURCES runtime/test_indirect_draw.cpp)
+ocarina_add_test(test-raster-mrt GPU CATEGORY runtime SOURCES runtime/test_raster_mrt.cpp)
 ocarina_add_test(test-compute-atomic-parity GPU CATEGORY runtime SOURCES runtime/test_compute_atomic_parity.cpp
     CASES compute int64)
 if(TARGET Horizon)

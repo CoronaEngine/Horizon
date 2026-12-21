@@ -88,11 +88,16 @@ int main() {
         std::cerr << "unannotated aliases were not diagnosed\n" << diagnostics << std::endl;
         return EXIT_FAILURE;
     }
-    // A true out/inout hazard after generated calls must remain an error.
-    source += R"(
-void unrelated_inout(inout float first, inout float second) { first = 1.f; second = 2.f; }
-void unrelated_alias() { float value = 0.f; unrelated_inout(value, value); }
-)";
+    // Give the generated calls copy-in/copy-out semantics and remove only the
+    // second annotation. The first must not hide the following alias hazard.
+    const auto second = source.find(pragma, source.find(pragma) + pragma.size());
+    if (second == string::npos) {
+        std::cerr << "missing annotation on the second reference call" << std::endl;
+        return EXIT_FAILURE;
+    }
+    source.erase(second, pragma.size());
+    for (auto at = source.find("__ref "); at != string::npos; at = source.find("__ref ", at + 6))
+        source.replace(at, 6, "inout ");
     if (compile_source(source, diagnostics) || diagnostics.find("E30051") == string::npos) {
         std::cerr << "alias annotation leaked to unrelated inout calls\n" << diagnostics << std::endl;
         return EXIT_FAILURE;

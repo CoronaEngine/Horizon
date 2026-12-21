@@ -25,6 +25,9 @@ namespace {
 
 // Increment on changes to the generated code or resource binding convention.
 constexpr unsigned slang_source_cache_version = 17u;
+// Route any implicit Slang descriptor heap outside Ocarina's explicit sets.
+// Such heaps can be synthesized during lowering and escape module reflection.
+constexpr uint32_t library_heap_set = RuntimeShaderLayout::parameterSet + 1u;
 
 string read_source(const fs::path &path) {
     std::ifstream stream(path, std::ios::binary);
@@ -41,33 +44,6 @@ uint64_t builtin_hash(const fs::path &directory) {
         key = hash64(key, source);
     }
     return key;
-}
-
-struct ShaderDependencies {
-    uint64_t key;
-    bool needs_private_session{false};
-};
-
-// Slang remembers included files by path. External sources need a fresh session
-// on a cache miss, and their contents must be part of every affected stage key.
-ShaderDependencies shader_dependencies(const SlangCompilerConfig &config,
-                                        const Function &first, const Function *second = nullptr) {
-    ShaderDependencies inputs{builtin_hash(config.builtin_directory)};
-    for (const auto *function : {&first, second}) {
-        if (!function) continue;
-        function->for_each_header([&](string_view path) {
-            inputs.needs_private_session = true;
-            const fs::path header{path};
-            inputs.key = hash64(inputs.key, read_source(header));
-            if (header.is_relative())
-                inputs.key = hash64(inputs.key, read_source(config.builtin_directory / header));
-        });
-        function->for_each_embedded_source([&](const EmbeddedShaderFile &file) {
-            inputs.needs_private_session = true;
-            inputs.key = hash64(inputs.key, string_view{file.name}, string_view{file.source});
-        });
-    }
-    return inputs;
 }
 
 string shader_defines(const SlangCompilerConfig &config, const ShaderCompileOptions &options,
@@ -357,10 +333,19 @@ struct FloatControls {
                     "Half fused operations require float32 RTE and signed-zero/NaN/Inf preservation on this device");
     }
 
-    uint64_t cache_key(const ShaderDependencies &inputs, slang::IGlobalSession *session) const {
-        auto key = hash64(inputs.key, string_view(session->getBuildTagString()),
+    uint64_t cache_key(uint64_t builtins, slang::IGlobalSession *session, const ShaderLibraries &libraries) const {
+        const string_view build_tag{session->getBuildTagString()};
+        auto key = hash64(builtins, build_tag,
                           string_view("spirv_1_5-precise-triangle-payload-v1"),
                           requires_half_rte, preserve_float16, rte_widths, independent_float32_rounding);
+        // The generated stage contains the imports, but the implementation is
+        // in the serialized modules. Check their SDK even on a disk cache hit.
+        if (!libraries.empty()) key = hash64(key, library_heap_set);
+        for (const auto &library : libraries) {
+            OC_ERROR_IF(library->build_tag != build_tag, "Rebuild shader library ", library->name,
+                        " with the runtime Slang SDK (", build_tag, ")");
+            key = hash64(key, library->hash);
+        }
 #ifdef __APPLE__
         key = hash64(key, string_view("moltenvk-volatile-loads"));
 #endif
@@ -368,7 +353,27 @@ struct FloatControls {
     }
 };
 
-void finalize_spirv(vector<uint32_t> &spirv, ShaderExecutionMode mode, const FloatControls &controls) {
+void validate_library_stage(const vector<uint32_t> &spirv, ShaderExecutionMode mode) {
+    constexpr uint32_t op_entry_point = 15u, op_decorate = 71u, op_control_barrier = 224u;
+    constexpr uint32_t descriptor_set = 34u;
+    uint32_t entries = 0;
+    for (size_t offset = 5u; offset < spirv.size();) {
+        const uint32_t count = spirv[offset] >> 16u, op = spirv[offset] & 0xffffu;
+        OC_ERROR_IF(count == 0u || count > spirv.size() - offset, "Malformed Slang SPIR-V instruction");
+        if (op == op_entry_point) ++entries;
+        if (op == op_decorate && count == 4u && spirv[offset + 2u] == descriptor_set)
+            OC_ERROR_IF(spirv[offset + 3u] >= library_heap_set,
+                        "Shader libraries cannot introduce implicit descriptor heaps");
+        OC_ERROR_IF(op == op_control_barrier && mode == ShaderExecutionMode::RayTracingPipeline,
+                    "Shader library workgroup barriers are incompatible with native ray tracing");
+        offset += count;
+    }
+    OC_ERROR_IF(entries != 1u, "Expected exactly one Ocarina entry point after shader library linking");
+}
+
+void finalize_spirv(vector<uint32_t> &spirv, ShaderExecutionMode mode, const FloatControls &controls,
+                    bool has_libraries) {
+    if (has_libraries) validate_library_stage(spirv, mode);
     if (mode == ShaderExecutionMode::ComputeRayQuery) normalize_ray_query_extensions(spirv);
     if (controls.requires_half_rte) {
         // Half fused operations use FP32 arithmetic internally.
@@ -439,7 +444,28 @@ void report_diagnostics(slang::IBlob *diagnostics) {
         OC_WARNING_FORMAT("Slang diagnostics:\n{}", static_cast<const char *>(diagnostics->getBufferPointer()));
 }
 
-vector<uint32_t> compile_entry(slang::ISession *session, slang::IModule *module, const Stage &stage) {
+void load_libraries(slang::ISession *session, const ShaderLibraries &libraries) {
+    for (const auto &library : libraries) {
+        Slang::ComPtr<slang::IBlob> blob, diagnostics;
+        blob.attach(slang_createBlob(library->ir.data(), library->ir.size()));
+        OC_ERROR_IF(!blob, "Cannot allocate shader library ", library->name);
+        const auto path = library->name + ".slang-module";
+        // The session owns the loaded module through linking, including
+        // delayed selection of a pruned branch.
+        auto *module = session->loadModuleFromIRBlob(library->name.c_str(), path.c_str(), blob.get(),
+                                                     diagnostics.writeRef());
+        report_diagnostics(diagnostics.get());
+        OC_ERROR_IF(!module, "Cannot load Slang library ", library->name);
+        OC_ERROR_IF(module->getDefinedEntryPointCount() != 0,
+                    "Shader libraries cannot define entry points: ", library->name);
+        const auto layout = module->getLayout();
+        OC_ERROR_IF(!layout || layout->getParameterCount() != 0,
+                    "Shader libraries cannot introduce global parameters: ", library->name);
+    }
+}
+
+vector<uint32_t> compile_entry(slang::ISession *session, slang::IModule *module, const Stage &stage,
+                               bool has_imports) {
     Slang::ComPtr<slang::IEntryPoint> entry;
     auto result = module->findEntryPointByName(stage.entry, entry.writeRef());
     OC_ERROR_IF(SLANG_FAILED(result) || !entry, "Slang entry point missing: ", stage.entry);
@@ -448,7 +474,13 @@ vector<uint32_t> compile_entry(slang::ISession *session, slang::IModule *module,
     Slang::ComPtr<slang::IBlob> diagnostics, blob;
     result = session->createCompositeComponentType(components, 2, linked.writeRef(), diagnostics.writeRef());
     report_diagnostics(diagnostics.get());
-    OC_ERROR_IF(SLANG_FAILED(result), "Slang link failed for ", stage.entry);
+    OC_ERROR_IF(SLANG_FAILED(result) || !linked, "Slang composition failed for ", stage.entry);
+    if (has_imports) {
+        Slang::ComPtr<slang::IComponentType> composite = std::move(linked);
+        result = composite->link(linked.writeRef(), diagnostics.writeRef());
+        report_diagnostics(diagnostics.get());
+        OC_ERROR_IF(SLANG_FAILED(result) || !linked, "Slang library link failed for ", stage.entry);
+    }
     result = linked->getEntryPointCode(0, 0, blob.writeRef(), diagnostics.writeRef());
     report_diagnostics(diagnostics.get());
     OC_ERROR_IF(SLANG_FAILED(result) || !blob, "Slang SPIR-V generation failed for ", stage.entry);
@@ -464,94 +496,39 @@ SlangShaderCompiler::SlangShaderCompiler(SlangCompilerConfig config) noexcept
 SlangShaderCompiler::~SlangShaderCompiler() noexcept {
     for (auto *session : sessions_) if (session) session->release();
     if (global_session_) global_session_->release();
+    if (library_global_session_) library_global_session_->release();
 }
 
-namespace {
-
-// Resolves '#include' of an external shader library from the source text the
-// program already carries, and delegates every other path to the disk.
-class EmbeddedShaderFileSystem final : public ISlangFileSystem {
-public:
-    EmbeddedShaderFileSystem(const Function &first, const Function *second) {
-        add(first);
-        if (second != nullptr) add(*second);
-    }
-
-    SLANG_NO_THROW SlangResult SLANG_MCALL queryInterface(const SlangUUID &uuid, void **out_object) override {
-        if (out_object == nullptr) return SLANG_E_INVALID_ARG;
-        if (uuid == SLANG_UUID_ISlangFileSystem || uuid == SLANG_UUID_ISlangUnknown) {
-            *out_object = static_cast<ISlangFileSystem *>(this);
-            addRef();
-            return SLANG_OK;
-        }
-        return SLANG_E_NO_INTERFACE;
-    }
-    SLANG_NO_THROW uint32_t SLANG_MCALL addRef() override { return ++references_; }
-    SLANG_NO_THROW uint32_t SLANG_MCALL release() override {
-        const uint32_t remaining = --references_;
-        if (remaining == 0u) delete this;
-        return remaining;
-    }
-    SLANG_NO_THROW void *SLANG_MCALL castAs(const SlangUUID &uuid) override {
-        return uuid == SLANG_UUID_ISlangFileSystem ? static_cast<ISlangFileSystem *>(this) : nullptr;
-    }
-
-    SLANG_NO_THROW SlangResult SLANG_MCALL loadFile(const char *path, ISlangBlob **out_blob) override {
-        if (out_blob == nullptr) return SLANG_E_INVALID_ARG;
-        const std::string normalized = normalize(path);
-        // The include may arrive with a search directory in front of it.
-        for (const auto &[name, source] : files_) {
-            if (normalized == name || normalized.ends_with("/" + name)) {
-                *out_blob = slang_createBlob(source.data(), source.size());
-                return *out_blob != nullptr ? SLANG_OK : SLANG_E_OUT_OF_MEMORY;
-            }
-        }
-        // Everything else (device builtins, cached stages) is an ordinary file.
-        std::ifstream file{path == nullptr ? "" : path, std::ios::binary};
-        if (!file) return SLANG_E_NOT_FOUND;
-        const std::string content{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
-        *out_blob = slang_createBlob(content.data(), content.size());
-        return *out_blob != nullptr ? SLANG_OK : SLANG_E_OUT_OF_MEMORY;
-    }
-
-private:
-    void add(const Function &function) {
-        function.for_each_embedded_source([&](const EmbeddedShaderFile &file) {
-            files_.emplace(normalize(file.name), file.source);
-        });
-    }
-    [[nodiscard]] static std::string normalize(std::string_view path) {
-        std::string result{path};
-        std::replace(result.begin(), result.end(), '\\', '/');
-        return result;
-    }
-
-    std::unordered_map<std::string, std::string> files_;
-    std::atomic<uint32_t> references_{1u};
-};
-
-}// namespace
-
-slang::ISession *SlangShaderCompiler::session_for(ShaderExecutionMode mode) const noexcept {
+slang::ISession *SlangShaderCompiler::acquire_session(ShaderExecutionMode mode,
+                                                     const ShaderLibraries &libraries) const noexcept {
+    // Slang interns modules by name. A private session prevents stale IR when a
+    // library with the same logical name changes in a long-lived process.
+    if (!libraries.empty()) return create_session(mode, libraries);
     auto &session = sessions_[static_cast<size_t>(mode)];
     if (!session) session = create_session(mode);
+    session->addRef();
     return session;
 }
 
-slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode, const Function *first,
-                                                     const Function *second) const noexcept {
-    if (!global_session_) {
-        // External shader libraries may be GLSL, which needs the optional
-        // front-end enabled before the global session exists.
-        // Keep the struct default member initializers: structureSize must stay valid.
-        SlangGlobalSessionDesc global_desc;
-        global_desc.enableGLSL = true;
-        auto result = slang::createGlobalSession(&global_desc, &global_session_);
-        OC_ERROR_IF(SLANG_FAILED(result) || !global_session_, "Slang global session creation failed");
+slang::IGlobalSession *SlangShaderCompiler::global_for(const ShaderLibraries &libraries) const noexcept {
+    // GLSL IR may reference the optional 'glsl' standard module. Keep the
+    // default compiler independent of that component for programs without libraries.
+    auto &global = libraries.empty() ? global_session_ : library_global_session_;
+    if (!global) {
+        SlangGlobalSessionDesc desc;
+        desc.enableGLSL = !libraries.empty();
+        auto result = slang::createGlobalSession(&desc, &global);
+        OC_ERROR_IF(SLANG_FAILED(result) || !global, "Slang global session creation failed");
     }
+    return global;
+}
+
+slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode,
+                                                   const ShaderLibraries &libraries) const noexcept {
+    auto *global = global_for(libraries);
     slang::TargetDesc target{};
     target.format = SLANG_SPIRV;
-    target.profile = global_session_->findProfile("spirv_1_5");
+    target.profile = global->findProfile("spirv_1_5");
     target.floatingPointMode = SLANG_FLOATING_POINT_MODE_PRECISE;
 
     // Slang's texture intrinsics carry these standard-library requirements even
@@ -568,7 +545,7 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode, c
     if (mode == ShaderExecutionMode::RayTracingPipeline) capabilities.push_back("spvRayTracingKHR");
     vector<slang::CompilerOptionEntry> options;
     for (const auto *name : capabilities) {
-        auto cap = global_session_->findCapability(name);
+        auto cap = global->findCapability(name);
         OC_ERROR_IF(cap == SLANG_CAPABILITY_UNKNOWN, "Unknown Slang capability: ", name);
         slang::CompilerOptionEntry option{};
         option.name = slang::CompilerOptionName::Capability;
@@ -579,6 +556,12 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode, c
     entry_names.name = slang::CompilerOptionName::VulkanUseEntryPointName;
     entry_names.value.intValue0 = 1;
     options.push_back(entry_names);
+    if (!libraries.empty()) {
+        slang::CompilerOptionEntry heap_space{};
+        heap_space.name = slang::CompilerOptionName::BindlessSpaceIndex;
+        heap_space.value.intValue0 = library_heap_set;
+        options.push_back(heap_space);
+    }
     target.compilerOptionEntries = options.data();
     target.compilerOptionEntryCount = uint32_t(options.size());
 
@@ -592,19 +575,12 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode, c
     session_desc.searchPaths             = search_paths;
     session_desc.searchPathCount         = 1;
     session_desc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_ROW_MAJOR;
-    // '#include "*.glsl"' inside a Slang stage is parsed with the GLSL syntax.
-    session_desc.allowGLSLSyntax = true;
-    // External shader libraries are carried by the program: their includes are
-    // served from memory, every other path still comes from the disk.
-    Slang::ComPtr<ISlangFileSystem> file_system;
-    if (first != nullptr) {
-        file_system.attach(new EmbeddedShaderFileSystem(*first, second));
-        session_desc.fileSystem = file_system.get();
-    }
+    session_desc.allowGLSLSyntax = !libraries.empty();
 
     slang::ISession *session = nullptr;
-    auto result = global_session_->createSession(session_desc, &session);
+    auto result = global->createSession(session_desc, &session);
     OC_ERROR_IF(SLANG_FAILED(result) || !session, "Slang target session creation failed");
+    load_libraries(session, libraries);
     return session;
 }
 
@@ -620,21 +596,21 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
     OC_ERROR_IF(query && !config_.has_ray_query, "Slang ray query unavailable on device");
     OC_ERROR_IF(native && !config_.has_ray_tracing_pipeline, "Slang native ray tracing pipeline unavailable on device");
     const char *label = mode_label(mode);
-    auto *session = session_for(mode);
-    auto [body, function_name, requires_half_rte] = AstToSlangSource::generate(
+    auto [body, function_name, requires_half_rte, libraries] = AstToSlangSource::generate(
         function, context, config_.code_obfuscation, config_.supports_warp32);
     OC_ERROR_IF(body.empty(), "Slang source missing for ", function_name);
     const FloatControls controls{config_, requires_half_rte};
     const string source = shader_defines(config_, context.options, mode, workgroup_size) +
                           device_builtins() + body;
-    const auto inputs = shader_dependencies(config_, function);
+    const auto builtins = builtin_hash(config_.builtin_directory);
     const auto stages = native ? span<const Stage>(native_stages) : span<const Stage>(compute_stages);
-    auto key = hash64(controls.cache_key(inputs, global_session_), source, context.description, string_view(label));
+    auto key = hash64(controls.cache_key(builtins, global_for(libraries), libraries),
+                      source, context.description, string_view(label));
     for (const auto &stage : stages) key = hash64(key, stage.stage, string_view(stage.entry));
     const string program_key = ocarina::format("{}_{}_{:x}", function_name, label, key);
     const auto cache_dir = config_.cache_directory / "slang_cache";
     fs::create_directories(cache_dir);
-    Slang::ComPtr<slang::ISession> literal_session;
+    Slang::ComPtr<slang::ISession> session;
     Slang::ComPtr<slang::IModule> module;
     ShaderProgram program{mode, {}};
     for (const auto &stage : stages) {
@@ -647,17 +623,14 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
             OC_INFO_FORMAT("shader SPIR-V cache miss: {}.spv", name);
             const auto start = std::chrono::steady_clock::now();
             if (!module) {
-                if (inputs.needs_private_session) {
-                    literal_session.attach(create_session(mode, &function));
-                    session = literal_session.get();
-                }
+                session.attach(acquire_session(mode, libraries));
                 Slang::ComPtr<slang::IBlob> diagnostics;
                 module = session->loadModuleFromSourceString(program_key.c_str(), nullptr, source.c_str(), diagnostics.writeRef());
                 report_diagnostics(diagnostics.get());
                 OC_ERROR_IF(!module, "Slang source failed for ", diagnostic.string());
             }
-            spirv = compile_entry(session, module.get(), stage);
-            finalize_spirv(spirv, mode, controls);
+            spirv = compile_entry(session.get(), module.get(), stage, !libraries.empty());
+            finalize_spirv(spirv, mode, controls, !libraries.empty());
             write_cache_file(path, spirv.data(), spirv.size() * sizeof(uint32_t));
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             OC_INFO_FORMAT("task Slang compile {}.slang is take {} ms", name, ms);
@@ -674,13 +647,7 @@ ShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vertex
                                                             const ShaderCompilationContext &context) const noexcept {
     switch_profile::Scope profile{"SlangShaderCompiler::compile_raster_program", "slang"};
     std::lock_guard lock(*compile_mutex_);
-    auto *session = session_for(ShaderExecutionMode::Compute);
-    const auto inputs = shader_dependencies(config_, vertex, &fragment);
-    Slang::ComPtr<slang::ISession> embedded_session;
-    if (inputs.needs_private_session) {
-        embedded_session.attach(create_session(ShaderExecutionMode::Compute, &vertex, &fragment));
-        session = embedded_session.get();
-    }
+    const auto builtins = builtin_hash(config_.builtin_directory);
     auto emitted = AstToSlangSource::generate_raster_pipeline(
         vertex, fragment, context, config_.code_obfuscation, config_.supports_warp32);
     OC_ERROR_IF(emitted.vertex.source.empty() || emitted.fragment.source.empty(),
@@ -697,11 +664,12 @@ ShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vertex
     const auto cache_dir = config_.cache_directory / "slang_cache";
     fs::create_directories(cache_dir);
     ShaderProgram program{ShaderExecutionMode::Compute, {}};
-    Slang::ComPtr<slang::IModule> module;
     for (size_t index = 0u; index < 2u; ++index) {
+        const auto &libraries = bodies[index]->libraries;
         const FloatControls controls{config_, bodies[index]->requires_half_rte};
         const string source = preamble + bodies[index]->source;
-        const auto key = hash64(controls.cache_key(inputs, global_session_), source, raster_stages[index].stage);
+        const auto key = hash64(controls.cache_key(builtins, global_for(libraries), libraries),
+                                source, raster_stages[index].stage);
         const string name = ocarina::format(
             "ocarina_raster_{}_{}_{:x}", context.description, index == 0u ? "vert" : "frag", key);
         const auto path = cache_dir / (name + ".spv");
@@ -711,12 +679,14 @@ ShaderProgram SlangShaderCompiler::compile_raster_program(const Function &vertex
         if (spirv.empty()) {
             OC_INFO_FORMAT("raster shader SPIR-V cache miss: {}.spv", name);
             const auto start = std::chrono::steady_clock::now();
+            Slang::ComPtr<slang::ISession> session;
+            session.attach(acquire_session(ShaderExecutionMode::Compute, libraries));
             Slang::ComPtr<slang::IBlob> diagnostics;
-            module = session->loadModuleFromSourceString(name.c_str(), nullptr, source.c_str(), diagnostics.writeRef());
+            auto *module = session->loadModuleFromSourceString(name.c_str(), nullptr, source.c_str(), diagnostics.writeRef());
             report_diagnostics(diagnostics.get());
             OC_ERROR_IF(!module, "Slang raster source failed for ", diagnostic.string());
-            spirv = compile_entry(session, module.get(), raster_stages[index]);
-            finalize_spirv(spirv, program.execution_mode, controls);
+            spirv = compile_entry(session.get(), module, raster_stages[index], !libraries.empty());
+            finalize_spirv(spirv, program.execution_mode, controls, !libraries.empty());
             write_cache_file(path, spirv.data(), spirv.size() * sizeof(uint32_t));
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             OC_INFO_FORMAT("task Slang raster compile {}.slang is take {} ms", name, ms);
@@ -748,6 +718,7 @@ struct SlangPrunedStage::State {
     vector<std::function<bool()>> detectors;
     ShaderExecutionMode mode{ShaderExecutionMode::Compute};
     ShaderStage stage{ShaderStage::Compute};
+    bool has_libraries{};
     string cache_prefix;
     fs::path cache_dir;
     FloatControls controls;
@@ -812,7 +783,7 @@ ShaderProgram SlangPrunedStage::link(const vector<bool> &conditions) const noexc
         OC_ERROR_IF(SLANG_FAILED(result) || !blob, "Slang SPIR-V generation failed for ", name);
         const auto *words = static_cast<const uint32_t *>(blob->getBufferPointer());
         spirv.assign(words, words + blob->getBufferSize() / sizeof(uint32_t));
-        finalize_spirv(spirv, state_->mode, state_->controls);
+        finalize_spirv(spirv, state_->mode, state_->controls, state_->has_libraries);
         const auto path = state_->cache_dir / (name + ".spv");
         write_cache_file(path, spirv.data(), spirv.size() * sizeof(uint32_t));
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -848,10 +819,7 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
         emitted = AstToSlangSource::generate_pruned(
             vertex, context, config_.code_obfuscation, config_.supports_warp32);
     }
-    const Function *second = raster ? &fragment : nullptr;
-    const auto inputs = shader_dependencies(config_, vertex, second);
-    Slang::ComPtr<slang::ISession> session;
-    session.attach(inputs.needs_private_session ? create_session(mode, &vertex, second) : create_session(mode));
+    const auto builtins = builtin_hash(config_.builtin_directory);
     const FloatControls controls{config_, emitted.requires_half_rte};
     const string defines = shader_defines(config_, context.options, mode, workgroup_size);
     const string header_source = defines + device_builtins() + emitted.header_source;
@@ -864,7 +832,8 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
         false_sources.push_back(defines + branch.false_source);
     }
 
-    auto key = hash64(controls.cache_key(inputs, global_session_), header_source, core_source,
+    const auto dependency_key = controls.cache_key(builtins, global_for(emitted.libraries), emitted.libraries);
+    auto key = hash64(dependency_key, header_source, core_source,
                       context.description, string_view(label), stage_flag);
     for (size_t index = 0u; index < emitted.branches.size(); ++index) {
         key = hash64(key, true_sources[index], false_sources[index]);
@@ -886,6 +855,8 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
         write_cache_file(diagnostic, debug.data(), debug.size());
     }
 
+    Slang::ComPtr<slang::ISession> session;
+    session.attach(create_session(mode, emitted.libraries));
     auto load_module = [&](const string &name, const string &source) {
         Slang::ComPtr<slang::IBlob> diagnostics;
         // ISession keeps ownership of loaded modules; the returned pointer is
@@ -920,7 +891,8 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
         state->module_sources.push_back(false_sources[index]);
     }
     state->compiler_mutex = compile_mutex_;
-    state->global_session = Slang::ComPtr<slang::IGlobalSession>(global_session_);
+    state->has_libraries = !emitted.libraries.empty();
+    state->global_session = session->getGlobalSession();
     state->session = session;
     state->header = header;
     state->core = core;

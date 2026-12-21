@@ -63,17 +63,14 @@ void requirements() {
         f->expr_statement(f->thread_id());
         f->expr_statement(f->call_builtin(nullptr, CallOp::SYNCHRONIZE_BLOCK, {}));
         f->expr_statement(f->call_builtin(Type::of<uint>(), CallOp::WARP_LANE_ID, {}));
-        f->expr_statement(f->call(nullptr, "opaque_fn", {}));
-        f->add_header("opaque.slang");
     });
     const auto left = Function::define_callable([&] { invoke(leaf); });
     const auto right = Function::define_callable([&] { invoke(leaf); });
     const auto root = Function::define_kernel([&] { invoke(left); invoke(right); });
     const auto r = analyze_function_requirements(*root);
     check(!r.uses_trace && r.requires_compute_workgroups && r.uses_warp &&
-          r.has_native_source && !native_trace_compatible(r), "nested stage restrictions were lost");
-    for (string_view reason : {"block_idx", "thread_idx", "thread_id", "synchronize_block",
-                               "warp operation", "native call 'opaque_fn'", "custom header 'opaque.slang'"}) {
+          !native_trace_compatible(r), "nested stage restrictions were lost");
+    for (string_view reason : {"block_idx", "thread_idx", "thread_id", "synchronize_block", "warp operation"}) {
         const auto expected = ocarina::format("callable 'nested_leaf': {}", reason);
         const auto count = std::count(r.diagnostic_sources.begin(), r.diagnostic_sources.end(), expected);
         if (count != 1) {
@@ -82,10 +79,6 @@ void requirements() {
             std::exit(1);
         }
     }
-
-    const auto header_count = std::count_if(r.diagnostic_sources.begin(), r.diagnostic_sources.end(),
-        [](const string &message) { return message.find("custom header 'opaque.slang'") != string::npos; });
-    check(header_count == 1, "a propagated header was reported again on a caller");
 
     const auto shared = Function::define_kernel([] {
         auto *f = Function::current();

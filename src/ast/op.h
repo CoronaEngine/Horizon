@@ -248,6 +248,7 @@ enum struct CallOp : uint32_t {
     TRACE_CLOSEST_WITH_DISTANCE,
     TEX2D_SAMPLE_CLAMP,
     TEX2D_GATHER,
+    EXTERNAL,
 
     COUNT
 };

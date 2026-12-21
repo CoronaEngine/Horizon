@@ -18,24 +18,15 @@ include(horizon_image_dependencies)
 
 if(HORIZON_BUILD_ENGINE)
     include(horizon_engine_dependencies)
+endif()
+if(HORIZON_BUILD_OCARINA)
     include(horizon_slang)
-    include(horizon_runtime_deps)
-
-    # ======================== Shader 自动编译模块 ========================
-    include(HeliconShaderCompile)
-include(OcarinaShaderLibrary)
+    add_subdirectory(src/shader_library)
+    include(OcarinaShaderLibrary)
 endif()
 
 add_subdirectory(src)
 add_subdirectory(src/hotfix)
-
-# Ocarina needs the shader-header generator even when the Helicon tools are off.
-if(NOT TARGET shader_tools_added AND
-   (HORIZON_BUILD_TOOLS OR HORIZON_BUILD_EXAMPLES OR HORIZON_BUILD_OCARINA OR
-    (HORIZON_BUILD_ENGINE AND HORIZON_BUILD_TESTS)))
-    set(shader_tools_added ON)
-    add_subdirectory(tools)
-endif()
 
 if(HORIZON_BUILD_OCARINA_TESTS)
     enable_testing()
@@ -55,10 +46,6 @@ endif()
 if (MSVC)
     add_compile_options(/Zi)
     add_link_options(/INCREMENTAL:NO)
-
-    if(TARGET Helicon)
-        target_compile_options(Helicon PUBLIC /utf-8)
-    endif()
 endif()
 
 include(horizon_ocarina)

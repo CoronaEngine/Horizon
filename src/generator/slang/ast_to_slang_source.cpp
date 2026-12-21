@@ -22,6 +22,14 @@ namespace ocarina {
 
 namespace {
 
+string library_imports(const ShaderLibraries &libraries) {
+    string source;
+    for (const auto &library : libraries) {
+        source += "import " + library->name + ";\n";
+    }
+    return source;
+}
+
 [[nodiscard]] bool contains_call(const Expression *expr) noexcept {
     switch (expr->tag()) {
         case Expression::Tag::CALL: return true;
@@ -177,7 +185,7 @@ constexpr std::array<SlangScalarName, 12> slang_scalar_names{{
             const auto op = static_cast<const CallExpr *>(value)->call_op();
             return !(is_half_constructor(op) || op == CallOp::FLOAT2HALF ||
                      op == CallOp::FMA || op == CallOp::INVERSE ||
-                     op == CallOp::CUSTOM || op == CallOp::SELECT ||
+                     op == CallOp::CUSTOM || op == CallOp::EXTERNAL || op == CallOp::SELECT ||
                      op == CallOp::BYTE_BUFFER_READ ||
                      op == CallOp::BINDLESS_ARRAY_BUFFER_READ || op == CallOp::BINDLESS_ARRAY_BYTE_BUFFER_READ);
         }
@@ -430,7 +438,7 @@ struct PrunedRefs {
 void note_branch_ref(const Variable &variable, const std::set<uint> &locals, PrunedRefs &refs) noexcept {
     if (locals.contains(variable.uid())) return;
     const auto tag = variable.tag();
-    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED || tag == Variable::Tag::EXTERNAL) return;
+    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED) return;
     if (tag == Variable::Tag::RASTER_POSITION || tag == Variable::Tag::RASTER_TARGET) {
         refs.uses_output = true;
         return;
@@ -469,8 +477,7 @@ void mark_branch_write(const Expression *lhs, const std::set<uint> &locals, Prun
         refs.writes_output = true;
         return;
     }
-    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED || tag == Variable::Tag::EXTERNAL ||
-        tag == Variable::Tag::REFERENCE) {
+    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED || tag == Variable::Tag::REFERENCE) {
         return;
     }
     // Writing through a buffer/texture descriptor (buffer[i] = ...) does not
@@ -608,7 +615,9 @@ EmittedSlangSource AstToSlangSource::generate(const Function &function, const Sh
     }
     emitter.reachable_functions_ = std::move(requirements.reachable_functions);
     emitter.emit(function);
-    return {string(emitter.scratch().view()), function.func_name(), emitter.requires_half_rte_};
+    auto source = library_imports(requirements.libraries);
+    source += emitter.scratch().view();
+    return {std::move(source), function.func_name(), emitter.requires_half_rte_, std::move(requirements.libraries)};
 }
 
 namespace {
@@ -616,6 +625,7 @@ namespace {
 struct RasterPairSetup {
     vector<Variable> uniforms;
     vector<Variable> resources;
+    uint32_t push_bytes{};
 };
 
 // Validate the vertex/fragment pair and collect the shared uniform/resource
@@ -693,8 +703,10 @@ struct RasterPairSetup {
         });
     }
     const UniformLayout uniform_layout = pipeline_uniform_layout(vertex, fragment);
-    OC_ERROR_IF(uniform_layout.value_size > 128u,
-                "Raster value uniforms need ", uniform_layout.value_size,
+    setup.push_bytes = uniform_layout.value_size;
+    const auto push_size = setup.push_bytes + (vertex.uses_draw_id() ? 4u : 0u);
+    OC_ERROR_IF(push_size > 128u,
+                "Raster value uniforms need ", push_size,
                 " bytes, more than the 128-byte push constant limit");
     OC_ERROR_IF(uniform_layout.resource_size > 65536u,
                 "Raster resource descriptors need ", uniform_layout.resource_size,
@@ -722,13 +734,16 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
         emitter.entry_kind_ = kind;
         emitter.entry_function_ = &function;
         emitter.raster_pipeline_uniforms_ = &uniforms;
+        emitter.raster_push_bytes_ = setup.push_bytes;
         emitter.raster_pipeline_resources_ = &resources;
         auto requirements = analyze_function_requirements(function);
         OC_ERROR_IF(requirements.uses_trace, "Raster pipeline shaders cannot use trace operations");
         emitter.reachable_functions_ = std::move(requirements.reachable_functions);
         emitter.emit(function);
-        return EmittedSlangSource{string(emitter.scratch().view()), function.func_name(stage_hash),
-                                  emitter.requires_half_rte_};
+        auto source = library_imports(requirements.libraries);
+        source += emitter.scratch().view();
+        return EmittedSlangSource{std::move(source), function.func_name(stage_hash),
+                                  emitter.requires_half_rte_, std::move(requirements.libraries)};
     };
     return {emit_stage(vertex, EntryKind::RASTER_VERTEX, vertex_stage_hash),
             emit_stage(fragment, EntryKind::RASTER_FRAGMENT, fragment_stage_hash)};
@@ -736,12 +751,6 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
 
 void AstToSlangSource::emit(const Function &function) noexcept {
     if (!reachable_functions_.contains(&function)) return;
-    if (!supports_warp32_) {
-        // Native source can hide subgroup operations from the AST checks.
-        function.for_each_header([](string_view) {
-            OC_ERROR("Device without warp32 support cannot validate custom shader headers");
-        });
-    }
     AstToCppSource::emit(function, function.is_kernel() ? context_.description : function.description());
 }
 
@@ -774,7 +783,7 @@ EmittedSlangPrunedStage AstToSlangSource::generate_pruned(
     emitter.reachable_functions_ = std::move(requirements.reachable_functions);
     emitter.pruned_ = true;
     emitter._emit_pruned_stage(function);
-    return emitter._pruned_result(function, 0ull);
+    return emitter._pruned_result(function, std::move(requirements.libraries), 0ull);
 }
 
 EmittedSlangPrunedPipeline AstToSlangSource::generate_raster_pruned(
@@ -790,13 +799,14 @@ EmittedSlangPrunedPipeline AstToSlangSource::generate_raster_pruned(
         emitter.entry_kind_ = kind;
         emitter.entry_function_ = &function;
         emitter.raster_pipeline_uniforms_ = &setup.uniforms;
+        emitter.raster_push_bytes_ = setup.push_bytes;
         emitter.raster_pipeline_resources_ = &setup.resources;
         auto requirements = analyze_function_requirements(function);
         OC_ERROR_IF(requirements.uses_trace, "Raster pipeline shaders cannot use trace operations");
         emitter.reachable_functions_ = std::move(requirements.reachable_functions);
         emitter.pruned_ = true;
         emitter._emit_pruned_stage(function);
-        return emitter._pruned_result(function, stage_hash);
+        return emitter._pruned_result(function, std::move(requirements.libraries), stage_hash);
     };
     return {emit_stage(vertex, EntryKind::RASTER_VERTEX, vertex_stage_hash),
             emit_stage(fragment, EntryKind::RASTER_FRAGMENT, fragment_stage_hash)};
@@ -808,12 +818,6 @@ void AstToSlangSource::_emit_pruned_stage(const Function &function) noexcept {
         SCRATCH_GUARD(pruned_header_types_)
         _emit_comment(function.description());
         _emit_newline();
-        function.for_each_header([&](string_view header) {
-            current_scratch() << "#include \"" << header << "\"\n";
-        });
-        function.for_each_embedded_source([&](const EmbeddedShaderFile &file) {
-            current_scratch() << "#include \"" << file.name << "\"\n";
-        });
         std::function<void(const Function &)> emit_structs = [&](const Function &f) {
             f.for_each_structure([&](const Type *type) { visit(type); });
             f.for_each_custom_func([&](const Function *callee) {
@@ -935,9 +939,15 @@ string AstToSlangSource::_pruned_externs(const vector<size_t> &refs) const noexc
     return result;
 }
 
-EmittedSlangPrunedStage AstToSlangSource::_pruned_result(const Function &function, uint64_t stage_hash) noexcept {
+EmittedSlangPrunedStage AstToSlangSource::_pruned_result(const Function &function, ShaderLibraries libraries,
+                                                       uint64_t stage_hash) noexcept {
     EmittedSlangPrunedStage result;
-    string header = string(pruned_header_types_.view());
+    // Slang imports are local to a module. The header (callables), the core
+    // and either branch can each reference a symbol from this stage's libraries.
+    const auto imports = library_imports(libraries);
+    result.libraries = std::move(libraries);
+    string header = imports;
+    header += pruned_header_types_.view();
     // Declare every branch function in the shared header. Callables, storage
     // helpers and specialized callable variants may emit calls while their
     // module reference frame is not the header frame; declaring the complete
@@ -954,12 +964,14 @@ EmittedSlangPrunedStage AstToSlangSource::_pruned_result(const Function &functio
     header += string(pruned_header_helpers_.view());
     header += string(pruned_header_functions_.view());
     result.header_source = ocarina::move(header);
-    string core = "import type_header;\n";
+    string core = imports + "import type_header;\n";
     core += _pruned_externs(pruned_core_refs_);
     core += string(pruned_core_.view());
     result.core_source = ocarina::move(core);
     result.branches.reserve(pruned_branches_.size());
     for (auto &branch : pruned_branches_) {
+        branch.true_module.insert(0, imports);
+        branch.false_module.insert(0, imports);
         result.branches.push_back({ocarina::move(branch.true_module), ocarina::move(branch.false_module), branch.detector});
     }
     result.function_name = function.func_name(stage_hash);
@@ -1169,15 +1181,6 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
         current_scratch() << ")";
     };
 
-    string_view func_name = expr->function_name();
-    if (!func_name.empty()) {
-        OC_ERROR_IF(!supports_warp32_,
-                    "Device without warp32 support cannot validate native shader calls");
-        current_scratch() << func_name;
-        emit_args(expr);
-        return;
-    }
-
     if (op == CallOp::CUSTOM) {
         _emit_custom_call(expr);
         return;
@@ -1259,6 +1262,7 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
 #define OC_SLANG_CTOR       _emit_type_name(expr->type())
     switch (expr->call_op()) {
         case CallOp::CUSTOM: AstToCppSource::visit(expr); return;
+        case CallOp::EXTERNAL: current_scratch() << expr->external_name(); break;
         case CallOp::ALL:              OC_SLANG_FUNC(all);             break;
         case CallOp::ANY:              OC_SLANG_FUNC(any);             break;
         case CallOp::NONE:             OC_SLANG_WRAP(none);            break;
@@ -2635,6 +2639,10 @@ void AstToSlangSource::_emit_arguments(const Function &f) noexcept {
     if (is_raster_entry(f)) {
         if (is_pipeline_vertex()) {
             if (!f.input_vars().empty()) current_scratch() << "OcarinaVertexInput oc_input";
+            if (f.uses_draw_id()) {
+                if (!f.input_vars().empty()) current_scratch() << ", ";
+                current_scratch() << "uint oc_draw_index : SV_DrawIndex";
+            }
         } else if (is_pipeline_fragment()) {
             if (!f.input_vars().empty()) current_scratch() << "OcarinaFragmentInput oc_input";
         } else if (!f.input_vars().empty()) {
@@ -2731,7 +2739,7 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
     };
 
     const bool has_resources = raster_pipeline_resources_ != nullptr && !raster_pipeline_resources_->empty();
-    if (!raster_pipeline_uniforms_->empty()) {
+    if (!raster_pipeline_uniforms_->empty() || f.uses_draw_id()) {
         current_scratch() << "struct OcarinaUniforms {";
         _emit_newline();
         indent_inc();
@@ -2742,6 +2750,11 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
             _emit_space();
             _emit_variable_name(var);
             current_scratch() << ";";
+            _emit_newline();
+        }
+        if (f.uses_draw_id()) {
+            _emit_indent();
+            current_scratch() << spirv::member_offset(raster_push_bytes_) << "uint oc_draw_base;";
             _emit_newline();
         }
         indent_dec();
@@ -2884,6 +2897,14 @@ void AstToSlangSource::_emit_raster_pipeline_interfaces(const Function &f) noexc
 
 void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
     const bool vertex_stage = is_pipeline_vertex();
+    for (const Variable &var : f.builtin_vars()) {
+        if (var.tag() != Variable::Tag::DRAW_ID) continue;
+        _emit_indent();
+        current_scratch() << "uint ";
+        _emit_variable_name(var);
+        current_scratch() << " = oc_uniforms.oc_draw_base + oc_draw_index;";
+        _emit_newline();
+    }
     const char *output_struct = vertex_stage ? "OcarinaVertexOutput" : "OcarinaFragmentOutput";
     for (const Variable &var : f.input_vars()) {
         _emit_indent();
@@ -2929,6 +2950,7 @@ void AstToSlangSource::_emit_raster_locals(const Function &f) noexcept {
 }
 
 void AstToSlangSource::_emit_builtin_vars_define(const Function &f) noexcept {
+    OC_ERROR_IF(f.uses_draw_id() && !is_pipeline_vertex(), "draw_id() is only available in a vertex kernel");
     if (is_raster_entry(f)) {
         _emit_raster_locals(f);
         return;

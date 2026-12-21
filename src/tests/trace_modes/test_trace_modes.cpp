@@ -297,7 +297,6 @@ int reject(std::string_view reason) {
     auto restriction = [&] {
         if (reason == "workgroup") { synchronize_block(); }
         if (reason == "warp") return Uint(warp_lane_id());
-        if (reason == "unknown") include("trace-mode-unknown.slang");
         return Uint(0u);
     };
     Kernel kernel = [&](Var<Accel> as, BufferVar<uint> out) {

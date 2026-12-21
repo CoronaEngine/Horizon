@@ -1,5 +1,6 @@
 #include <Horizon.h>
 #include "dsl/compiler/compute.h"
+#include OCARINA_SHADER(shaders/scale.slang)
 #include <iostream>
 
 int main() {
@@ -7,27 +8,29 @@ int main() {
     Kernel kernel = [](BufferVar<uint> output, Uint value) {
         output.write(0u, value + 1u);
     };
-    auto code = compile_kernel(kernel, ComputePipeline<>::capabilities(), "package-consumer");
-    ComputePipeline<> pipeline{code.variant().compute};
+    Kernel verify = [](BufferVar<uint> input, BufferVar<uint> output) {
+        output.write(0u, shader_library::package_math::scaleValue(input.read(0u)));
+    };
+    const auto caps = ComputePipeline<>::capabilities();
+    auto producer = compile_kernel(kernel, caps, "package-producer");
+    auto consumer = compile_kernel(verify, caps, "package-consumer");
+    ComputePipeline<> write{producer.variant().compute}, check{consumer.variant().compute};
 
     using Usage = HardwareBuffer::Usage;
     auto out = HardwareBuffer::deviceLocal(1u, sizeof(uint), Usage::StorageBuffer);
     HardwareBuffer readback(1u, sizeof(uint), Usage::StorageBuffer);
-    HardwareExecutor gpu;
-    const auto args = code.encode(1u, out, 41u);
-    for (const auto &part : args.parts) {
-        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
-                                 args.arguments, args.address_offset, args.pointers);
-    }
-    // The Helicon stage reads the very same device allocation, on the same
-    // executor, before any host readback or synchronization.
     HardwareBuffer checked(1u, sizeof(uint), Usage::StorageBuffer);
-    EmbeddedShader::ArrayProxy<uint32_t> input(out), output(checked);
-    EmbeddedShader::CompilerOption options;
-    options.compileGLSL = false;
-    options.compileHLSL = false;
-    ComputePipeline verify([&] { output[0] = input[0] + input[0]; }, ktm::uvec3(1), options);
-    gpu << verify(1u) << out.copyTo(readback);
+    HardwareExecutor gpu;
+    const auto dispatch = [&](auto &pipeline, const auto &args) {
+        for (const auto &part : args.parts) {
+            gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                     args.arguments, args.address_offset, args.pointers);
+        }
+    };
+    // Both kernels share the same allocation and submission before host readback.
+    dispatch(write, producer.encode(1u, out, 41u));
+    dispatch(check, consumer.encode(1u, out, checked));
+    gpu << out.copyTo(readback);
     gpu.commit().wait();
     uint result{}, next{};
     if (!checked.copyToData(&next, sizeof(next)) || next != 84u) return 1;

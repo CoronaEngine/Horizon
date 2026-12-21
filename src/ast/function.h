@@ -23,15 +23,6 @@ class RefExpr;
 class CallExpr;
 class IfStmt;
 
-// An external shader library whose source travels inside the program. Generated
-// headers embed the text, so a compiled binary never reads shader files.
-struct EmbeddedShaderFile {
-    // Include name; its extension records the language the source was written
-    // in, which the stage comment and diagnostics use.
-    string name;
-    string source;
-};
-
 class CapturedResource : public Hashable {
 private:
     const Type *_type;
@@ -83,17 +74,6 @@ private:
     vector<const CallExpr *> all_call_expr_;
 
     ocarina::map<const Expression *, uint> expr_to_argument_index_;
-
-    ocarina::vector<string> headers_;
-
-    // External shader sources compiled into the stage instead of included from
-    // disk, so the emitted shader is self-contained.
-    ocarina::vector<EmbeddedShaderFile> embedded_sources_;
-
-    // Library of every external variable created here, keyed by variable uid.
-    ocarina::map<uint, EmbeddedShaderFile> external_files_;
-    // Refs already imported into this kernel, keyed by the outer expression.
-    ocarina::map<const Expression *, const RefExpr *> external_imports_;
 
     /// appended argument for output
     ocarina::vector<Variable> appended_arguments_;
@@ -264,17 +244,6 @@ public:
         }
     }
 
-    template<typename Func>
-    void for_each_header(Func &&func) const noexcept {
-        std::for_each(headers_.begin(), headers_.end(), OC_FORWARD(func));
-    }
-
-    template<typename Func>
-    void for_each_embedded_source(Func &&func) const noexcept {
-        std::for_each(embedded_sources_.begin(), embedded_sources_.end(), OC_FORWARD(func));
-    }
-
-    [[nodiscard]] bool has_embedded_sources() const noexcept { return !embedded_sources_.empty(); }
     void add_used_structure(const Type *type) noexcept;
     [[nodiscard]] const Usage &variable_usage(uint uid) const noexcept;
     [[nodiscard]] Usage &variable_usage(uint uid) noexcept;
@@ -367,6 +336,8 @@ public:
     [[nodiscard]] const RefExpr *thread_id() noexcept;
     [[nodiscard]] const RefExpr *dispatch_idx() noexcept;
     [[nodiscard]] const RefExpr *dispatch_id() noexcept;
+    [[nodiscard]] const RefExpr *draw_id() noexcept;
+    [[nodiscard]] bool uses_draw_id() const noexcept;
     [[nodiscard]] const RefExpr *dispatch_dim() noexcept;
     [[nodiscard]] const RefExpr *argument(const Type *type) noexcept;
     [[nodiscard]] const RefExpr *argument(const Type *type, VarClass var_class) noexcept;
@@ -390,24 +361,11 @@ public:
     [[nodiscard]] const MemberExpr *swizzle(const Type *type, const Expression *obj, uint16_t mask, uint16_t swizzle_size) noexcept;
     [[nodiscard]] const MemberExpr *member(const Type *type, const Expression *obj, int index) noexcept;
     const CallExpr *call(const Type *type, SP<const Function> func, ocarina::list<const Expression *> args) noexcept;
-    const CallExpr *call(const Type *type, string_view func_name, ocarina::list<const Expression *> args) noexcept;
+    const CallExpr *call_external(const Type *type, const std::shared_ptr<const ShaderLibrary> &library,
+                                  string_view qualified_name,
+                                  std::initializer_list<std::pair<const Type *, const Expression *>> args) noexcept;
     const CallExpr *call_builtin(const Type *type, CallOp op, ocarina::list<const Expression *> args,
                                  ocarina::list<CallExpr::Template> t_args = {}) noexcept;
-    // Record a source file the emitted stage must include. Duplicates are
-    // ignored so several uses of one external library include it once.
-    void add_header(string_view fn) noexcept;
-    // Compile an external shader library into this function. Duplicates are
-    // ignored by name.
-    void add_embedded_source(string_view name, string_view source) noexcept;
-    // Reference to a variable defined by an included external shader. The
-    // variable is never declared by the emitter, only named; the library source
-    // travels with it so a kernel that imports the variable also includes it.
-    [[nodiscard]] const RefExpr *external(const Type *type, string_view name,
-                                          string_view include_name, string_view source) noexcept;
-    [[nodiscard]] const EmbeddedShaderFile *external_file(uint uid) const noexcept;
-    // Import a reference created by another function (a Var declared outside the
-    // kernel) as an external symbol of this kernel.
-    [[nodiscard]] const Expression *import_external_expression(const Expression *expression) noexcept;
     [[nodiscard]] ScopeStmt *scope() noexcept;
     [[nodiscard]] IfStmt *if_(const Expression *expr) noexcept;
     [[nodiscard]] SwitchStmt *switch_(const Expression *expr) noexcept;

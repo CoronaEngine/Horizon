@@ -12,6 +12,16 @@ private:
     unordered_set<const Expression *> expressions_;
     const Function *current_{};
     set<std::pair<const Function *, string>> recorded_;
+    map<string_view, std::shared_ptr<const ShaderLibrary>> libraries_;
+
+    void record_library(const std::shared_ptr<const ShaderLibrary> &library) {
+        auto [entry, inserted] = libraries_.try_emplace(library->name, library);
+        const auto &other = entry->second;
+        if (inserted || other == library) return;
+        OC_ERROR_IF(other->hash != library->hash || other->build_tag != library->build_tag ||
+                        other->ir != library->ir,
+                    "Conflicting shader libraries named ", library->name);
+    }
 
     void record(bool &flag, string_view reason) {
         flag = true;
@@ -38,17 +48,6 @@ private:
             }
         }
         f.body()->accept(*this);
-        // Function::call propagates headers to its callers for linking. Attribute
-        // restrictions to the reachable functions that introduced the headers.
-        f.for_each_header([&](string_view header) {
-            bool inherited = false;
-            f.for_each_custom_func([&](const Function *callee) {
-                if (inherited || !result_.reachable_functions.contains(callee)) return;
-                callee->for_each_header([&](string_view included) { inherited |= included == header; });
-            });
-            if (!inherited)
-                record(result_.has_native_source, ocarina::format("custom header '{}'", header));
-        });
         current_ = caller;
     }
 
@@ -57,6 +56,7 @@ private:
     }
     void visit(const CallExpr *e) override {
         const auto op = e->call_op();
+        if (op == CallOp::EXTERNAL) record_library(e->external_library());
         if (op == CallOp::TRACE_CLOSEST || op == CallOp::TRACE_OCCLUSION ||
             op == CallOp::TRACE_CLOSEST_WITH_DISTANCE) result_.uses_trace = true;
         if (op == CallOp::SYNCHRONIZE_BLOCK) record(result_.requires_compute_workgroups, "synchronize_block");
@@ -67,8 +67,6 @@ private:
             result_.uses_subgroup_arithmetic |= op == CallOp::SUBGROUP_ACTIVE_SUM;
             result_.uses_subgroup_ballot |= op == CallOp::SUBGROUP_ACTIVE_COUNT_BITS;
         }
-        if (!e->function_name().empty())
-            record(result_.has_native_source, ocarina::format("native call '{}'", e->function_name()));
         if (e->function()) function(*e->function());
         for (const auto *arg : e->arguments()) expression(arg);
     }
@@ -128,6 +126,9 @@ private:
 public:
     FunctionRequirements analyze(const Function &entry) {
         function(entry);
+        // Module order must be independent of the order in which callables were visited.
+        result_.libraries.reserve(libraries_.size());
+        for (auto &[name, library] : libraries_) result_.libraries.push_back(std::move(library));
         return std::move(result_);
     }
 };

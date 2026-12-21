@@ -12,7 +12,6 @@ INCOMPATIBLE = "RayTracingPipeline incompatible with shader 'trace-local-rejecti
 DIAGNOSTICS = {
     "workgroup": INCOMPATIBLE + "synchronize_block",
     "warp": INCOMPATIBLE + "warp operation",
-    "unknown": INCOMPATIBLE + "custom header 'trace-mode-unknown.slang'",
     "limit-axis": "Ray dispatch dimension 129 exceeds axis 2 limit 128",
     "limit-product": "Ray dispatch 1024 x 1024 x 2 exceeds maxRayDispatchInvocationCount 1048576",
     "unavailable-query": "RayQuery unavailable for shader 'trace-local-rejection'",

@@ -30,17 +30,22 @@ target_link_libraries(ocarina-native INTERFACE
         ocarina-generator
         ocarina-core)
 
-# Keep shader assets beside the executable in both build and install trees.
+# Ocarina clients share one runtime directory. Stage the builtins and DLLs
+# once, even when building a single test without the examples or ocarina.dll.
 add_custom_target(ocarina-shader-assets
     COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different
         "${PROJECT_SOURCE_DIR}/src/generator/slang/builtin/slang"
         "$<TARGET_FILE_DIR:ocarina-core>/slang" VERBATIM)
+if(WIN32)
+    add_dependencies(ocarina-shader-assets ocarina-slang-runtime)
+    add_custom_command(TARGET ocarina-shader-assets POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:Vulkan::Loader>" "$<TARGET_FILE_DIR:ocarina-core>" VERBATIM)
+endif()
 add_dependencies(ocarina-dsl ocarina-shader-assets)
 
 add_library(ocarina SHARED src/main.cpp)
 target_link_libraries(ocarina ocarina-native)
-helicon_install_runtime_deps(ocarina)
-
 
 # ocarina tests are opt-in from the root Horizon project.
 if(HORIZON_BUILD_OCARINA_TESTS)

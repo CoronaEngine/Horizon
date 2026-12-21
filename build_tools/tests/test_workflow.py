@@ -91,7 +91,7 @@ class WorkflowTests(unittest.TestCase):
     def test_ci_builds_submodules_without_conan(self) -> None:
         for relative in (
             ".github/workflows/core-tests.yml",
-            ".github/workflows/legacy-tests.yml",
+            ".github/workflows/hardware-tests.yml",
             ".github/workflows/function-corrector.yml",
         ):
             with self.subTest(workflow=relative):
@@ -123,15 +123,23 @@ class WorkflowTests(unittest.TestCase):
 
     def test_target_families_match_cmake_targets(self) -> None:
         self.assertEqual(target_family_for_target("Horizon"), "engine")
-        self.assertEqual(target_family_for_target("Helicon"), "engine")
-        self.assertEqual(target_family_for_target("ShaderCompileScripts"), "tools")
-        self.assertEqual(target_family_for_target("HorizonExamples"), "examples")
-        self.assertEqual(target_family_for_target("horizon-test-legacy"), "engine")
+        self.assertEqual(target_family_for_target("HorizonPackageArtifacts"), "engine")
+        for target in (
+            "HorizonExamples", "OcarinaRasterizationExample", "OcarinaRasterReadbackBenchmark", "OcarinaRasterScene"
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(target_family_for_target(target), "examples")
+        self.assertEqual(target_family_for_target("horizon-test-hardware"), "engine")
         self.assertEqual(target_family_for_targets(["HorizonExamples", "horizon-tests"]), "examples")
-        self.assertEqual(target_family_for_targets(["HorizonExamples", "ShaderCompileScripts"]), "examples")
-        self.assertEqual(target_family_for_targets(["horizon-tests", "horizon-test-legacy"]), "engine")
+        self.assertEqual(target_family_for_targets(["HorizonExamples", "horizon-test-hardware"]), "examples")
+        self.assertEqual(target_family_for_targets(["horizon-tests", "horizon-test-hardware"]), "engine")
         self.assertEqual(target_family_for_target("ocarina-native"), "ocarina")
-        self.assertEqual(target_family_for_target("copy_slang_headers"), "ocarina")
+        self.assertEqual(target_family_for_target("ocarina-shader-assets"), "ocarina")
+        self.assertEqual(target_family_for_targets(["ocarina-tests", "test-runtime-indirect-draw"]), "ocarina-tests")
+        for target in ("ocarina-trace-mode-tests", "test-trace-modes"):
+            self.assertEqual(target_family_for_target(target), "ocarina-tests")
+            self.assertEqual(feature_cmake_options(targets=[target]), ["-DHORIZON_BUILD_TRACE_MODE_TESTS=ON"])
+        self.assertEqual(feature_cmake_options(targets=["ocarina-tests"]), [])
         self.assertEqual(target_family_for_target("test-core-parsetype"), "ocarina-tests")
         self.assertEqual(target_family_for_target("horizon-hotfix-build-cmake"), "core")
         self.assertEqual(target_family_for_targets(["test-core-parsetype"]), "ocarina-tests")
@@ -168,14 +176,20 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(feature_cmake_options(), [])
 
-    def test_install_prepares_submodules_sdk_and_environment(self) -> None:
-        with patch.object(dev, "ensure_submodules") as submodules, \
-                patch.object(dev, "ensure_binary_dependencies") as binaries, \
-                patch.object(dev, "write_build_environment") as environment:
-            dev.install("Debug", "core")
-        submodules.assert_called_once_with(REPO_ROOT)
-        binaries.assert_called_once_with(REPO_ROOT)
-        environment.assert_called_once_with(REPO_ROOT, "Debug", "core")
+    def test_install_prepares_slang_only_for_ocarina(self) -> None:
+        for family in workflow_module.TARGET_FAMILIES:
+            for extra in ([], ["&:with_ocarina=True"]):
+                with self.subTest(family=family, extra=extra), \
+                        patch.object(dev, "ensure_submodules") as submodules, \
+                        patch.object(dev, "ensure_binary_dependencies") as binaries, \
+                        patch.object(dev, "write_build_environment") as environment:
+                    dev.install("Debug", family, extra_options=extra)
+                    submodules.assert_called_once_with(REPO_ROOT)
+                    if family in {"engine", "core"} and not extra:
+                        binaries.assert_not_called()
+                    else:
+                        binaries.assert_called_once_with(REPO_ROOT)
+                    environment.assert_called_once_with(REPO_ROOT, "Debug", family)
 
     def test_configure_forwards_feature_options_and_marks_bootstrap(self) -> None:
         with patch.object(workflow_module, "run_command") as run:

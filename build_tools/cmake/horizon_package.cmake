@@ -18,7 +18,7 @@ if(NOT PROJECT_IS_TOP_LEVEL)
         "[Horizon] HORIZON_INSTALL_PACKAGE is only supported when Horizon is the top-level project.")
 endif()
 
-if(NOT TARGET Horizon OR NOT TARGET Helicon OR NOT TARGET horizon-logging)
+if(NOT TARGET Horizon OR NOT TARGET horizon-logging)
     message(FATAL_ERROR
         "[Horizon] HORIZON_INSTALL_PACKAGE requires the engine targets. "
         "Configure with HORIZON_BUILD_ENGINE=ON.")
@@ -36,16 +36,12 @@ set(HORIZON_PACKAGE_SLANG_DIR "${CMAKE_INSTALL_LIBDIR}/horizon/slang")
 set(HORIZON_PACKAGE_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/Horizon")
 set(HORIZON_PACKAGE_SHARE_DIR "${CMAKE_INSTALL_DATADIR}")
 set(HORIZON_PACKAGE_HAS_OCARINA FALSE)
-set(HORIZON_PACKAGE_HAS_TOOLS FALSE)
 
 # ------------------------------------------------------------------------------
-# Horizon public headers, Helicon headers and Ocarina / hotfix headers
+# Horizon public headers and Ocarina / hotfix headers
 # ------------------------------------------------------------------------------
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/"
     DESTINATION "${HORIZON_PACKAGE_INCLUDE_DIR}"
-    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
-install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/Helicon/"
-    DESTINATION "${HORIZON_PACKAGE_INCLUDE_DIR}/horizon"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
 # Keep the installed source-style include paths limited to public modules.
 # In particular, hardware implementation headers must never enter this tree.
@@ -60,38 +56,24 @@ endforeach()
 # in the package's private vendor include root and are never exported as
 # generic upstream CMake targets (fmt::fmt, ktm::ktm, slang::slang, ...).
 # ------------------------------------------------------------------------------
-foreach(_relative IN ITEMS
-        ktm/ktm
-        pfr/include/boost
-        quill/include/quill
-        spirv-tools/include/spirv-tools
-        spirv-headers/include/spirv)
+foreach(_relative IN ITEMS ktm/ktm quill/include/quill fmt/include/fmt)
     if(NOT EXISTS "${HORIZON_THIRD_PARTY_DIR}/${_relative}")
         message(FATAL_ERROR
             "[Horizon] Missing package header directory: ${HORIZON_THIRD_PARTY_DIR}/${_relative}")
     endif()
+    install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/${_relative}"
+        DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
 endforeach()
 
-install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/ktm/ktm"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/pfr/include/boost"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/quill/include/quill"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/spirv-tools/include/spirv-tools"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/spirv-headers/include/spirv"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-if(NOT EXISTS "${HORIZON_SLANG_ROOT}/include/slang.h")
-    message(FATAL_ERROR "[Horizon] Slang SDK headers not found at ${HORIZON_SLANG_ROOT}/include")
+# Horizon links volk. The standalone hotfix runtime also needs fmt.
+set(_horizon_vendor_libraries volk fmt)
+if(HORIZON_BUILD_OCARINA)
+    set(HORIZON_PACKAGE_HAS_OCARINA TRUE)
+    list(APPEND _horizon_vendor_libraries xxhash)
+    install(FILES "${HORIZON_THIRD_PARTY_DIR}/xxhash/xxhash.h"
+        DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
 endif()
-install(DIRECTORY "${HORIZON_SLANG_ROOT}/include/"
-    DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-
-# ------------------------------------------------------------------------------
-# Private third-party static libraries
-# ------------------------------------------------------------------------------
-foreach(_target IN ITEMS volk SPIRV-Tools-static SPIRV-Tools-opt SPIRV-Tools-link)
+foreach(_target IN LISTS _horizon_vendor_libraries)
     if(NOT TARGET ${_target})
         message(FATAL_ERROR "[Horizon] Required bundled dependency target is missing: ${_target}")
     endif()
@@ -100,45 +82,32 @@ foreach(_target IN ITEMS volk SPIRV-Tools-static SPIRV-Tools-opt SPIRV-Tools-lin
         RENAME "${_target}${CMAKE_STATIC_LIBRARY_SUFFIX}")
 endforeach()
 
-if(HORIZON_BUILD_OCARINA)
-    set(HORIZON_PACKAGE_HAS_OCARINA TRUE)
-    foreach(_relative IN ITEMS fmt/include/fmt)
-        if(NOT EXISTS "${HORIZON_THIRD_PARTY_DIR}/${_relative}")
-            message(FATAL_ERROR
-                "[Horizon] Missing package header directory: ${HORIZON_THIRD_PARTY_DIR}/${_relative}")
-        endif()
-    endforeach()
-    install(DIRECTORY "${HORIZON_THIRD_PARTY_DIR}/fmt/include/fmt"
-        DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-    install(FILES "${HORIZON_THIRD_PARTY_DIR}/xxhash/xxhash.h"
-        DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
-    foreach(_target IN ITEMS fmt xxhash)
-        if(NOT TARGET ${_target})
-            message(FATAL_ERROR "[Horizon] Required Ocarina dependency target is missing: ${_target}")
-        endif()
-        install(FILES "$<TARGET_FILE:${_target}>"
-            DESTINATION "${HORIZON_PACKAGE_VENDOR_LIB_DIR}"
-            RENAME "${_target}${CMAKE_STATIC_LIBRARY_SUFFIX}")
-    endforeach()
-endif()
-
-# Slang is a shared binary SDK: keep import libraries and runtime DLLs private.
-install(DIRECTORY "${HORIZON_SLANG_ROOT}/lib/"
-    DESTINATION "${HORIZON_PACKAGE_SLANG_DIR}/lib")
-if(WIN32)
-    # Windows executable search path: keep the runtime DLLs next to installed
-    # tools/libraries so ShaderCompileScripts and consumers share one copy.
-    install(DIRECTORY "${HORIZON_SLANG_ROOT}/bin/"
-        DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
-else()
-    install(DIRECTORY "${HORIZON_SLANG_ROOT}/bin/"
-        DESTINATION "${HORIZON_PACKAGE_SLANG_DIR}/bin")
-endif()
-
 # ------------------------------------------------------------------------------
-# Ocarina libraries and shader assets
+# Ocarina libraries, Slang SDK and shader assets
 # ------------------------------------------------------------------------------
 if(HORIZON_BUILD_OCARINA)
+    install(DIRECTORY "${HORIZON_SLANG_ROOT}/include/"
+        DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
+    install(DIRECTORY "${HORIZON_SLANG_ROOT}/lib/"
+        DESTINATION "${HORIZON_PACKAGE_SLANG_DIR}/lib" USE_SOURCE_PERMISSIONS)
+    if(WIN32)
+        install(FILES ${HORIZON_SLANG_RUNTIME_FILES}
+            DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
+    else()
+        # The installed generator must find the bundled SDK after relocation.
+        file(RELATIVE_PATH _slang_from_bin "${CMAKE_INSTALL_FULL_BINDIR}"
+            "${CMAKE_INSTALL_FULL_LIBDIR}/horizon/slang/lib")
+        if(APPLE)
+            set_property(TARGET ocarina_shader_header PROPERTY INSTALL_RPATH "@loader_path/${_slang_from_bin}")
+        else()
+            set_property(TARGET ocarina_shader_header PROPERTY INSTALL_RPATH "$ORIGIN/${_slang_from_bin}")
+        endif()
+    endif()
+    install(TARGETS ocarina_shader_header EXPORT HorizonTargets
+        RUNTIME DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
+    install(FILES "${CMAKE_CURRENT_LIST_DIR}/OcarinaShaderLibrary.cmake"
+        DESTINATION "${HORIZON_PACKAGE_CMAKE_DIR}")
+
     foreach(_target IN ITEMS ocarina ocarina-core ocarina-math ocarina-ast
             ocarina-dsl ocarina-generator)
         if(NOT TARGET ${_target})
@@ -160,10 +129,10 @@ if(HORIZON_BUILD_OCARINA)
         DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
     install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/generator/slang/builtin/slang"
         DESTINATION "${HORIZON_PACKAGE_LIB_DIR}")
-    if(WIN32 AND TARGET Vulkan::Loader)
-        install(FILES "$<TARGET_FILE:Vulkan::Loader>"
-            DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
-    endif()
+endif()
+if(WIN32 AND TARGET Vulkan::Loader)
+    install(FILES "$<TARGET_FILE:Vulkan::Loader>"
+        DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -192,20 +161,9 @@ elseif(UNIX AND TARGET horizon-hotfix-process-posix)
 endif()
 
 # ------------------------------------------------------------------------------
-# Helicon shader compiler tool (available when HORIZON_BUILD_TOOLS=ON)
-# ------------------------------------------------------------------------------
-if(TARGET ShaderCompileScripts)
-    set(HORIZON_PACKAGE_HAS_TOOLS TRUE)
-    install(TARGETS ShaderCompileScripts
-        RUNTIME DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
-    install(FILES "${CMAKE_CURRENT_LIST_DIR}/HeliconShaderCompile.cmake"
-        DESTINATION "${HORIZON_PACKAGE_CMAKE_DIR}")
-endif()
-
-# ------------------------------------------------------------------------------
 # Public engine targets and package configuration
 # ------------------------------------------------------------------------------
-install(TARGETS Horizon Helicon horizon-logging
+install(TARGETS Horizon horizon-logging
     EXPORT HorizonTargets
     ARCHIVE DESTINATION "${HORIZON_PACKAGE_LIB_DIR}"
     LIBRARY DESTINATION "${HORIZON_PACKAGE_LIB_DIR}"
@@ -217,18 +175,19 @@ install(EXPORT HorizonTargets
     DESTINATION "${HORIZON_PACKAGE_CMAKE_DIR}")
 
 # Aggregate build target for consumers that build Horizon as a sub-build.
-set(_horizon_package_artifacts Horizon Helicon horizon-logging)
+set(_horizon_package_artifacts Horizon horizon-logging ${_horizon_vendor_libraries})
 if(HORIZON_BUILD_OCARINA)
     list(APPEND _horizon_package_artifacts
+        ocarina_shader_header
         ocarina
         ocarina-core
         ocarina-math
         ocarina-ast
         ocarina-dsl
         ocarina-generator)
-    if(WIN32 AND TARGET Vulkan::Loader)
-        list(APPEND _horizon_package_artifacts Vulkan::Loader)
-    endif()
+endif()
+if(WIN32 AND TARGET Vulkan::Loader)
+    list(APPEND _horizon_package_artifacts Vulkan::Loader)
 endif()
 foreach(_hotfix_helper IN ITEMS horizon-hotfix-build-cmake
         horizon-hotfix-process-windows horizon-hotfix-process-posix)
@@ -236,9 +195,6 @@ foreach(_hotfix_helper IN ITEMS horizon-hotfix-build-cmake
         list(APPEND _horizon_package_artifacts ${_hotfix_helper})
     endif()
 endforeach()
-if(TARGET ShaderCompileScripts)
-    list(APPEND _horizon_package_artifacts ShaderCompileScripts)
-endif()
 add_custom_target(HorizonPackageArtifacts DEPENDS ${_horizon_package_artifacts})
 
 configure_package_config_file(

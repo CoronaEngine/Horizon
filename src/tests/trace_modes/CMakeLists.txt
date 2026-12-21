@@ -1,6 +1,5 @@
 add_executable(test-trace-modes test_trace_modes.cpp)
 target_link_libraries(test-trace-modes PRIVATE ocarina-native)
-helicon_install_runtime_deps(test-trace-modes)
 add_custom_target(ocarina-trace-mode-tests DEPENDS test-trace-modes
     test-runtime-backend-performance test-runtime-runtime-parity-extended test-runtime-slang-capabilities)
 set_target_properties(test-trace-modes PROPERTIES FOLDER "ocarina/test/trace_modes")
@@ -59,7 +58,7 @@ foreach(mode query pipeline)
 endforeach()
 trace_mode_test(rejection-wrapper "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_trace_rejection_wrapper.py"
     "${CMAKE_COMMAND}")
-foreach(reason workgroup warp unknown limit-axis limit-product unavailable-query unavailable-pipeline)
+foreach(reason workgroup warp limit-axis limit-product unavailable-query unavailable-pipeline)
     trace_mode_test("reject.${reason}"
         "${CMAKE_COMMAND}" "-DTEST=$<TARGET_FILE:test-trace-modes>" "-DREASON=${reason}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/check_trace_mode_rejections.cmake")

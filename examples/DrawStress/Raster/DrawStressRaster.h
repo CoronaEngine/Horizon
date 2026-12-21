@@ -1,19 +1,17 @@
 #pragma once
 
-#include "../../ExampleBase.h"
 #include "../../RasterExamples/RasterExampleSupport.h"
 
 #include <cstdint>
 #include <vector>
 
-// Raster-API variant of the DrawStress example: the same 40^3 animated cubes as
-// the Slang version, with one draw and a per-cube clip-space matrix that the
-// vertex kernel reads from a captured storage buffer.
-class DrawStressRaster final : public ExampleBase {
+// One indexed indirect command per cube. The vertex kernel reads each cube's
+// clip-space matrix from a captured storage buffer.
+class DrawStressRaster final {
 public:
-    explicit DrawStressRaster(void *native_window);
-    ~DrawStressRaster() override = default;
-    void run(float) override;
+    explicit DrawStressRaster(void *native_window,
+                              ocarina_example::RasterMode mode = ocarina_example::RasterMode::Raster);
+    void run(float seconds);
 
 private:
     static constexpr int dim = 40;
@@ -24,9 +22,9 @@ private:
     ::RasterPipeline<> pipeline_;
     HardwareBuffer vertex_buffer_;
     HardwareBuffer index_buffer_;
+    HardwareBuffer command_buffer_;
     HardwareBuffer matrix_buffer_;
     std::vector<ocarina::float4x4> matrices_;
     ktm::fmat4x4 view_projection_{};
     std::vector<ktm::fvec4> translations_;
-    uint32_t index_count_{0};
 };

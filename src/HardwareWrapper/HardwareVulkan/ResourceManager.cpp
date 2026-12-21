@@ -60,7 +60,7 @@ struct ResourceManager::RetireQueue
     std::mutex mutex;
     // Automatic allocation also writes a fixed array slot. Protect the slot,
     // the wrapper's cached index and its publication as one operation.
-    std::recursive_mutex descriptorMutex;
+    std::mutex descriptorMutex;
     std::condition_variable cv;
     std::vector<Entry> entries;
     std::vector<Entry> lost;
@@ -220,7 +220,6 @@ void ResourceManager::cleanUpResourceManager()
         }
         bindlessDesc.descriptorSet = VK_NULL_HANDLE;
         bindlessDesc.capacity = bindlessDesc.nextIndex = 0;
-        bindlessDesc.slots.clear();
         bindlessDesc.freeIndices.clear();
         bindlessDesc.retiredIndices.clear();
     }
@@ -454,7 +453,6 @@ void ResourceManager::createBindlessDescriptorSet()
         const VkDescriptorType descriptorType = kBindlessTypes[i];
         auto &table = bindlessDescriptors[i];
         table.capacity = table.nextIndex = maxCount;
-        table.slots.assign(maxCount, BindlessDescriptorSet::Slot::Free);
         table.freeIndices.reserve(maxCount);
         table.retiredIndices.reserve(maxCount);
 
@@ -586,6 +584,15 @@ ResourceManager::ImageHardwareWrap ResourceManager::createImage(ktm::uvec2 image
     resultImage.allocationOwner->image = resultImage.imageHandle;
     resultImage.allocationOwner->allocation = resultImage.imageAlloc;
     resultImage.allocationOwner->mipLevels = mipLevels;
+    if (imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+        // All views of this allocation share its format and tiling. Check once
+        // so an invalid blend can be rejected before the draw is queued.
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(device->getPhysicalDevice(), imageFormat, &properties);
+        const auto features = tiling == VK_IMAGE_TILING_LINEAR
+            ? properties.linearTilingFeatures : properties.optimalTilingFeatures;
+        resultImage.allocationOwner->supportsColorBlend = (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+    }
     resultImage.allocationOwner->layouts.assign(size_t(mipLevels) * arrayLayers, VK_IMAGE_LAYOUT_UNDEFINED);
 
     // 创建图像视图
@@ -990,43 +997,14 @@ uint32_t ResourceManager::allocateDescriptorIndex(uint32_t binding)
 {
     reclaimDescriptorIndices();
     auto &table = bindlessDescriptors[binding];
-    using Slot = BindlessDescriptorSet::Slot;
-    while (!table.freeIndices.empty())
+    if (!table.freeIndices.empty())
     {
-        const uint32_t index = table.freeIndices.back();
+        const auto index = table.freeIndices.back();
         table.freeIndices.pop_back();
-        if (table.slots[index] == Slot::Free)
-        {
-            table.slots[index] = Slot::Automatic;
-            return index;
-        }
+        return index;
     }
-    // Allocate from the high end; legacy explicit bindings normally use low slots.
-    // The state check also handles fixed bindings reserved before reaching a slot.
-    while (table.nextIndex > 0)
-    {
-        const uint32_t index = --table.nextIndex;
-        if (table.slots[index] == Slot::Free)
-        {
-            table.slots[index] = Slot::Automatic;
-            return index;
-        }
-    }
-    throw std::runtime_error("Legacy bindless descriptor table exhausted (binding " + std::to_string(binding) + ")");
-}
-
-void ResourceManager::reserveDescriptorIndex(uint32_t binding, uint32_t index, int32_t automaticIndex)
-{
-    auto &table = bindlessDescriptors[binding];
-    if (index >= table.capacity)
-        throw std::out_of_range("Legacy descriptor index exceeds table capacity");
-    using Slot = BindlessDescriptorSet::Slot;
-    auto &slot = table.slots[index];
-    if (automaticIndex >= 0 && index == static_cast<uint32_t>(automaticIndex) && slot == Slot::Automatic)
-        return;
-    if (slot == Slot::Automatic || slot == Slot::Retired)
-        throw std::runtime_error("Legacy fixed descriptor binding conflicts with an automatic descriptor");
-    slot = Slot::Fixed;
+    if (table.nextIndex) return --table.nextIndex;
+    throw std::runtime_error("Bindless descriptor table exhausted (binding " + std::to_string(binding) + ")");
 }
 
 void ResourceManager::retireDescriptorIndex(uint32_t binding, int32_t &index)
@@ -1035,7 +1013,6 @@ void ResourceManager::retireDescriptorIndex(uint32_t binding, int32_t &index)
     std::lock_guard lock(retireQueue_->descriptorMutex);
     auto &table = bindlessDescriptors[binding];
     const uint32_t retired = static_cast<uint32_t>(std::exchange(index, -1));
-    table.slots[retired] = BindlessDescriptorSet::Slot::Retired;
     table.retiredIndices.push_back(retired);
     // Shared image allocations can outlive a subview. Its descriptor must not be
     // overwritten while a submitted shader can still address it.
@@ -1070,7 +1047,6 @@ void ResourceManager::reclaimDescriptorIndices()
     {
         for (uint32_t index : table.retiredIndices)
         {
-            table.slots[index] = BindlessDescriptorSet::Slot::Free;
             table.freeIndices.push_back(index);
         }
         table.retiredIndices.clear();
@@ -1127,13 +1103,11 @@ bool ResourceManager::storeDescriptorAt(ImageHardwareWrap &image, uint32_t descr
         return false;
     }
 
-    std::lock_guard lock(retireQueue_->descriptorMutex);
     VkDescriptorType descriptorType = !sampled && (image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)
                                           ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                                           : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 
     const uint32_t binding = descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? storageImageBinding : textureBinding;
-    reserveDescriptorIndex(binding, descriptorIndex, sampled ? image.sampledIndexFor(sampler) : image.bindlessIndex);
 
     VkDescriptorImageInfo imageInfo{};
     imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1150,17 +1124,8 @@ bool ResourceManager::storeDescriptorAt(ImageHardwareWrap &image, uint32_t descr
     write.dstArrayElement = descriptorIndex;
     write.pImageInfo = &imageInfo;
 
-    if (descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-    {
-        write.dstSet = bindlessDescriptors[textureBinding].descriptorSet;
-        write.dstBinding = RuntimeShaderLayout::tableBinding;
-    }
-    else
-    {
-        write.dstSet = bindlessDescriptors[storageImageBinding].descriptorSet;
-        write.dstBinding = RuntimeShaderLayout::tableBinding;
-    }
-
+    write.dstSet = bindlessDescriptors[binding].descriptorSet;
+    write.dstBinding = RuntimeShaderLayout::tableBinding;
     vkUpdateDescriptorSets(device->getLogicalDevice(), 1, &write, 0, nullptr);
     return true;
 }
@@ -1172,8 +1137,6 @@ bool ResourceManager::storeDescriptorAt(BufferHardwareWrap &buffer, uint32_t des
         return false;
     }
 
-    std::lock_guard lock(retireQueue_->descriptorMutex);
-    reserveDescriptorIndex(storageBufferBinding, descriptorIndex, buffer.bindlessIndex);
 
     VkDescriptorBufferInfo bufferInfo{};
     bufferInfo.buffer = buffer.bufferHandle;

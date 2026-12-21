@@ -78,16 +78,14 @@ if(HORIZON_BUILD_OCARINA)
 endif()
 
 if(HORIZON_BUILD_ENGINE)
-    foreach(_dependency IN ITEMS ktm pfr spirv-tools spirv-headers vulkan-headers
+    foreach(_dependency IN ITEMS ktm vulkan-headers
             vulkan-loader vulkan-memory-allocator volk tracy)
         horizon_third_party_require("${_dependency}")
     endforeach()
     horizon_third_party_require("vulkan-headers/CMakeLists.txt")
-    horizon_third_party_require("spirv-tools/CMakeLists.txt")
 
     horizon_third_party_include_target(ktm::ktm "${HORIZON_THIRD_PARTY_DIR}/ktm")
     target_compile_features(ktm::ktm INTERFACE cxx_std_17)
-    horizon_third_party_include_target(pfr::pfr "${HORIZON_THIRD_PARTY_DIR}/pfr/include")
 
     set(VULKAN_HEADERS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
     set(VULKAN_HEADERS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
@@ -121,15 +119,6 @@ if(HORIZON_BUILD_ENGINE)
     add_subdirectory("${HORIZON_THIRD_PARTY_DIR}/vulkan-loader"
         "${CMAKE_BINARY_DIR}/third_party/vulkan-loader" EXCLUDE_FROM_ALL)
 
-    set(SPIRV-Headers_SOURCE_DIR "${HORIZON_THIRD_PARTY_DIR}/spirv-headers")
-    set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
-    set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
-    set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
-    set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
-    set(SPIRV_TOOLS_BUILD_STATIC ON CACHE BOOL "" FORCE)
-    add_subdirectory("${HORIZON_THIRD_PARTY_DIR}/spirv-tools"
-        "${CMAKE_BINARY_DIR}/third_party/spirv-tools" EXCLUDE_FROM_ALL)
-
     if(NOT TARGET Tracy::TracyClient)
         add_library(horizon_tracy_client STATIC
             "${HORIZON_THIRD_PARTY_DIR}/tracy/public/TracyClient.cpp")
@@ -146,7 +135,7 @@ if(HORIZON_BUILD_ENGINE)
 endif()
 
 if(HORIZON_BUILD_EXAMPLES)
-    foreach(_dependency IN ITEMS glfw glm tinyobjloader sdl)
+    foreach(_dependency IN ITEMS tinyobjloader sdl)
         horizon_third_party_require("${_dependency}")
     endforeach()
     set(SDL_SHARED OFF CACHE BOOL "" FORCE)
@@ -158,16 +147,6 @@ if(HORIZON_BUILD_EXAMPLES)
     set(SDL_INSTALL_TESTS OFF CACHE BOOL "" FORCE)
     add_subdirectory("${HORIZON_THIRD_PARTY_DIR}/sdl"
         "${CMAKE_BINARY_DIR}/third_party/sdl" EXCLUDE_FROM_ALL)
-    set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-    set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
-    add_subdirectory("${HORIZON_THIRD_PARTY_DIR}/glfw"
-        "${CMAKE_BINARY_DIR}/third_party/glfw" EXCLUDE_FROM_ALL)
-    if(NOT TARGET glfw3::glfw)
-        add_library(glfw3::glfw ALIAS glfw)
-    endif()
-    horizon_third_party_include_target(glm::glm "${HORIZON_THIRD_PARTY_DIR}/glm")
     horizon_third_party_include_target(tinyobjloader::tinyobjloader
         "${HORIZON_THIRD_PARTY_DIR}/tinyobjloader")
 endif()

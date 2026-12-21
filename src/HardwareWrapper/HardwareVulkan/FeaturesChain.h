@@ -18,8 +18,6 @@ struct DeviceFeaturesChain
     const VkPhysicalDeviceVulkan11Features& vulkan11() const { return deviceFeatures11; }
     const VkPhysicalDeviceVulkan12Features& vulkan12() const { return deviceFeatures12; }
     bool supportsBufferAddress() const { return deviceFeatures12.bufferDeviceAddress; }
-    bool supportsPulledRaster() const { return deviceFeatures11.shaderDrawParameters && deviceFeatures12.bufferDeviceAddress; }
-    bool supportsMultiview() const { return deviceFeatures11.multiview != VK_FALSE; }
 
     DeviceFeaturesChain operator&(const DeviceFeaturesChain &features) const;
     DeviceFeaturesChain operator&(const VkPhysicalDeviceFeatures &features) const;

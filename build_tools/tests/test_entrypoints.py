@@ -16,41 +16,6 @@ from build_tools.paths import REPO_ROOT
 
 
 class EntryPointTests(unittest.TestCase):
-    def test_raster_pairs_share_stage_outputs_and_track_only_their_inputs(self):
-        cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
-        if not cmake or not ninja:
-            self.skipTest("CMake and Ninja required")
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for name in ("shared.vert", "first.frag", "second.hlsl", "compute.slang"):
-                (root / name).touch()
-            (root / "consumer.h").write_text('#include SLANG(shared.vert)\n#include SLANG(compute.slang)\n')
-            module = (REPO_ROOT / "build_tools/cmake/HeliconShaderCompile.cmake").as_posix()
-            (root / "CMakeLists.txt").write_text(
-                'cmake_minimum_required(VERSION 4.0)\nproject(PairedShaders NONE)\n'
-                'set(HORIZON_SHADER_COMPILE_SCRIPTS_EXECUTABLE "${CMAKE_COMMAND}")\n'
-                f'include("{module}")\n'
-                'add_library(consumer OBJECT consumer.h)\nset_target_properties(consumer PROPERTIES LINKER_LANGUAGE C)\n'
-                'helicon_compile_shaders(consumer OUTPUT_DIR generated RASTER_PAIRS\n'
-                '    first.hpp shared.vert first.frag\n    second.hpp shared.vert second.hlsl)\n')
-            build = root / "build"
-            subprocess.run([cmake, "-S", str(root), "-B", str(build), "-G", "Ninja",
-                            f"-DCMAKE_MAKE_PROGRAM={ninja}"], check=True, capture_output=True, timeout=30)
-
-            for target, expected_stages, expected_pairs, expected_standalone in (
-                    ("consumer_shaders", 3, 2, 1), ("generated/first.hpp", 2, 1, 0),
-                    ("generated/second.hpp", 2, 1, 0)):
-                with self.subTest(target=target):
-                    result = subprocess.run([ninja, "-C", str(build), "-t", "commands", target],
-                                            check=True, capture_output=True, text=True, timeout=30)
-                    commands = result.stdout.splitlines()
-                    self.assertEqual(sum(" -module-output " in line for line in commands), expected_stages)
-                    self.assertEqual(sum(" -raster-pair " in line for line in commands), expected_pairs)
-                    self.assertEqual(sum(" -l slang " in line and " -module-output " not in line
-                                         for line in commands), expected_standalone)
-                    self.assertEqual(any(" -l glsl " in line for line in commands), target != "generated/second.hpp")
-                    self.assertEqual(any(" -l hlsl " in line for line in commands), target != "generated/first.hpp")
-
     def test_scripts_work_outside_the_repository(self):
         with tempfile.TemporaryDirectory() as temporary:
             result = subprocess.run(
@@ -77,15 +42,15 @@ class EntryPointTests(unittest.TestCase):
                 patch.object(workflow, "repair_ninja_cache"), \
                 patch.object(workflow, "load_build_environment", return_value={}), \
                 patch.object(workflow, "run_command") as run:
-            workflow.cmake_build(REPO_ROOT, "Debug", ["Horizon", "Helicon"], "engine")
-        self.assertEqual(run.call_args.args[0][-3:], ("--target", "Horizon", "Helicon"))
+            workflow.cmake_build(REPO_ROOT, "Debug", ["Horizon", "horizon-test-hardware"], "engine")
+        self.assertEqual(run.call_args.args[0][-3:], ("--target", "Horizon", "horizon-test-hardware"))
         self.assertEqual(run.call_args.kwargs["env"][workflow.BOOTSTRAP_ENV], "1")
 
     def test_ide_bootstrap_keeps_enabled_features(self):
         cmake = shutil.which("cmake")
         if not cmake:
             self.skipTest("CMake required")
-        for features in ((), ("ocarina",), ("ocarina_tests",), ("tests",),
+        for features in ((), ("examples",), ("ocarina",), ("ocarina_tests",), ("tests",),
                          ("ocarina", "ocarina_tests", "tests")):
             with self.subTest(features=features), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -107,7 +72,7 @@ class EntryPointTests(unittest.TestCase):
                     'set(HORIZON_DEV_CONFIGURATION Release CACHE STRING "")\n'
                     'set(HORIZON_DEV_TARGET_FAMILY examples CACHE STRING "")\n'
                     + ''.join(f'set(HORIZON_BUILD_{feature.upper()} {"ON" if feature in features else "OFF"})\n'
-                              for feature in ("ocarina", "ocarina_tests", "tests"))
+                              for feature in ("examples", "ocarina", "ocarina_tests", "tests"))
                     + 'macro(execute_process)\n'
                     '  cmake_parse_arguments(PROCESS "" "RESULT_VARIABLE;OUTPUT_VARIABLE;WORKING_DIRECTORY;COMMAND_ECHO" "COMMAND" ${ARGV})\n'
                     '  if(PROCESS_RESULT_VARIABLE)\n'
@@ -135,7 +100,8 @@ class EntryPointTests(unittest.TestCase):
                 for feature, flag in (("ocarina", "--with-ocarina"),
                                       ("ocarina_tests", "--with-ocarina-tests"),
                                       ("tests", "--with-tests")):
-                    self.assertEqual(flag in command, feature in features, command)
+                    expected = feature in features or (feature == "ocarina" and "examples" in features)
+                    self.assertEqual(flag in command, expected, command)
 
     def test_environment_snapshot_preserves_escaped_values(self):
         values = {"PATH": 'C:/tool path;C:/quote"and\\slash', "LIB": "left;right"}

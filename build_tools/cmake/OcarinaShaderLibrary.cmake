@@ -1,99 +1,76 @@
 include_guard(GLOBAL)
 
-# ocarina_shader_library(<target>
-#     [OUTPUT_DIR <dir>] [BASE_DIR <dir>]
-#     FILES <shader>...)
-#
-# Generates one typed C++ header per external shader file (GLSL, HLSL or Slang)
-# and adds the output directory to the target's include path. The header keeps
-# the FILES spelling as its path, so the include macro and this call always
-# agree on the generated file:
-#
-#     ocarina_shader_library(my_example
-#         BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/OcarinaRasterization"
-#         FILES shaders/lighting.hlsl)
-#
-#     #include OCARINA_HLSL(shaders/lighting.hlsl)
-#     ocarina::shader_library::lighting_hlsl.shadeAlbedo(albedo, normal)
-#
-# The generated struct exposes every reflected function as a typed
-# ExternalShader::Function and every global as an ExternalShader::Variable, so
-# call sites are checked by the C++ compiler. Each header embeds the shader
-# source, and the SPIR-V when the file declares entry points.
-function(ocarina_shader_library TARGET)
-    cmake_parse_arguments(_args "" "OUTPUT_DIR;BASE_DIR" "FILES" ${ARGN})
-
-    if(NOT TARGET ocarina_shader_header)
+# ocarina_shader_library(<target> [BASE_DIR <directory>] [ALIAS <symbol>] FILES <file>...)
+# Include a generated proxy with #include OCARINA_SHADER(<path relative to BASE_DIR>).
+# A single-file invocation can override the default C++ symbol, e.g. lighting_hlsl.
+function(ocarina_shader_library target)
+    cmake_parse_arguments(PARSE_ARGV 1 arg "" "BASE_DIR;ALIAS" "FILES")
+    if(NOT TARGET "${target}")
+        message(FATAL_ERROR "ocarina_shader_library: unknown target '${target}'")
+    endif()
+    if(arg_UNPARSED_ARGUMENTS OR arg_KEYWORDS_MISSING_VALUES OR NOT arg_FILES)
         message(FATAL_ERROR
-            "ocarina_shader_library requires the ocarina_shader_header target; "
-            "build with HORIZON_BUILD_OCARINA=ON.")
+            "Expected ocarina_shader_library(<target> [BASE_DIR <directory>] [ALIAS <symbol>] FILES <file>...)")
     endif()
-    if(NOT _args_FILES)
-        message(FATAL_ERROR "ocarina_shader_library requires FILES")
-    endif()
-    if(NOT _args_OUTPUT_DIR)
-        set(_args_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/ocarina_shader_library")
-    endif()
-    if(NOT _args_BASE_DIR)
-        set(_args_BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-    endif()
-    get_filename_component(_base "${_args_BASE_DIR}" ABSOLUTE)
-
-    # Best-effort configure-time generation so the IDE resolves the headers
-    # before the first build. The build regenerates them when the shader or the
-    # generator changes, and the generated files are real target sources, so an
-    # editor expands the include macro to an existing file.
-    file(GLOB_RECURSE _existing_generators "${CMAKE_BINARY_DIR}/bin/*ocarina_shader_header*")
-    list(FILTER _existing_generators INCLUDE REGEX "\\.exe$|ocarina_shader_header$")
-    list(LENGTH _existing_generators _generator_count)
-    if(_generator_count GREATER 0)
-        list(GET _existing_generators 0 _existing_generator)
-    endif()
-
-    set(_generated_headers)
-    foreach(_shader IN LISTS _args_FILES)
-        get_filename_component(_shader_path "${_shader}" ABSOLUTE BASE_DIR "${_base}")
-        if(NOT EXISTS "${_shader_path}")
-            message(FATAL_ERROR "ocarina_shader_library: shader not found: ${_shader_path}")
+    if(DEFINED arg_ALIAS)
+        list(LENGTH arg_FILES _count)
+        if(NOT _count EQUAL 1 OR NOT arg_ALIAS MATCHES "^[A-Za-z_][A-Za-z0-9_]*$")
+            message(FATAL_ERROR "ocarina_shader_library: ALIAS requires an identifier and exactly one file")
         endif()
-        # Keep the FILES spelling so '#include OCARINA_*(<same spelling>)' works.
-        set(_relative "${_shader}")
-        string(REPLACE "\\" "/" _relative "${_relative}")
-        set(_header "${_args_OUTPUT_DIR}/${_relative}.hpp")
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_shader_path}")
+    endif()
+    if(NOT arg_BASE_DIR)
+        set(arg_BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+    cmake_path(ABSOLUTE_PATH arg_BASE_DIR NORMALIZE OUTPUT_VARIABLE _base)
 
+    # Isolate multiple targets and simultaneous builds of different configurations.
+    set(_root "${CMAKE_CURRENT_BINARY_DIR}/ocarina_shader_library/${target}/$<CONFIG>")
+    get_property(_symbols TARGET "${target}" PROPERTY OCARINA_SHADER_LIBRARY_SYMBOLS)
+    get_property(_headers TARGET "${target}" PROPERTY OCARINA_SHADER_LIBRARY_HEADERS)
+    foreach(_file IN LISTS arg_FILES)
+        cmake_path(ABSOLUTE_PATH _file BASE_DIRECTORY "${_base}" NORMALIZE OUTPUT_VARIABLE _input)
+        cmake_path(IS_PREFIX _base "${_input}" _inside)
+        if(NOT _inside OR NOT EXISTS "${_input}" OR IS_DIRECTORY "${_input}")
+            message(FATAL_ERROR "ocarina_shader_library: expected a file under '${_base}', got '${_file}'")
+        endif()
+        cmake_path(RELATIVE_PATH _input BASE_DIRECTORY "${_base}" OUTPUT_VARIABLE _relative)
+        set(_header "${_root}/${_relative}.hpp")
+        set(_source "${_root}/${_relative}.cpp")
+        set(_depfile "${_root}/${_relative}.d")
+        if(_header IN_LIST _headers)
+            message(FATAL_ERROR "ocarina_shader_library: duplicate include path '${_relative}' in ${target}")
+        endif()
+        cmake_path(GET _input FILENAME _name)
+        string(MAKE_C_IDENTIFIER "${_name}" _symbol)
+        if(DEFINED arg_ALIAS)
+            set(_symbol "${arg_ALIAS}")
+            set(_alias_args --alias "${_symbol}")
+        endif()
+        if(_symbol IN_LIST _symbols)
+            message(FATAL_ERROR
+                "ocarina_shader_library: '${_symbol}' already exists in ${target}. "
+                "Call ocarina_shader_library separately with ALIAS for '${_relative}'.")
+        endif()
+
+        cmake_path(GET _header PARENT_PATH _directory)
         add_custom_command(
-            OUTPUT "${_header}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${_args_OUTPUT_DIR}"
-            COMMAND $<TARGET_FILE:ocarina_shader_header>
-                    --input "${_shader_path}" --output "${_header}" --include-name "${_relative}"
-            DEPENDS "${_shader_path}" ocarina_shader_header
-            COMMENT "Generating shader library header ${_relative}.hpp"
+            OUTPUT "${_header}" "${_source}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_directory}"
+            COMMAND "$<TARGET_FILE:Horizon::ocarina_shader_header>"
+                --input "${_input}" --output "${_header}" --source "${_source}"
+                --include-name "${_relative}" --depfile "${_depfile}" ${_alias_args}
+            DEPENDS "${_input}" "$<TARGET_FILE:Horizon::ocarina_shader_header>"
+            DEPFILE "${_depfile}"
+            DEPENDS_EXPLICIT_ONLY
+            COMMENT "Generating Ocarina function library ${_relative} for ${target}"
             VERBATIM)
-        set_source_files_properties("${_header}" PROPERTIES GENERATED TRUE)
-        list(APPEND _generated_headers "${_header}")
-
-        if(_existing_generator AND
-           (NOT EXISTS "${_header}" OR "${_shader_path}" IS_NEWER_THAN "${_header}"))
-            execute_process(COMMAND "${_existing_generator}" --input "${_shader_path}"
-                                    --output "${_header}" --include-name "${_relative}"
-                            RESULT_VARIABLE _generate_result OUTPUT_QUIET ERROR_QUIET)
-            if(NOT _generate_result EQUAL 0)
-                message(STATUS "ocarina_shader_library: header for ${_shader} will be generated by the build")
-            endif()
-        endif()
+        target_sources("${target}" PRIVATE "${_header}" "${_source}")
+        list(APPEND _symbols "${_symbol}")
+        list(APPEND _headers "${_header}")
     endforeach()
-
-    if(_generated_headers)
-        # Mirrors helicon_compile_shaders: a dedicated target so the generated
-        # headers exist before the consumer compiles, the headers are real
-        # target sources for the IDE, and the directory is prepended (BEFORE) to
-        # the include path as a build interface.
-        add_custom_target(${TARGET}_shaders DEPENDS ${_generated_headers})
-        add_dependencies(${TARGET} ${TARGET}_shaders)
-        target_sources(${TARGET} PRIVATE ${_generated_headers})
-        target_include_directories(${TARGET} BEFORE PUBLIC "$<BUILD_INTERFACE:${_args_OUTPUT_DIR}>")
-    endif()
-    set_property(TARGET ${TARGET} PROPERTY OCARINA_SHADER_LIBRARY_HEADERS ${_generated_headers})
-    set_property(TARGET ${TARGET} PROPERTY OCARINA_SHADER_LIBRARY_INCLUDE_DIR "${_args_OUTPUT_DIR}")
+    target_include_directories("${target}" BEFORE PRIVATE "${_root}")
+    set_target_properties("${target}" PROPERTIES
+        OCARINA_SHADER_LIBRARY_SYMBOLS "${_symbols}"
+        OCARINA_SHADER_LIBRARY_HEADERS "${_headers}"
+        OCARINA_SHADER_LIBRARY_INCLUDE_DIR "${_root}")
 endfunction()

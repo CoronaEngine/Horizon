@@ -23,6 +23,9 @@ OC_MAKE_BUILTIN_FUNC(dispatch_idx, uint3)
 OC_MAKE_BUILTIN_FUNC(block_idx, uint3)
 OC_MAKE_BUILTIN_FUNC(thread_id, uint)
 OC_MAKE_BUILTIN_FUNC(dispatch_id, uint)
+// Vertex kernel only. Zero-based packet index within one indirect draw call,
+// even when the backend splits it into multiple native commands.
+OC_MAKE_BUILTIN_FUNC(draw_id, uint)
 OC_MAKE_BUILTIN_FUNC(thread_idx, uint3)
 OC_MAKE_BUILTIN_FUNC(dispatch_dim, uint3)
 
@@ -429,17 +432,6 @@ OC_MAKE_MATRIX_FOR_TYPE(half, HALF)
 
 #undef OC_MAKE_MATRIX_FOR_TYPE
 #undef OC_MAKE_MATRIX
-
-template<typename Ret = void, typename... Args>
-auto call(string_view func_name, Args &&...args) noexcept {
-    if constexpr (std::is_void_v<Ret>) {
-        const CallExpr *expr = Function::current()->call(nullptr, func_name, {OC_EXPR(args)...});
-        Function::current()->expr_statement(expr);
-    } else {
-        const CallExpr *expr = Function::current()->call(Type::of<Ret>(), func_name, {OC_EXPR(args)...});
-        return eval<Ret>(expr);
-    }
-}
 
 template<typename A, typename B>
 requires concepts::plus_able<expr_value_t<A>, expr_value_t<B>>
