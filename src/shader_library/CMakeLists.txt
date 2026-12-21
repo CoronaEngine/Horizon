@@ -1,4 +1,9 @@
-add_executable(ocarina_shader_header ocarina_shader_header/main.cpp)
+# Standalone build tool. Only its generated sources use the Ocarina runtime.
+add_executable(ocarina_shader_header
+    main.cpp
+    reflection.cpp reflection.h
+    codegen.cpp codegen.h
+    compiler.cpp compiler.h)
 add_executable(Horizon::ocarina_shader_header ALIAS ocarina_shader_header)
 target_link_libraries(ocarina_shader_header PRIVATE slang::slang)
 set_target_properties(ocarina_shader_header PROPERTIES

@@ -21,7 +21,7 @@ if(HORIZON_BUILD_ENGINE)
 endif()
 if(HORIZON_BUILD_OCARINA)
     include(horizon_slang)
-    add_subdirectory(tools)
+    add_subdirectory(src/shader_library)
     include(OcarinaShaderLibrary)
 endif()
 

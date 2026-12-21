@@ -32,7 +32,7 @@ endif()
 # The installed EDSL can include the public API without access to backend
 # sources or bundled Vulkan SDK headers. System SDKs are outside this check.
 foreach(_private IN ITEMS
-        src/HardwareWrapper src/rhi src/backends
+        src/HardwareWrapper src/rhi src/backends src/shader_library
         src/dsl/execute src/dsl/resources src/dsl/tensor src/tests/gpu_test.h
         src/dsl/data/encodable.h src/dsl/data/registrable.h src/dsl/types/polymorphic.h
         vendor/vulkan vendor/vk_video vendor/volk.h vendor/vk_mem_alloc.h)
