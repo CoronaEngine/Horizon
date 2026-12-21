@@ -39,6 +39,38 @@ gpu.commit().wait();
 Ocarina 的源码目录已合并到 `src/`。
 共享日志由 `src/logging/` 提供，Ocarina 的结构体布局 tuple 位于 `src/core/tuple.h`。
 
+### 在 Ocarina 中调用 HLSL、GLSL 和 Slang 函数
+
+将函数库注册到编译 EDSL 的 C++ 目标。下面的例子使用[安装包测试](tests/package)里的
+[`scale.slang`](tests/package/shaders/scale.slang)。安装包用户先调用
+`find_package(Horizon CONFIG REQUIRED)` 并链接 `Horizon::ocarina-native`。
+
+```cmake
+ocarina_shader_library(my_renderer
+    BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}"
+    ALIAS package_math
+    FILES shaders/scale.slang)
+```
+
+```cpp
+#include "dsl/compiler/compute.h"
+#include OCARINA_SHADER(shaders/scale.slang)
+
+using namespace ocarina;
+Kernel scale = [](BufferVar<uint> input, BufferVar<uint> output) {
+    Uint i = dispatch_id();
+    output.write(i, shader_library::package_math::scaleValue(input.read(i)));
+};
+```
+
+- `FILES` 可列出多个文件。用相对 `BASE_DIR` 的路径包含生成的头文件。`OCARINA_HLSL`、`OCARINA_GLSL` 和 `OCARINA_SLANG` 也可用于包含。默认代理名取自文件名，如 `lighting.hlsl` 对应 `shader_library::lighting_hlsl`。同一程序内每个代理名只注册一次，多个目标最终链接到一起时也要保持唯一。同名文件可分开注册并用单文件 `ALIAS` 指定不同名称。
+- 构建时工具反射函数签名，生成 C++ 代理并把预编译 Slang IR 编入目标。库内可用相对路径 `#include`，嵌套依赖改动会触发重新生成。运行时按阶段链接用到的库，无需部署用户 Shader 源文件。切换 Slang SDK 后请重新构建库。
+- 函数库使用 Slang 能解析的 `.hlsl`、`.hlsli`、`.glsl` 或 `.slang` 语法。支持按值传递的标量、向量、浮点矩阵和扁平结构体。`static const` 常量通过同名无参函数读取。矩阵沿用 Ocarina 的列向量约定，HLSL `float2x3` 对应 DSL `Float3x2`。
+- 入口和绑定由 Ocarina 生成。库函数应适用于 SPIR-V 1.5 基线，避免依赖特定阶段或额外的子组能力。由 Kernel 读写资源并传入数值。库中不能定义 `main` 或阶段入口，不能声明全局资源或通过 `DescriptorHandle` 引入隐式描述符堆。
+- 库内应提供函数定义，结构体只包含非静态数据字段。当前不支持 `out`、`inout`、嵌套结构体、`extern` 和依赖其他用户模块的 Slang `import`。
+
+[三语言光栅示例](examples/OcarinaRasterization/README.md#calling-glsl-hlsl-and-slang-functions) 展示了结构体返回、常量读取和调用组合。[GPU 测试](src/tests/runtime/test_shader_library.cpp) 覆盖计算、光栅、Callable 和主机分支裁剪。
+
 ## Windows 构建指南
 
 这份指南适用于第一次接触 CMake 和 Git 子模块的 Windows 开发者。所有命令都在仓库根目录执行。
@@ -52,7 +84,7 @@ Windows 推荐按下面顺序安装；安装后重新打开 PowerShell，使 `PA
 - [Python 3.11 或更高版本](https://www.python.org/downloads/)：首次 Configure 用它创建 `.venv`，并通过 pip 安装 Ninja（见 `build_tools/requirements-build.txt`）。
 - CMake **4.0 或更高版本**：需预先安装并能在终端中运行。所有 preset 使用 Ninja；缺少 Ninja 时由 pip 装入项目环境。
 - Visual Studio 或 Visual Studio Build Tools：安装“使用 C++ 的桌面开发”、MSVC x64/x86 生成工具和 Windows SDK。项目会自动识别本机已安装的 VS/MSVC，不限定某个 VS 年份。
-- Vulkan 开发组件：Vulkan Headers、Loader、Volk 和 VMA 来自 `third_party/` 下的 Git submodule，无需单独安装 Vulkan SDK；Slang 使用按 SHA-256 固定的上游二进制 SDK，由构建脚本下载到 `.workspace/cache/dependencies/`。Windows 构建会部署 `vulkan-1.dll` 和 Slang 运行时；运行时仍需支持所需 Vulkan 功能的 GPU 驱动。Ocarina 与手写着色器共享 HardwareWrapper 的设备和资源管理。
+- Vulkan 开发组件：Vulkan Headers、Loader、Volk 和 VMA 来自 `third_party/` 下的 Git submodule，无需单独安装 Vulkan SDK；Slang 使用按 SHA-256 固定的上游二进制 SDK，由构建脚本下载到 `.workspace/cache/dependencies/`。Windows 构建会部署 `vulkan-1.dll` 和 Slang 运行时；运行时仍需支持所需 Vulkan 功能的 GPU 驱动。Ocarina 通过 HardwareWrapper 管理设备与资源。
 - VS Code 和 **CMake Tools** 扩展：仅在使用 VS Code 构建时需要。
 
 先在 PowerShell 运行以下命令。它们都能显示版本号，就说明基础工具已准备好：
@@ -73,13 +105,7 @@ cmake --version
 .venv\Scripts\python build_tools\dev.py build HorizonExamples --configuration Debug
 ```
 
-第一次创建环境和配置会编译第三方源码依赖并下载 Slang 二进制 SDK，耗时较长是正常现象。
-
-Slang SDK 下载后会缓存在用户缓存目录（Windows 为 `%LOCALAPPDATA%\horizon\slang`，
-Linux/macOS 为 `~/.cache/horizon/slang`）。重新 Configure 时会优先复用已有 Conan
-package 或本地 SDK，不会因为 Conan recipe revision 变化而重复下载。也可以用
-`HORIZON_SLANG_SDK_DIR` 指向已经解压好的 SDK，或用 `HORIZON_SLANG_CACHE_DIR`
-更换缓存目录。
+首次配置包含 Ocarina 的目标时，构建脚本会下载并校验固定版本的 Slang SDK，缓存位于 `.workspace/cache/dependencies/slang/`。只构建 `engine` 时无需 Slang SDK。
 
 Git 是系统前置要求：只复用 PATH 中可用的程序，缺失时给出安装指引，不会自动安装。
 Ninja 优先复用构建目录缓存、PATH 或项目环境中的程序，缺失时执行 `python -m pip install ninja` 装入当前环境。
@@ -125,8 +151,7 @@ CMake Tools 会单独启动构建进程。项目已为 Ninja + MSVC 的 C/C++ �
 | 使用场景 | 选择的 Debug preset | 构建目录 |
 | --- | --- | --- |
 | 共享日志、存储、tuple 与 hotfix 基础测试 | `core-debug` | `build/core/debug` |
-| Horizon / Helicon 渲染库 | `engine-debug` | `build/engine/debug` |
-| ShaderCompileScripts | `tools-debug` | `build/tools/debug` |
+| Horizon 硬件接口 | `engine-debug` | `build/engine/debug` |
 | HorizonExamples | `examples-debug` | `build/examples/debug` |
 | Ocarina | `ocarina-debug` | `build/ocarina/debug` |
 | Ocarina 的 `test-*` 测试 | `ocarina-tests-debug` | `build/ocarina-tests/debug` |
@@ -144,57 +169,45 @@ CMake Tools 会单独启动构建进程。项目已为 Ninja + MSVC 的 C/C++ �
 # 配置并构建一个目标；脚本会从目标名自动判断目标族
 .venv\Scripts\python build_tools/dev.py build HorizonExamples --configuration Debug
 
-# 同一目标族可以一次构建多个目标
-.venv\Scripts\python build_tools/dev.py build Horizon Helicon --configuration Debug
-
 # 已配置过时，快速构建该目标族的全部 target
 .venv\Scripts\python build_tools/dev.py build-fast all --configuration Debug --target-family examples
 ```
 
-把 `examples` 换成 `core`、`engine`、`tools`、`ocarina` 或 `ocarina-tests`，即可构建相应目标族。`Debug` 的大小写必须保持不变；还可使用 `Release`、`RelWithDebInfo` 和 `MinSizeRel`。
+把 `examples` 换成 `core`、`engine`、`ocarina` 或 `ocarina-tests`，即可构建相应目标族。`Debug` 的大小写必须保持不变；还可使用 `Release`、`RelWithDebInfo` 和 `MinSizeRel`。
 
 热更新统一使用跨平台 CMake 后端，`horizon-hotfix` 及其基础测试属于 `core`，不依赖 Ocarina。
 
 #### 第一次阅读渲染示例
 
-运行 `HorizonExamples` 或 `HorizonExamples baseline_slang` 均会打开 Baseline Slang。在下表第一行的 `BaselineSlang` 构造函数中可以看到 Viking Room 的模型、纹理、相机和渲染目标的初始化，`run(seconds)` 中是每帧的矩阵更新、绘制和呈现。各 Baseline 示例和 Tutorial 共用 [Baseline/assets](examples/Baseline/assets) 中的模型、材质和纹理。
-
-| 场景和阅读重点 | EDSL 实现 | Slang 实现 | Slang Mesh 实现 | Slang RayTrace 实现 |
-| --- | --- | --- | --- | --- |
-| Baseline · 绘制一个带纹理的模型 | [example_baseline_edsl.cpp](examples/Baseline/EDSL/example_baseline_edsl.cpp) | [example_baseline_slang.cpp](examples/Baseline/Slang/example_baseline_slang.cpp) | [example_baseline_mesh.cpp](examples/Baseline/Mesh/example_baseline_mesh.cpp) | [example_baseline_raytrace.cpp](examples/Baseline/RayTrace/example_baseline_raytrace.cpp) |
-| EDSL Feature · G-buffer 与计算着色 | [example_edsl_feature.cpp](examples/Feature/example_edsl_feature.cpp) | — | — | — |
-| Disney · 球体阵列与材质 | [example_disney_edsl.cpp](examples/Disney/EDSL/example_disney_edsl.cpp) | [example_disney_slang.cpp](examples/Disney/Slang/example_disney_slang.cpp) | [example_disney_mesh.cpp](examples/Disney/Mesh/example_disney_mesh.cpp) | [example_disney_raytrace.cpp](examples/Disney/RayTrace/example_disney_raytrace.cpp) |
-| DrawStress · 用一张间接命令表绘制立方体网格 | [example_drawstress_edsl.cpp](examples/DrawStress/EDSL/example_drawstress_edsl.cpp) | [example_drawstress_slang.cpp](examples/DrawStress/Slang/example_drawstress_slang.cpp) | [example_drawstress_mesh.cpp](examples/DrawStress/Mesh/example_drawstress_mesh.cpp) | [example_drawstress_raytrace.cpp](examples/DrawStress/RayTrace/example_drawstress_raytrace.cpp) |
-
-运行 `HorizonExamples edsl_feature` 可查看 EDSL 如何调用外部着色器函数。片元入口调用 GLSL 函数计算立方体的表面颜色，将颜色和法线写入 G-buffer。计算入口逐像素读取这两张图像，调用 HLSL 函数计算光照并输出到窗口。[GLSL 辅助函数](examples/Feature/edsl_feature_geometry.glsl) · [HLSL 辅助函数](examples/Feature/edsl_feature_lighting.hlsl)
-
-每个模式的派生类都声明在示例目录下的头文件中。[main.cpp](examples/main.cpp) 根据参数创建窗口，把原生句柄传给所选示例的构造函数，在主循环中每帧调用一次 `run(seconds)`。派生类自己持有渲染资源，并在析构时释放。Disney 场景使用 [Disney/assets/env](examples/Disney/assets/env) 中的环境贴图。手写 Slang 的每个阶段单独编译。调整 Vulkan 绘制布局时需要核对各阶段的推送常量偏移，以及顶点与片元之间传递的参数位置。[Baseline 顶点](examples/Baseline/Slang/baseline_vert.slang) · [Disney 片元](examples/Disney/Slang/disney_frag.slang) · [DrawStress 顶点](examples/DrawStress/Slang/drawstress_vert.slang)
-
-Disney 光栅示例在初始化时上传球体几何、110 份材质球参数和间接命令，每帧复用这些缓冲。DrawStress 光栅示例每帧将立方体的变换矩阵写入映射的参数缓冲，调用 `flushMapped()` 后将缓冲作为逐 draw 参数传给光栅管线。[Disney 场景](examples/Disney/Slang/example_disney_slang.cpp) · [DrawStress 绘制](examples/DrawStress/Slang/example_drawstress_slang.cpp)
-
-最后可以阅读 Tutorial 的原生 Vulkan 实现，对照 Vulkan 初始化、Viking Room 绘制和资源释放的顺序。Tutorial 的源码作为独立参考保留。[原生入口](examples/Baseline/Tutorial/28_model_loading.cpp) · [Loading models](https://vulkan-tutorial.com/Loading_models)
-
-#### 用 Ocarina 追踪同一组场景
-
-构建 `HorizonExamples` 时会编译 Ocarina 的光追与光栅示例。自动光追模式优先使用 RayQuery，其次使用硬件光追管线。两者均不可用时在计算着色器中进行软件求交。
+运行 `HorizonExamples` 默认打开 `baseline_raster`。`--help` 列出三个场景的 15 个模式。所有模式均由 Ocarina Kernel 定义阶段入口和资源绑定，窗口入口见 [main.cpp](examples/main.cpp)。
 
 ```powershell
 cmake --preset examples-release
 cmake --build --preset examples-release --target HorizonExamples
 $examples = Resolve-Path build/examples/release/bin/Release/HorizonExamples.exe
-& $examples baseline_ocarina
+& $examples --help
+& $examples baseline_edsl
+& $examples disney_slang
+& $examples drawstress_raytrace
 ```
 
 | 模式 | 从入口阅读的内容 |
 | --- | --- |
-| `baseline_ocarina` | 载入 Viking Room，建立三角形加速结构，为每个像素发出相机射线。命中后插值 UV、采样模型纹理，与 Tutorial 显示相同的无光照材质。[源码](examples/Baseline/Ocarina/example_baseline_ocarina.cpp) |
-| `disney_ocarina` | 110 个实例共用一个球体，用命中的实例编号选择 Disney 材质。三个 Disney 模式都使用同一束方向光，并从两张 DDS 环境贴图采样漫反射和镜面光照。相机固定在材质球阵列前。[源码](examples/Disney/Ocarina/example_disney_ocarina.cpp) |
-| `drawstress_ocarina` | 默认 40³ 个立方体共用一份底层加速结构（BLAS）。每帧更新变换并更新顶层加速结构（TLAS）。三个 DrawStress 示例各自的类头文件中都有 `dim` 常量，可将网格边长设为 2 到 40。[源码](examples/DrawStress/Ocarina/example_drawstress_ocarina.cpp) |
+| `baseline_edsl`、`baseline_slang` | 一次上传 Viking Room 顶点和索引，每帧更新变换矩阵，提交一条索引间接命令。可对照 Ocarina 顶点变换与 [Slang 投影函数](examples/Baseline/Slang/shaders/baseline.slang)。 |
+| `disney_edsl`、`disney_slang` | 110 个材质球共享一份网格，一批提交 110 条索引间接命令。片元 Kernel 采样环境贴图，直接光照可由 [Slang BRDF](examples/Disney/Slang/shaders/disney.slang) 计算。 |
+| `drawstress_edsl`、`drawstress_slang` | 64,000 个立方体共享 8 个顶点和 36 个索引，按命令编号读取每帧上传的变换矩阵。[Slang 函数库](examples/DrawStress/Slang/shaders/drawstress.slang) 计算角点颜色和投影。 |
+| `baseline_ocarina`、`baseline_raytrace` | 载入 Viking Room，为每个像素发出相机射线。命中后插值 UV 并采样模型纹理。[源码](examples/Baseline/Ocarina/example_baseline_ocarina.cpp) |
+| `disney_ocarina`、`disney_raytrace` | 110 个实例共用一个球体，用命中的实例编号选择 Disney 材质，从两张 DDS 环境贴图采样漫反射和镜面光照。[源码](examples/Disney/Ocarina/example_disney_ocarina.cpp) |
+| `drawstress_ocarina`、`drawstress_raytrace` | 默认 40³ 个立方体共用一份底层加速结构（BLAS）。每帧更新变换和顶层加速结构（TLAS）。[源码](examples/DrawStress/Ocarina/example_drawstress_ocarina.cpp) |
 | `baseline_raster` | CPU 按动画时间变换 Viking Room 的顶点，片元 Kernel 根据 UV 采样模型纹理。[源码](examples/Baseline/Raster/example_baseline_raster.cpp) |
 | `disney_raster` | 逐个绘制 110 个材质球，根据材质选择清漆变体，片元 Kernel 计算直接光照和环境光照。[源码](examples/Disney/Raster/example_disney_raster.cpp) |
-| `drawstress_raster` | 每帧更新 40³ 个立方体的变换矩阵，复用顶点和索引缓冲，一次索引绘制整个网格。[源码](examples/DrawStress/Raster/example_drawstress_raster.cpp) |
+| `drawstress_raster` | 每帧更新 40³ 个立方体的变换矩阵，共用一份 36 个索引的缓冲，提交 64,000 条索引间接绘制命令。[源码](examples/DrawStress/Raster/example_drawstress_raster.cpp) |
 
-上表六个场景和独立的 [OcarinaRasterizationExample](examples/OcarinaRasterization/README.md) 共用 [ExampleOutput.h](examples/ExampleOutput.h)。默认通过 `HardwareDisplayer` 在 800 × 600 的窗口中显示。光追示例用 `gpu.commit()` 异步提交，光栅示例用 `gpu.commit().wait()` 等待本帧完成。
+`_edsl` 使用 Ocarina 表达式。`_slang` 在同一绘制流程中通过 `#include OCARINA_SLANG(...)` 调用预编译函数库。Disney 和 DrawStress 的间接模式需要设备支持 `shaderDrawParameters`。顶点 Kernel 中的 `draw_id()` 从零开始计数，后端拆批时保持连续，在直接绘制中返回零。使用它会占用额外 4 字节推送常量。
+
+`_ocarina` 自动优先选择 Ray Query，其次选择硬件光追管线，两者均不可用时可使用软件求交。`_raytrace` 显式选择原生 `RayTracingPipeline`，硬件不支持或设置了 `OC_SOFTWARE_TRACE=1` 时报告错误并退出。控制台的 `trace_mode` 显示实际执行路径。
+
+这些模式和独立的 [OcarinaRasterizationExample](examples/OcarinaRasterization/README.md) 共用 [ExampleOutput.h](examples/ExampleOutput.h)。默认通过 `HardwareDisplayer` 在 800 × 600 的窗口中显示。光追示例用 `gpu.commit()` 异步提交，光栅示例用 `gpu.commit().wait()` 等待本帧完成。
 
 将 `OCARINA_SNAPSHOT` 设为图片路径即可无窗截图。程序按动画时间 1 秒的姿态渲染一帧，保存后退出。若该变量未设置或为空，程序会读取旧变量 `OCARINA_RASTER_SNAPSHOT`。清空两者即可恢复窗口显示。
 
@@ -202,12 +215,12 @@ $examples = Resolve-Path build/examples/release/bin/Release/HorizonExamples.exe
 
 需要比较显示开销时，单独构建并运行 [OcarinaRasterReadbackBenchmark](examples/OcarinaRasterization/README.md#readback-benchmark)。它忽略两个截图变量，在相同的场景和显示配置下，依次测量直接显示和逐帧读回 CPU、重新上传再显示的耗时。
 
-窗口标题每半秒更新一次，显示模式、平均帧率和平均帧耗时，例如 `baseline_slang | 125.0 FPS | 8.00 ms`。Baseline 和 DrawStress 的动画从首帧零秒开始。将[主循环](examples/ExampleWindow.h)中的 `fixed_dt` 设为正数可指定动画每帧推进的秒数，帧率和耗时仍按实际时间计算。
+窗口标题每半秒更新一次，显示模式、平均帧率和平均帧耗时，例如 `baseline_raster | 125.0 FPS | 8.00 ms`。Baseline 和 DrawStress 的动画从首帧零秒开始。将[主循环](examples/ExampleWindow.h)中的 `fixed_dt` 设为正数可指定动画每帧推进的秒数，帧率和耗时仍按实际时间计算。
 
 构建实现位于 `build_tools/`：Python 入口、CMake 模块、子模块/二进制依赖准备脚本和构建工具测试均在这里。
 根目录 `CMakeLists.txt`、`CMakePresets.json` 保留薄入口；构建输出写入根目录的 `build/<目标族>/<配置>/`。
 第三方源码依赖由根目录 `.gitmodules` 固定在 `third_party/` 下（浅克隆）；`build_tools/binary_dependencies.py`
-负责下载并校验 Slang 二进制 SDK。`tools/` 保留 ShaderCompileScripts 的 C++ 源码和资产处理工具。
+负责下载并校验 Slang 二进制 SDK。
 
 Horizon 也可以安装为独立的 CMake 包，供其他工程通过 `find_package(Horizon CONFIG REQUIRED)`
 链接 `Horizon::Horizon`；依赖会以私有 `Horizon::vendor::*` 目标封装，不向父工程泄漏通用上游目标。
@@ -257,7 +270,7 @@ if (actual == ShaderExecutionMode::RayTracingPipeline) {
 
 同一 Kernel 可以编译多次，每个程序的模式固定。第四个参数可传入 `ShaderCompileOptions{TraceMode::RayQuery}` 或 `ShaderCompileOptions{TraceMode::RayTracingPipeline}`。显式请求的模式不可用或 Kernel 与原生管线不兼容时，编译会报错。RayQuery 和软件求交都使用 `ComputePipeline<>`。硬件场景由应用构建和更新，场景更新后重新绑定 `Accel`。已经录制的命令保留原场景。
 
-原生光追管线支持三角形最近命中、遮挡查询和一至三维 dispatch。任一维为零时跳过提交，超出设备每维或总调用数上限时拒绝。使用共享内存、工作组屏障、块或线程内建值、warp 或子组操作、自定义 Slang 源码或头文件的 Kernel 需要计算路径。可用 `caps.ray_query` 查询硬件 RayQuery 能力。
+原生光追管线支持三角形最近命中、遮挡查询和一至三维 dispatch。任一维为零时跳过提交，超出设备每维或总调用数上限时拒绝。使用共享内存、工作组屏障、块或线程内建值、warp 或子组操作的 Kernel 需要计算路径。可用 `caps.ray_query` 查询硬件 RayQuery 能力。
 
 修改 trace 选择、代码生成、缓存、AS 或提交逻辑时，提交前在实体 GPU 上运行本地对照。记录 GPU 型号、驱动及版本、启用的能力、请求和实际模式、命令、正确性和主机端耗时。只支持单一路径时，注明另一条路径未验证。测试开关默认关闭，独立目标使用 `trace-mode-local` 标签。
 
@@ -314,124 +327,75 @@ cmake --build --preset examples-relwithdebinfo --target horizon-tests
 ctest --preset examples-relwithdebinfo
 ```
 
-`engine` 和 `examples` 预设均启用 Horizon 测试。`examples` 的 `horizon-tests` 目标也构建
-`HorizonExamples`。用 `HorizonExamples <mode>` 选择示例，省略参数时运行 `baseline_slang`。关闭窗口即可退出。
+`engine` 和 `examples` 预设均启用硬件接口测试。测试覆盖资源生命周期、队列依赖、拷贝、子视图和显存统计。GPU 测试在缺少 Vulkan 1.4 加载器或设备时会报告跳过。
 
-```powershell
-cmake --build --preset examples-relwithdebinfo --target HorizonExamples
-& ./build/examples/relwithdebinfo/bin/RelWithDebInfo/HorizonExamples.exe drawstress_slang
+### 多渲染目标（MRT）
+
+片元 Kernel 通过 `target(i)` 写入第 `i` 个颜色附件。数量由构建 Kernel 时使用的输出槽位决定，从 0 连续编号，声明顺序不限。设备支持的最大数量可通过 `ComputePipeline<>::capabilities().maxColorAttachments` 查询。更改数量时重新编译 Kernel。同一条管线可以在绘制时更换附件。
+
+下面的例子假定 `vertex` 返回 `Float2`，`images` 含有一张或多张等尺寸的浮点或归一化颜色图像，`draw` 已设置顶点和索引。
+
+```cpp
+using namespace ocarina;
+using Raster = ::RasterPipeline<>;
+const auto caps = ComputePipeline<>::capabilities();
+if (images.empty() || images.size() > caps.maxColorAttachments)
+    throw std::invalid_argument("Invalid color target count");
+Kernel fragment = [count = images.size()](Float2 uv) {
+    for (uint32_t i = 0; i < count; ++i)
+        target(i) = make_float4(uv, float(i) / float(count), 1.f);
+};
+auto program = compile_raster(vertex, fragment, caps, "mrt");
+Raster pipeline{program.variant(), {.blend = Raster::Blend::Opaque}};
+for (const auto &image : images)
+    draw.colors.push_back({image, {0.f, 0.f, 0.f, 1.f}});
+const auto args = program.parameters();
+gpu << pipeline.drawIndexed(draw, args.push, args.bindings, args.uniform,
+                            args.arguments, args.address_offset, args.pointers);
+gpu.commit().wait();
 ```
 
-手写着色器通过 `#include SLANG(...)`、`HLSL(...)` 或 `GLSL(...)` 引入。构建时生成的阶段对象自带 SPIR-V 和反射。计算管线写作 `ComputePipeline pipeline(compute_write_slang)`，光栅管线传入顶点和片元两个阶段对象。EDSL 在相同的构造位置传入 lambda。
+`draw.colors[i]` 包含图像和独立清除色，不能重复绑定同一个图像子资源。`draw.clear` 决定整组附件是清除还是加载已有内容。所有颜色附件共用混合状态，深度附件通过 `draw.depth` 单独绑定。单目标绘制仍可只设置 `draw.color` 和 `draw.clearColor`，此时将 `draw.colors` 留空。[GPU 回读测试](src/tests/runtime/test_raster_mrt.cpp) 覆盖索引绘制和两种间接绘制。
+
+### 间接绘制
+
+[DrawStress 光栅示例](examples/DrawStress/Raster/example_drawstress_raster.cpp) 用 `compile_raster` 构建 Ocarina 程序。每个立方体都有一条 `IndexedIndirectPacket`，通过 `vertexOffset` 选择顶点。命令缓冲区只需上传一次，每帧更新变换矩阵。下面的片段假定 `program`、顶点、索引和附件均已就绪。
+
+```cpp
+using Raster = RasterPipeline<>;
+Raster pipeline{program.variant()};
+const std::array packets{
+    Raster::IndexedIndirectPacket{36, 1, 0, 0, 0},
+    Raster::IndexedIndirectPacket{36, 1, 0, 8, 0},
+};
+HardwareBuffer commands{packets, HardwareBuffer::Usage::RasterIndirect};
+Raster::DrawInfo draw{color, depth, vertices, indices};
+const auto args = program.parameters();
+gpu << pipeline.drawIndexedIndirect({draw, commands, 2},
+    args.push, args.bindings, args.uniform, args.arguments, args.address_offset, args.pointers);
+gpu.commit().wait();
+```
+
+| 接口 | 命令字段（按内存顺序） | 默认步长 |
+| --- | --- | --- |
+| `drawIndirect` | `vertexCount, instanceCount, firstVertex, firstInstance` | 16 字节 |
+| `drawIndexedIndirect` | `indexCount, instanceCount, firstIndex, vertexOffset, firstInstance` | 20 字节 |
+
+各字段为 32 位，只有 `vertexOffset` 有符号。若 `ComputePipeline<>::capabilities().drawIndirectFirstInstance` 为假，`firstInstance` 必须为零。`DrawInfo::index32` 为假时使用 16 位索引。原先在顶点阶段解码的扩展命令包需要改为上表布局，逐物体数据通过 Ocarina 参数或资源传入。直接索引绘制仍调用 `drawIndexed`。
+
+`IndirectDrawInfo::offset` 和 `stride` 以字节计，均需 4 字节对齐。步长为零表示紧密排列，显式步长需覆盖完整命令。数量为零时不提交绘制。HardwareWrapper 检查命令缓冲区用途和范围，并按设备支持的数量分批绘制。调用方负责确保每条命令引用的顶点、索引和实例范围有效。
+
+`RasterIndirect` 同时支持存储写入。可以在一个 `HardwareExecutor` 中先提交计算命令，再读取它生成的绘制命令。执行器会在计算写入与间接读取之间安排同步。完整的 GPU 生成、绘制和像素回读见[间接绘制测试](src/tests/runtime/test_indirect_draw.cpp)。
+
+### 命令和资源
 
 拷贝、绘制、计算和呈现都返回 `HardwareExecutor::Command`，可以直接用 `executor <<` 入队，也可以先保存，再按需要的顺序入队。同一条命令可以多次入队。调用计算管线时，命令会保存本次 dispatch 的工作组数量、着色器变体、参数，以及该变体使用的资源和图像视图。之后给管线重新赋值，可以为下一条命令选择其他资源。
 
-```cpp
-const auto dispatch = compute(groupsX, groupsY, groupsZ);
-executor << raster(vertexBuffer, indexBuffer, commands, count) << dispatch << display(image);
-executor.commit();
-```
-
 呈现命令保存图像和显示器，重放时读取图像当时的内容。原生窗口由调用方保持有效。窗口最小化时跳过该帧的呈现，前后的 GPU 命令仍按入队顺序执行。
-
-用 `baseline_mesh`、`disney_mesh` 或 `drawstress_mesh` 运行对应场景的手写 Slang mesh 版本。Baseline 分组读取 Viking Room 的索引和顶点。Disney 为 110 个材质球各提交一条间接记录。DrawStress 保留 40³ 个立方体和 64,000 条间接记录，每个工作组生成一个立方体，并通过 `SV_DrawIndex` 读取它的变换矩阵。三个模式都需要 mesh shader，Disney 和 DrawStress 还需要支持对应记录数的多次间接绘制。
-
-用 `MESH_PAIRS` 登记生成头、mesh 和 fragment 文件，在 C++ 中分别引入阶段头并构造 `MeshPipeline mesh(baseline_mesh_slang, baseline_frag_slang)`。调用 `executor << mesh(groups, count, depth)` 时，GPU 从 `Usage::RasterIndirect` 缓冲读取前 `count` 条记录。每条 `MeshPipeline<>::IndirectPacket` 的三个 `uint32_t` 指定第一阶段在 X、Y、Z 上的工作组数。需要 task shader 时，用 `TASK_MESH_PAIRS` 在 mesh 前登记 task 阶段，构造时使用相同顺序。
-
-用 `baseline_raytrace`、`disney_raytrace` 或 `drawstress_raytrace` 运行对应的光追场景。Baseline 在命中三角形时插值 UV 采样 Viking Room 纹理。Disney 的 110 个实例共享球体 BLAS，通过实例 ID 读取各自的材质。DrawStress 的 64,000 个立方体共享一个 BLAS，每帧更新实例变换并重建 TLAS。用 `RAY_TRACE_PIPELINES` 按生成头、raygen、miss、closest-hit 的顺序登记，在 C++ 中分别引入三个阶段头。首版支持索引三角形、一个三角形命中组和一级光线递归。
 
 `RayTracePipeline<>::AccelerationStructure` 的两个 `build` 重载分别接收顶点和索引 buffer，或接收 `RayTracePipeline<>::Instance` 数组。顶点坐标为 `float3`，可传入顶点内的字节偏移。实例保存 BLAS、仿射变换、24 位 ID 和 8 位掩码。构建命令保留其输入，重新构建会替换目标句柄。已绑定或已捕获的场景继续引用原来的结构。
 
-```cpp
-executor << geometry.build(vertices, indices);
-const std::array instances{RayTracePipeline<>::Instance{.geometry = geometry}};
-executor << scene.build(instances);
-pipeline.scene = scene;
-pipeline.output = color;
-executor << pipeline(width, height) << display(color);
-executor.commit();
-```
-
-Slang 的场景声明使用 `[[vk::binding(1, 3)]] RaytracingAccelerationStructure scene`，set 3 的 binding 0 仍可用于相机 UBO。发射尺寸、绑定资源和 shader 参数在调用 `pipeline(...)` 时捕获。跨 executor 使用新构建的场景时，先提交构建，再用消费方的 `wait(&producer)` 登记依赖。
-
-在目标中登记实际使用的顶点和片元着色器配对，即可通过具名字段绑定资源和输出。每组三个参数依次为生成头、顶点着色器、片元着色器。
-
-```cmake
-helicon_compile_shaders(HorizonExamples RASTER_PAIRS
-    Baseline/Slang/baseline.pipeline.hpp
-    Baseline/Slang/baseline_vert.slang
-    Baseline/Slang/baseline_frag.slang)
-```
-
-在使用处分别引入两个阶段，顺序可以互换。
-
-```cpp
-#include "Horizon.h"
-#include "Codegen/ControlFlows.h"
-#include SLANG(Baseline/Slang/baseline_vert.slang)
-#include SLANG(Baseline/Slang/baseline_frag.slang)
-```
-
-两个阶段都可见时，即可用 `RasterPipeline pipeline(baseline_vert_slang, baseline_frag_slang)` 构造管线，并直接赋值给 `pipeline.outColor` 和 `pipeline.vp.view`。共用同一 VS 的多个 FS 可以分别引入，每个已登记的配对都有自己的具名字段。也可以直接包含对应的配对头。接收任意实例的函数可将参数声明为 `ComputePipeline<CS>&` 或 `RasterPipeline<VS, FS>&`，由函数模板推导阶段类型。
-
-EDSL 和 Slang 共用 `RasterPipeline<>` 中的光栅类型。构造管线时可以在 VS、FS 后传入 `RasterPipeline<>::State`，其中的 `compare`、`blend` 和 `topology` 分别使用 `RasterPipeline<>::Compare`、`RasterPipeline<>::Blend` 和 `RasterPipeline<>::Topology`。每次绘制可单独指定 `RasterPipeline<>::ScissorRect`。
-
-`executor << pipeline(vertexBuffer, indexBuffer, commands, count)` 将命令缓冲中的前 `count` 条绘制记录入队。每次调用独立选择几何缓冲、参数和裁剪矩形。执行器按入队顺序绘制，将兼容的相邻绘制合并到同一 render pass。CPU 预先生成的间接命令可以与顶点和索引一起上传，并在后续帧中复用。
-
-```cpp
-HardwareExecutor executor;
-HardwareBuffer vertexBuffer, indexBuffer, commands;
-executor << vertexBuffer.createDeviceLocal(HardwareBuffer::Usage::VertexBuffer,
-                                           vertices.data(), vertices.size(), sizeof(vertices[0]));
-executor << indexBuffer.createDeviceLocal(HardwareBuffer::Usage::IndexBuffer,
-                                          indices.data(), indices.size(), sizeof(indices[0]));
-const RasterPipeline<>::IndirectPacket packet{.vertexCount = static_cast<uint32_t>(indices.size()), .instanceCount = 1};
-executor << commands.createDeviceLocal(HardwareBuffer::Usage::RasterIndirect, &packet, 1, sizeof(packet));
-
-executor << pipeline(vertexBuffer, indexBuffer, commands, 1);
-executor.commit();
-```
-
-`createDeviceLocal` 替换当前句柄指向的分配，并在返回前将源数据复制到暂存缓冲。返回的 `HardwareExecutor::Command` 持有暂存缓冲和目标缓冲，调用方用 `executor <<` 将上传排在首次使用之前。元素数以记录为单位，元素大小以字节为单位。调用方应传入可平凡复制的顶点以及 `uint16_t` 或 `uint32_t` 索引。接口会检查顶点步长为 4 字节的倍数、索引宽度为 2 或 4 字节。
-
-调用光栅管线时，绘制命令会捕获当前管线、EDSL 变体、绑定和附件。需要深度测试时，创建 `HardwareImage::Usage::DepthImage` 图像，在 `parameters` 后传入，例如 `pipeline(vertices, indices, commands, count, parameters, depth)`。省略 `depth` 会关闭深度测试和写入。渲染尺寸默认从颜色或深度附件推导，也可以通过最后一个参数 `extent` 指定。
-
-首次绘制默认清除已绑定的附件。面向相同附件和范围的连续绘制会延续同一逻辑 pass。要主动开始新的逻辑 pass，在 `scissor` 之后显式传入 `RasterPipeline<>::Pass{}`。两遍绘制可以传入同一张深度图，第二遍用 `RasterPipeline<>::Pass{.loadColor = true, .loadDepth = true}` 保留上一遍的颜色和深度。只清除颜色时写 `executor << pipeline({}, {}, {}, 0, {}, {}, {}, RasterPipeline<>::Pass{})`。拷贝、计算、呈现和提交都会结束当前逻辑 pass。
-
-手写 Slang 通过参数索引描述符表时，给字段赋一个 `HardwareExecutor::Descriptor`。例如 Baseline 使用 `pipeline.vp.texIndex = texture_image.storeSampledDescriptor()`。公开枚举 `HardwareExecutor::Descriptor::Use` 包含 `Read`、`Write`、`ReadWrite` 和 `Sampled`。缓冲和存储图像分别用 `storeReadDescriptor()`、`storeWriteDescriptor()` 或 `storeReadWriteDescriptor()` 表达本次访问。图像的过滤采样用 `storeSampledDescriptor()`，按坐标读取存储图像用 `storeReadDescriptor()`。这些值可以保存和复制，持有对应的资源或图像视图。Slang 反射出的直接资源字段和固定槽位仍可写成 `pipeline.outputs[3] = buffer`，读写范围由 shader 声明决定。EDSL 从代理的赋值、读取和采样处记录用途。
-
-命令创建时保存绑定及其访问方式。EDSL 会按当前主机条件选择变体，GPU 条件会合并各条可能执行的路径。希望某个采样或导入函数的资源只在特定变体中登记时，把调用也写在对应的 `$IF` 分支里。同一张图在一条管线里同时用于采样和存储时，给两个 EDSL 代理绑定同一张图，分别用于 `sample()` 和下标访问。
-
-普通整数赋值会清除该字段先前的描述符绑定。手写 shader 通过整数选择槽位时，应先绑定所有可能访问的资源，并覆盖实际的读写权限，包括间接查表和导入函数中的访问。原子读改写使用 `storeReadWriteDescriptor()`。同步跟踪整个 buffer 或图像视图覆盖的 mip 和图层。光栅间接绘制的顶点、索引、命令、参数和附件由绘制命令捕获。
-
-执行器根据命令捕获的访问安排屏障。管线状态和绑定相同、只有着色器读取的相邻绘制仍可合并到同一物理 pass。涉及 shader 存储写入时会拆分物理 pass，保留附件内容并继续累计 `drawIndex()`。跨执行器的提交依赖仍由调用方显式登记。
-
-将旧写法 `a << b << cmd` 改为 `b << cmd` 即可保留原有的入队行为。如果 `b` 的工作依赖 `a` 的提交，先调用 `a.commit()`，再用 `b.wait(&a)` 让 `b` 的下一次提交等待 `a` 最近一次成功提交。调用 `b.wait()`、`b.wait(nullptr)` 或 `b.wait(&b)` 会阻塞 CPU，直到 `b` 已提交的工作完成。排队中的命令留到下一次 `commit()` 提交。
-
-旧代码原先未被 CMake 收集，两份公共头文件也被整体注释，因此默认构建成功并不能证明旧版可编译。
-恢复构建后，主要迁移点如下：
-
-| 层次 | 发现的问题 | 修复方式 |
-| --- | --- | --- |
-| 公共接口 | 旧文件名、缺少有效头文件保护和标准头文件 | 将渲染接口和拷贝命令合并到 `Horizon.h`，由实现显式包含 |
-| 日志 | 引用已移除的 Corona Kernel 路径 | 使用 Core/Quill 日志 |
-| 宿主内存 | 引用旧的对齐分配器 | 使用 C++ 对齐 `operator new/delete`，保存分配对齐值，先销毁导入缓冲区再释放内存 |
-| 着色器 | `getShaderCode` 已改为可变操作，SPIRV-Cross 反射已移除 | 适配当前 Helicon API，使用 Slang 产生的二进制和反射 |
-| 资源自动绑定 | 新版反射条目可能表示常量或缓冲区，旧代码统一按图像解引用 | 分别处理值、缓冲区和图像，并检查空的回指针 |
-| Vulkan 链接与初始化 | 重复定义 Volk、依赖未导出的平台扩展变量、全局初始化要求程序启动时就有 GPU | 链接现有 Volk，查询平台扩展入口，首次 GPU 操作时初始化上下文 |
-| 拷贝与所有权 | 偏移和长度被丢弃；同一资源重复锁定；部分图像 barrier 与整体布局记录不一致 | 传递并校验拷贝范围；修复同槽锁定；图像转换与整体布局记录保持一致 |
-| 图像释放 | `destroyImage` 的释放代码被注释，退出时触发 VMA 泄漏断言 | 分配和缓存视图由共享所有权管理，最后一个图像/子视图释放时销毁 |
-
-HardwareWrapper 的 `HardwareBuffer` 和 `HardwareImage` 通过 `std::shared_ptr` 持有各自的 Vulkan 资源包装对象。
-拷贝命令持有资源包装对象，executor 通过 timeline semaphore 保留资源到 GPU 完成。
-测试覆盖头文件独立包含、无窗口 displayer 的移动语义、
-临时缓冲区保活、整块/局部/同缓冲区拷贝、越界拒绝、图像 mip/数组层/偏移往返和子视图保活，
-以及使用生成的 Slang 阶段和 EDSL 创建计算管线后的 GPU 写入与读回。
-光栅测试通过像素回读验证 GPU 生成的间接绘制命令和多 pass 的颜色、深度附件加载。
-CPU 测试不初始化 Vulkan；GPU 测试要求 Vulkan 1.4，无相应 loader/device 时明确返回 CTest 的 skip 状态。
-设备存在但初始化、编译或执行失败会报错，不会被当成跳过。
-
-**迁移手写着色器**　原先传入源码字符串或 `ShaderCodeModule` 的调用应改为引入着色器文件并传入阶段对象。已有工程需要用当前版本的 ShaderCompileScripts 重新生成着色器头。
+将命令排入对应的执行器。如果 `b` 的工作依赖 `a` 的提交，先调用 `a.commit()`，再用 `b.wait(&a)` 让 `b` 的下一次提交等待 `a` 最近一次成功提交。调用 `b.wait()`、`b.wait(nullptr)` 或 `b.wait(&b)` 会阻塞 CPU，直到 `b` 已提交的工作完成。排队中的命令留到下一次 `commit()` 提交。
 
 Linux 窗口 surface 创建尚未实现。
 
@@ -455,36 +419,13 @@ option(HORIZON_ENABLE_TRACY "Enable Tracy profiler instrumentation" ON)
 
 4、如果是一帧里调用多的看 火焰图
 
-## Shader 资源使用与设计
+## 资源绑定
 
-### Vulkan 间接绘制的 shader 约定
-
-Horizon 通过 `vkCmdDrawIndirect` 提交批次，顶点输入状态为空。手写 shader 自行声明所用字段、读取顶点，并决定各阶段之间传递什么。入口为 `main`。下面的字段名仅供对照，二进制接口由字节偏移、宽度和数组步长决定。
-
-Helicon 的光栅 EDSL 统一生成使用这套间接绘制布局的 SPIR-V，直接调用 `RasterPipelineObject::compile()` 也采用同一布局。顶点 lambda 可以写成 `[](Float3 position, Float2 uv)`，Helicon 按形参顺序从顶点记录读取属性。手写 shader 可参考 [手写 Slang 顶点着色器](examples/Baseline/Slang/baseline_vert.slang) 与[片元着色器](examples/Baseline/Slang/baseline_frag.slang)。
-
-| 数据 | 字节偏移与字段 | 大小 |
-| --- | --- | --- |
-| 光栅 push constant | 0 命令表地址、8 几何表地址、16 参数区地址（均为 64 位设备地址），24 表内起点 `groupBase`、28 逻辑 pass 内起点 `drawBase`（均为 `uint32`） | 32 字节 |
-| 命令表元素（`RasterPipeline<>::IndirectPacket`） | 0 `vertexCount`、4 `instanceCount`、8 `firstVertex`、12 `firstInstance`、16 `geometryIndex`、20 `firstIndex`、24 `baseVertex`、28 `parameterWord`。各字段为 32 位，`baseVertex` 有符号 | 32 字节 |
-| 几何表元素 | 0 顶点地址、8 索引地址（均为 64 位设备地址），16 `strideWords`、20 `indexBytes`、24 `vertexCount`、28 保留（均为 `uint32`） | 32 字节 |
-
-- **定位 draw**。每次调用光栅管线都从所传命令表的第 0 条开始读取。后端按设备的单次绘制数量上限分段，shader 使用 `groupBase + SV_DrawIndex` 定位当前表中的 packet。再加上 `drawBase` 就得到 EDSL 的 `drawIndex()`，它在同一逻辑 pass 内跨调用连续编号。即使后端为同步资源而拆分 render pass，后续绘制也会加载已有附件并接着编号。零条命令和完全落在目标外的裁剪区域不占编号。
-- **读取顶点**。对 `firstVertex = 0` 的索引拉取，读取第 `firstIndex + gl_VertexIndex` 个索引（Slang 使用 `SV_VertexID`）。`indexBytes` 为 2 或 4。将解码后的索引加上 `baseVertex`，有效范围为 `[0, geometry.vertexCount)`。顶点字节地址为 `vertices + 4 × strideWords × 顶点下标`。属性类型和字节偏移由应用的顶点数据格式决定。Vulkan 实例下标已包含 `firstInstance`。
-- **读取 draw 参数**。有逐 draw 参数时，使用 `executor << pipeline(vertexBuffer, indexBuffer, commands, count, parameterBuffer)`。调用方先将参数上传到 `HardwareBuffer::Usage::StorageBuffer`，也可以让 compute shader 写入该缓冲。每个 packet 的 `parameterWord` 是从该缓冲起点计算的偏移，以 4 字节为单位。调用方负责范围和类型对齐。绘制命令持有缓冲引用，CPU 再次覆盖同一区域前应等 GPU 读完。每次调用的命令共用几何表项 0。
-- **首实例**。每个 packet 的 `firstInstance` 指定起始实例编号。设备未启用 `drawIndirectFirstInstance` 时，生成 packet 的 CPU 或 GPU 代码必须将该字段设为零。
-- **片元接口**。如果片元需要本次 draw 的参数，可以从顶点传递一个 `flat uint` 字偏移，双方选用同一个空闲 location。`disney_slang` 和 EDSL 的自动取数使用 15。`baseline_slang` 只在顶点阶段读取逐 draw 参数，片元阶段直接从共享 UBO 取得纹理索引。
-- **绑定**。光栅 push constant 由后端按上表写入。每个 pass 的共享数据可以使用下面的 UBO 绑定。计算管线可自行定义 push constant 布局。
-
-### Descriptor Set 约定
-
-Helicon 的光栅和计算 EDSL 都通过 bindless 描述符表访问纹理和 `Array<T>` 资源。每个阶段只生成一份绑定布局，使用 `getShaderCode(language)` 取得编译结果。计算 shader 的资源句柄写入 push constant，光栅 shader 的共享资源句柄写入 set 3 的 UBO。间接绘制的顶点、索引和逐 draw 参数通过上节的设备地址读取。
-
-需要生成离线 shader 缓存时，启用 `HORIZON_ENABLE_HARDCODE_SHADERS` 并运行带 `CABBAGE_ENGINE_DEBUG` 的构建。请重新生成已有的 EDSL 光栅 shader 缓存，以包含 `instanceIndex()` 的首实例偏移修正。
+Ocarina 和 HardwareWrapper 共用 [RuntimeShaderLayout](include/Horizon.h) 的绑定布局。应用通过编译结果生成参数和资源绑定，提交命令时执行器捕获资源及其访问权限。
 
 | Set | 用途 |
 | --- | --- |
 | set 0 | bindless 纹理表（combined image sampler） |
 | set 1 | bindless storage buffer |
 | set 2 | bindless storage image |
-| set 3 | per-pass 共享 UBO |
+| set 3 | 参数 UBO 和可选的光追场景 |
