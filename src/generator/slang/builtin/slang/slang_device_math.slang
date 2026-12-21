@@ -829,10 +829,9 @@ OC_STORAGE_IMAGES OC_STORAGE_FORMAT globallycoherent RWTexture3D<uint4> g_bindle
 
 // Float texel loads and samples zero-fill missing channels, including alpha.
 float4 oc_sample_components(float4 value, uint storage) {
-    // BYTE1/2, UINT1/2, FLOAT1/2, UNORM1/2, HALF1 and USHORT1.
-    if ((storage < 9u && storage % 3u != 2u) ||
-        (storage >= 10u && storage <= 12u) || storage == 14u)
-        value.w = 0.0f;
+    // PixelStorage bits for BYTE1/2, UINT1/2, FLOAT1/2, UNORM1/2, HALF1 and USHORT1.
+    const uint noAlpha = (3u << 0) | (3u << 3) | (3u << 6) | (3u << 10) | (1u << 12) | (1u << 14);
+    if (((noAlpha >> storage) & 1u) != 0u) value.w = 0.0f;
     return value;
 }
 
