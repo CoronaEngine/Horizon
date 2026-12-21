@@ -238,6 +238,9 @@ void ResourceManager::cleanUpResourceManager()
     if (mirroredSampler) vkDestroySampler(logicalDevice, std::exchange(mirroredSampler, VK_NULL_HANDLE), nullptr);
     if (mirroredLinearSampler) vkDestroySampler(logicalDevice, std::exchange(mirroredLinearSampler, VK_NULL_HANDLE), nullptr);
 
+    if (pointClampSampler) vkDestroySampler(logicalDevice, std::exchange(pointClampSampler, VK_NULL_HANDLE), nullptr);
+    if (linearClampSampler) vkDestroySampler(logicalDevice, std::exchange(linearClampSampler, VK_NULL_HANDLE), nullptr);
+
     // The loss path abandons GPU allocations in reclaimRetiredResources().
     // VMA must not tear down pools with those live allocations.
     const bool lost = retireQueue_ && retireQueue_->deviceLost;
@@ -380,6 +383,10 @@ void ResourceManager::createTextureSampler()
     coronaHardwareCheck(vkCreateSampler(device->getLogicalDevice(), &samplerInfo, nullptr, &mirroredLinearSampler));
     samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_NEAREST;
     coronaHardwareCheck(vkCreateSampler(device->getLogicalDevice(), &samplerInfo, nullptr, &mirroredSampler));
+    samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    coronaHardwareCheck(vkCreateSampler(device->getLogicalDevice(), &samplerInfo, nullptr, &pointClampSampler));
+    samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_LINEAR;
+    coronaHardwareCheck(vkCreateSampler(device->getLogicalDevice(), &samplerInfo, nullptr, &linearClampSampler));
 }
 
 void ResourceManager::createBindlessDescriptorSet()
@@ -723,6 +730,8 @@ void ResourceManager::destroyImage(ImageHardwareWrap &image)
     const uint32_t binding = (image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) ? storageImageBinding : textureBinding;
     retireDescriptorIndex(binding, image.bindlessIndex);
     retireDescriptorIndex(textureBinding, image.sampledIndex);
+    retireDescriptorIndex(textureBinding, image.pointClampIndex);
+    retireDescriptorIndex(textureBinding, image.linearClampIndex);
     image.allSubViews.clear();
     image.imageView = VK_NULL_HANDLE;
     image.imageHandle = VK_NULL_HANDLE;
@@ -1094,19 +1103,24 @@ int32_t ResourceManager::storeDescriptor(BufferHardwareWrap &buffer)
     return buffer.bindlessIndex;
 }
 
-int32_t ResourceManager::storeSampledDescriptor(ImageHardwareWrap& image)
+int32_t ResourceManager::storeSampledDescriptor(ImageHardwareWrap& image, Sampler sampler)
 {
     if (!(image.imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT)) throw std::invalid_argument("Image is not sampleable");
-    if (!(image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)) return storeDescriptor(image);
+    if (sampler == Sampler::ImageDefault && !(image.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT))
+        return storeDescriptor(image);
     std::lock_guard lock(retireQueue_->descriptorMutex);
-    if (image.sampledIndex >= 0) return image.sampledIndex;
-    image.sampledIndex = static_cast<int32_t>(allocateDescriptorIndex(textureBinding));
-    if (!storeDescriptorAt(image, static_cast<uint32_t>(image.sampledIndex), true))
+    auto& index = image.sampledIndexFor(sampler);
+    if (index >= 0) return index;
+    if (sampler == Sampler::LinearClamp && !image.linearFiltering &&
+        !HardwareImage::supportsFormat(image.format, HardwareImage::Usage::SampledImage, true))
+        throw std::invalid_argument("Image format does not support linear filtering");
+    index = static_cast<int32_t>(allocateDescriptorIndex(textureBinding));
+    if (!storeDescriptorAt(image, static_cast<uint32_t>(index), true, sampler))
         throw std::runtime_error("Could not store sampled image descriptor");
-    return image.sampledIndex;
+    return index;
 }
 
-bool ResourceManager::storeDescriptorAt(ImageHardwareWrap &image, uint32_t descriptorIndex, bool sampled)
+bool ResourceManager::storeDescriptorAt(ImageHardwareWrap &image, uint32_t descriptorIndex, bool sampled, Sampler sampler)
 {
     if (!device || device->getLogicalDevice() == VK_NULL_HANDLE)
     {
@@ -1119,13 +1133,15 @@ bool ResourceManager::storeDescriptorAt(ImageHardwareWrap &image, uint32_t descr
                                           : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 
     const uint32_t binding = descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? storageImageBinding : textureBinding;
-    reserveDescriptorIndex(binding, descriptorIndex, sampled ? image.sampledIndex : image.bindlessIndex);
+    reserveDescriptorIndex(binding, descriptorIndex, sampled ? image.sampledIndexFor(sampler) : image.bindlessIndex);
 
     VkDescriptorImageInfo imageInfo{};
     imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     imageInfo.imageView = image.imageView;
-    imageInfo.sampler = image.mirroredRepeat ? (image.linearFiltering ? mirroredLinearSampler : mirroredSampler)
-                                             : (image.linearFiltering ? linearSampler : textureSampler);
+    if (sampler == Sampler::PointClamp) imageInfo.sampler = pointClampSampler;
+    else if (sampler == Sampler::LinearClamp) imageInfo.sampler = linearClampSampler;
+    else if (image.mirroredRepeat) imageInfo.sampler = image.linearFiltering ? mirroredLinearSampler : mirroredSampler;
+    else imageInfo.sampler = image.linearFiltering ? linearSampler : textureSampler;
 
     VkWriteDescriptorSet write{};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;

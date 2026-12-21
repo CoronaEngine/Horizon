@@ -548,6 +548,8 @@ void BindingSnapshot::captureRuntime(VkPipelineStageFlags2 stages, std::vector<u
             throw std::invalid_argument("Descriptor tag overlaps the index or is not narrow");
         const auto& native = resource.descriptor.impl_;
         if (!native) throw std::invalid_argument("Cannot bind an empty descriptor");
+        if (resource.sampler != HardwareImage::Sampler::ImageDefault && native->use != Descriptor::Use::Sampled)
+            throw std::invalid_argument("A sampler override requires a sampled image");
         if (native->table) {
             if (resource.narrowIndex || resource.bufferOffset)
                 throw std::invalid_argument("Buffer tables require a full address without offsets");
@@ -582,7 +584,7 @@ void BindingSnapshot::captureRuntime(VkPipelineStageFlags2 stages, std::vector<u
             index = value->resourceManager->storeDescriptor(*value);
         } else {
             auto* image = ResourceManager::get(std::get<HardwareImage>(binding.resource));
-            index = native->use == Descriptor::Use::Sampled ? image->resourceManager->storeSampledDescriptor(*image)
+            index = native->use == Descriptor::Use::Sampled ? image->resourceManager->storeSampledDescriptor(*image, resource.sampler)
                                                             : image->resourceManager->storeDescriptor(*image);
         }
         if (static_cast<uint32_t>(index) >= RuntimeShaderLayout::indexMask)

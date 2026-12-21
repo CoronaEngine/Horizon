@@ -79,8 +79,10 @@ struct ResourceManager
     // Descriptor operations
     [[nodiscard]] int32_t storeDescriptor(ImageHardwareWrap &image);
     [[nodiscard]] int32_t storeDescriptor(BufferHardwareWrap &buffer);
-    [[nodiscard]] bool storeDescriptorAt(ImageHardwareWrap &image, uint32_t descriptorIndex, bool sampled = false);
-    int32_t storeSampledDescriptor(ImageHardwareWrap& image);
+    using Sampler = HardwareImage::Sampler;
+    [[nodiscard]] bool storeDescriptorAt(ImageHardwareWrap &image, uint32_t descriptorIndex,
+                                         bool sampled = false, Sampler sampler = Sampler::ImageDefault);
+    int32_t storeSampledDescriptor(ImageHardwareWrap& image, Sampler sampler = Sampler::ImageDefault);
     [[nodiscard]] bool storeDescriptorAt(BufferHardwareWrap &buffer, uint32_t descriptorIndex);
 
     // Copy operations
@@ -163,6 +165,7 @@ struct ResourceManager
     VkSampler textureSampler{VK_NULL_HANDLE};
     VkSampler linearSampler{VK_NULL_HANDLE};
     VkSampler mirroredSampler{VK_NULL_HANDLE}, mirroredLinearSampler{VK_NULL_HANDLE};
+    VkSampler pointClampSampler{}, linearClampSampler{};
 
     const uint32_t textureBinding{RuntimeShaderLayout::sampledImageSet};
     const uint32_t storageBufferBinding{RuntimeShaderLayout::storageBufferSet};
@@ -236,6 +239,16 @@ struct HardwareImage::Impl
 
     int32_t bindlessIndex{-1};
     int32_t sampledIndex{-1};
+    int32_t pointClampIndex{-1};
+    int32_t linearClampIndex{-1};
+
+    int32_t& sampledIndexFor(HardwareImage::Sampler sampler)
+    {
+        if (sampler == HardwareImage::Sampler::PointClamp) return pointClampIndex;
+        if (sampler == HardwareImage::Sampler::LinearClamp) return linearClampIndex;
+        return sampledIndex;
+    }
+
     bool cube{};
     bool linearFiltering{};
     bool mirroredRepeat{};

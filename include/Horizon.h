@@ -256,6 +256,9 @@ public:
         R32_UINT, RG32_UINT, R16_FLOAT, RG16_FLOAT, RGB10A2_UNORM, R11G11B10_FLOAT,
     };
 
+    // Runtime shaders can bind multiple sampler choices to the same image view.
+    enum class Sampler : uint32_t { ImageDefault, PointClamp, LinearClamp };
+
     // SampledImage and SampledStorageImage include color attachment usage
     // for uncompressed 2D color targets. Use DepthImage for depth attachments.
     enum class Usage : uint32_t {
@@ -407,6 +410,7 @@ public:
         uint64_t bufferOffset{};
         bool narrowIndex{};
         uint32_t indexMask{}; // Tag bits outside RuntimeShaderLayout::indexMask, narrow indices only.
+        HardwareImage::Sampler sampler{HardwareImage::Sampler::ImageDefault}; // Sampled descriptors only.
     };
     struct ArgumentPointer {
         Target target;
