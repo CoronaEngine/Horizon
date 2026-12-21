@@ -37,10 +37,10 @@ add_custom_target(ocarina-shader-assets
         "${PROJECT_SOURCE_DIR}/src/generator/slang/builtin/slang"
         "$<TARGET_FILE_DIR:ocarina-core>/slang" VERBATIM)
 if(WIN32)
+    add_dependencies(ocarina-shader-assets ocarina-slang-runtime)
     add_custom_command(TARGET ocarina-shader-assets POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "$<TARGET_FILE:Vulkan::Loader>" ${HORIZON_SLANG_RUNTIME_FILES}
-            "$<TARGET_FILE_DIR:ocarina-core>" VERBATIM)
+            "$<TARGET_FILE:Vulkan::Loader>" "$<TARGET_FILE_DIR:ocarina-core>" VERBATIM)
 endif()
 add_dependencies(ocarina-dsl ocarina-shader-assets)
 

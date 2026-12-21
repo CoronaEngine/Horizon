@@ -359,6 +359,9 @@ public:
     [[nodiscard]] const MemberExpr *swizzle(const Type *type, const Expression *obj, uint16_t mask, uint16_t swizzle_size) noexcept;
     [[nodiscard]] const MemberExpr *member(const Type *type, const Expression *obj, int index) noexcept;
     const CallExpr *call(const Type *type, SP<const Function> func, ocarina::list<const Expression *> args) noexcept;
+    const CallExpr *call_external(const Type *type, const std::shared_ptr<const ShaderLibrary> &library,
+                                  string_view qualified_name,
+                                  std::initializer_list<std::pair<const Type *, const Expression *>> args) noexcept;
     const CallExpr *call_builtin(const Type *type, CallOp op, ocarina::list<const Expression *> args,
                                  ocarina::list<CallExpr::Template> t_args = {}) noexcept;
     [[nodiscard]] ScopeStmt *scope() noexcept;

@@ -12,6 +12,16 @@ private:
     unordered_set<const Expression *> expressions_;
     const Function *current_{};
     set<std::pair<const Function *, string>> recorded_;
+    map<string_view, std::shared_ptr<const ShaderLibrary>> libraries_;
+
+    void record_library(const std::shared_ptr<const ShaderLibrary> &library) {
+        auto [entry, inserted] = libraries_.try_emplace(library->name, library);
+        const auto &other = entry->second;
+        if (inserted || other == library) return;
+        OC_ERROR_IF(other->hash != library->hash || other->build_tag != library->build_tag ||
+                        other->ir != library->ir,
+                    "Conflicting shader libraries named ", library->name);
+    }
 
     void record(bool &flag, string_view reason) {
         flag = true;
@@ -46,6 +56,7 @@ private:
     }
     void visit(const CallExpr *e) override {
         const auto op = e->call_op();
+        if (op == CallOp::EXTERNAL) record_library(e->external_library());
         if (op == CallOp::TRACE_CLOSEST || op == CallOp::TRACE_OCCLUSION ||
             op == CallOp::TRACE_CLOSEST_WITH_DISTANCE) result_.uses_trace = true;
         if (op == CallOp::SYNCHRONIZE_BLOCK) record(result_.requires_compute_workgroups, "synchronize_block");
@@ -115,6 +126,9 @@ private:
 public:
     FunctionRequirements analyze(const Function &entry) {
         function(entry);
+        // Module order must be independent of the order in which callables were visited.
+        result_.libraries.reserve(libraries_.size());
+        for (auto &[name, library] : libraries_) result_.libraries.push_back(std::move(library));
         return std::move(result_);
     }
 };

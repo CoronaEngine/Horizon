@@ -15,6 +15,15 @@ namespace {
 
 thread_local uint ast_build_depth_{0};
 
+bool is_external_value(const Type *type) noexcept {
+    if (type->is_basic()) return true;
+    if (!type->is_builtin_struct()) return false;
+    for (const auto *member : type->members()) {
+        if (!is_external_value(member)) return false;
+    }
+    return true;
+}
+
 [[nodiscard]] shared_ptr<Function> &uniform_function() noexcept {
     static shared_ptr<Function> function =
         ocarina::make_shared<Function>(Function::Tag::CALLABLE);
@@ -553,6 +562,21 @@ const CallExpr *Function::call(const Type *type, SP<const Function> func,
     const Function *ptr = add_used_function(func);
     const Type *resolved = ptr->return_type() != nullptr ? ptr->return_type() : resolve_ast_type(type);
     return create_expression<CallExpr>(resolved, ptr, std::move(args));
+}
+
+const CallExpr *Function::call_external(const Type *type, const std::shared_ptr<const ShaderLibrary> &library,
+                                        string_view qualified_name,
+                                        std::initializer_list<std::pair<const Type *, const Expression *>> args) noexcept {
+    const Type *result = resolve_ast_type(type);
+    OC_ERROR_IF(result && !is_external_value(result), "Unsupported external return type for ", qualified_name);
+    list<const Expression *> arguments;
+    for (const auto &[declared, arg] : args) {
+        const Type *expected = resolve_ast_type(declared);
+        OC_ERROR_IF(!expected || !is_external_value(expected) || !arg || arg->type() != expected,
+                    "Invalid external argument ", arguments.size(), " for ", qualified_name);
+        arguments.push_back(arg);
+    }
+    return create_expression<CallExpr>(result, library, qualified_name, std::move(arguments));
 }
 
 const CallExpr *Function::call_builtin(const Type *type, CallOp op,

@@ -183,6 +183,18 @@ void correct_usage(const CallExpr *expr) noexcept {
 
 void FunctionCorrector::visit(const CallExpr *const_expr) {
     CallExpr *expr = const_cast<CallExpr *>(const_expr);
+    if (expr->call_op() == CallOp::EXTERNAL) {
+        // Captures and split parameters can replace the original value with a
+        // new reference. The imported function only reads its value arguments.
+        for (const Expression *const &arg : expr->arguments_) {
+            const Type *expected = arg->type();
+            visit_expr(arg);
+            OC_ERROR_IF(!arg || arg->type() != expected,
+                        "External argument type changed during correction for ", expr->external_name());
+            arg->mark(Usage::READ);
+        }
+        return;
+    }
     /// First, recursively process existing actual argument expressions
     for (const Expression *const &arg : expr->arguments_) {
         visit_expr(arg);

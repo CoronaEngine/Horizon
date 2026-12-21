@@ -22,6 +22,14 @@ namespace ocarina {
 
 namespace {
 
+string library_imports(const ShaderLibraries &libraries) {
+    string source;
+    for (const auto &library : libraries) {
+        source += "import " + library->name + ";\n";
+    }
+    return source;
+}
+
 [[nodiscard]] bool contains_call(const Expression *expr) noexcept {
     switch (expr->tag()) {
         case Expression::Tag::CALL: return true;
@@ -177,7 +185,7 @@ constexpr std::array<SlangScalarName, 12> slang_scalar_names{{
             const auto op = static_cast<const CallExpr *>(value)->call_op();
             return !(is_half_constructor(op) || op == CallOp::FLOAT2HALF ||
                      op == CallOp::FMA || op == CallOp::INVERSE ||
-                     op == CallOp::CUSTOM || op == CallOp::SELECT ||
+                     op == CallOp::CUSTOM || op == CallOp::EXTERNAL || op == CallOp::SELECT ||
                      op == CallOp::BYTE_BUFFER_READ ||
                      op == CallOp::BINDLESS_ARRAY_BUFFER_READ || op == CallOp::BINDLESS_ARRAY_BYTE_BUFFER_READ);
         }
@@ -607,7 +615,9 @@ EmittedSlangSource AstToSlangSource::generate(const Function &function, const Sh
     }
     emitter.reachable_functions_ = std::move(requirements.reachable_functions);
     emitter.emit(function);
-    return {string(emitter.scratch().view()), function.func_name(), emitter.requires_half_rte_};
+    auto source = library_imports(requirements.libraries);
+    source += emitter.scratch().view();
+    return {std::move(source), function.func_name(), emitter.requires_half_rte_, std::move(requirements.libraries)};
 }
 
 namespace {
@@ -726,8 +736,10 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
         OC_ERROR_IF(requirements.uses_trace, "Raster pipeline shaders cannot use trace operations");
         emitter.reachable_functions_ = std::move(requirements.reachable_functions);
         emitter.emit(function);
-        return EmittedSlangSource{string(emitter.scratch().view()), function.func_name(stage_hash),
-                                  emitter.requires_half_rte_};
+        auto source = library_imports(requirements.libraries);
+        source += emitter.scratch().view();
+        return EmittedSlangSource{std::move(source), function.func_name(stage_hash),
+                                  emitter.requires_half_rte_, std::move(requirements.libraries)};
     };
     return {emit_stage(vertex, EntryKind::RASTER_VERTEX, vertex_stage_hash),
             emit_stage(fragment, EntryKind::RASTER_FRAGMENT, fragment_stage_hash)};
@@ -767,7 +779,7 @@ EmittedSlangPrunedStage AstToSlangSource::generate_pruned(
     emitter.reachable_functions_ = std::move(requirements.reachable_functions);
     emitter.pruned_ = true;
     emitter._emit_pruned_stage(function);
-    return emitter._pruned_result(function, 0ull);
+    return emitter._pruned_result(function, std::move(requirements.libraries), 0ull);
 }
 
 EmittedSlangPrunedPipeline AstToSlangSource::generate_raster_pruned(
@@ -789,7 +801,7 @@ EmittedSlangPrunedPipeline AstToSlangSource::generate_raster_pruned(
         emitter.reachable_functions_ = std::move(requirements.reachable_functions);
         emitter.pruned_ = true;
         emitter._emit_pruned_stage(function);
-        return emitter._pruned_result(function, stage_hash);
+        return emitter._pruned_result(function, std::move(requirements.libraries), stage_hash);
     };
     return {emit_stage(vertex, EntryKind::RASTER_VERTEX, vertex_stage_hash),
             emit_stage(fragment, EntryKind::RASTER_FRAGMENT, fragment_stage_hash)};
@@ -922,9 +934,15 @@ string AstToSlangSource::_pruned_externs(const vector<size_t> &refs) const noexc
     return result;
 }
 
-EmittedSlangPrunedStage AstToSlangSource::_pruned_result(const Function &function, uint64_t stage_hash) noexcept {
+EmittedSlangPrunedStage AstToSlangSource::_pruned_result(const Function &function, ShaderLibraries libraries,
+                                                       uint64_t stage_hash) noexcept {
     EmittedSlangPrunedStage result;
-    string header = string(pruned_header_types_.view());
+    // Slang imports are local to a module. The header (callables), the core
+    // and either branch can each reference a symbol from this stage's libraries.
+    const auto imports = library_imports(libraries);
+    result.libraries = std::move(libraries);
+    string header = imports;
+    header += pruned_header_types_.view();
     // Declare every branch function in the shared header. Callables, storage
     // helpers and specialized callable variants may emit calls while their
     // module reference frame is not the header frame; declaring the complete
@@ -941,12 +959,14 @@ EmittedSlangPrunedStage AstToSlangSource::_pruned_result(const Function &functio
     header += string(pruned_header_helpers_.view());
     header += string(pruned_header_functions_.view());
     result.header_source = ocarina::move(header);
-    string core = "import type_header;\n";
+    string core = imports + "import type_header;\n";
     core += _pruned_externs(pruned_core_refs_);
     core += string(pruned_core_.view());
     result.core_source = ocarina::move(core);
     result.branches.reserve(pruned_branches_.size());
     for (auto &branch : pruned_branches_) {
+        branch.true_module.insert(0, imports);
+        branch.false_module.insert(0, imports);
         result.branches.push_back({ocarina::move(branch.true_module), ocarina::move(branch.false_module), branch.detector});
     }
     result.function_name = function.func_name(stage_hash);
@@ -1237,6 +1257,7 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
 #define OC_SLANG_CTOR       _emit_type_name(expr->type())
     switch (expr->call_op()) {
         case CallOp::CUSTOM: AstToCppSource::visit(expr); return;
+        case CallOp::EXTERNAL: current_scratch() << expr->external_name(); break;
         case CallOp::ALL:              OC_SLANG_FUNC(all);             break;
         case CallOp::ANY:              OC_SLANG_FUNC(any);             break;
         case CallOp::NONE:             OC_SLANG_WRAP(none);            break;

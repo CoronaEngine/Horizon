@@ -1,582 +1,452 @@
-//
-// ocarina_shader_header
-//
-// Build-time generator for Ocarina external shader libraries. It reflects a
-// GLSL/HLSL/Slang file with Slang and writes a C++ header whose struct exposes
-// the file's functions and globals as typed proxies, so kernels call them
-// without declaring anything by hand:
-//
-//     #include "lighting_hlsl.hpp"
-//     ocarina::shader_library::lighting_hlsl.shadeAlbedo(albedo, normal)
-//     ocarina::shader_library::lighting_hlsl.gAmbient.get()
-//
-// Usage: ocarina_shader_header --input <shader> --output <header.hpp> [--namespace <ns>]
-//
-
+// Build a self-contained Slang function library and its typed Ocarina proxies.
 #include <slang.h>
 #include <slang-com-ptr.h>
 
 #include <algorithm>
-#include <cctype>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <iterator>
+#include <map>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 namespace fs = std::filesystem;
+using Slang::ComPtr;
+using std::string;
+using std::string_view;
 
-struct ParameterInfo {
-    std::string type;
-    std::string name;
-    bool is_struct{false};
+[[noreturn]] void fail(const string &message) {
+    throw std::runtime_error(message);
+}
+
+struct Options {
+    fs::path input, header, source, depfile;
+    string include_name, alias, module;
 };
 
-struct FunctionInfo {
-    std::string name;
-    std::string return_type;
-    bool return_is_struct{false};
-    std::vector<ParameterInfo> parameters;
-};
-
-struct VariableInfo {
-    std::string name;
-    std::string type;
-};
-
-struct StructFieldInfo {
-    std::string type;        // value type of the aggregate: float3
-    std::string proxy_type;  // DSL type used by the factory: Float3
-    std::string name;
-};
-
-struct StructInfo {
-    std::string name;
-    std::vector<StructFieldInfo> fields;
-};
-
-[[noreturn]] void fail(const std::string &message) {
-    std::cerr << "ocarina_shader_header: " << message << '\n';
-    std::exit(EXIT_FAILURE);
+bool identifier_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
-std::string read_file(const fs::path &path) {
-    std::ifstream file{path, std::ios::binary};
-    if (!file) fail("cannot read " + path.string());
-    std::ostringstream content;
-    content << file.rdbuf();
-    return content.str();
-}
-
-std::string sanitize_identifier(std::string text) {
-    for (char &character : text) {
-        const bool valid = std::isalnum(static_cast<unsigned char>(character)) || character == '_';
-        if (!valid) character = '_';
-    }
-    if (!text.empty() && std::isdigit(static_cast<unsigned char>(text.front()))) {
-        text.insert(text.begin(), '_');
-    }
-    return text;
-}
-
-// `lighting.hlsl` -> `lighting_hlsl`.
-std::string library_name(const fs::path &path) {
-    std::string name = path.stem().string() + "_" + path.extension().string().substr(1);
-    return sanitize_identifier(name);
-}
-
-std::string escape_string(const std::string &text) {
-    std::string escaped;
-    escaped.reserve(text.size());
-    for (char character : text) {
-        if (character == '\\' || character == '"') escaped.push_back('\\');
-        escaped.push_back(character);
-    }
-    return escaped;
-}
-
-// Prefix used to keep the mirrored structs of different libraries apart.
-std::string g_struct_prefix;
-
-[[nodiscard]] std::string struct_cpp_name(const std::string &name);
-
-// Maps a Slang type onto the DSL type name. Returns an empty string for types
-// the DSL has no proxy for. A reflected struct maps onto its mirrored C++ name.
-std::string map_type(slang::TypeReflection *type, bool *is_struct = nullptr) {
-    if (type == nullptr) return {};
-    using Kind = slang::TypeReflection::Kind;
-    switch (type->getKind()) {
-        case Kind::Scalar: {
-            // DSL proxy aliases (Var<T>), which accept both DSL values and raw
-            // scalars, so the generated signature type-checks at the call site.
-            switch (type->getScalarType()) {
-                case SLANG_SCALAR_TYPE_VOID: return "void";
-                case SLANG_SCALAR_TYPE_FLOAT32: return "Float";
-                case SLANG_SCALAR_TYPE_FLOAT16: return "Half";
-                case SLANG_SCALAR_TYPE_INT32: return "Int";
-                case SLANG_SCALAR_TYPE_UINT32: return "Uint";
-                case SLANG_SCALAR_TYPE_BOOL: return "Bool";
-                default: return {};
-            }
-        }
-        case Kind::Vector: {
-            const std::string element = map_type(type->getElementType());
-            const unsigned count = type->getElementCount();
-            if (element.empty() || count < 2u || count > 4u) return {};
-            return element + std::to_string(count);
-        }
-        case Kind::Matrix: {
-            const std::string element = map_type(type->getElementType());
-            const unsigned rows = type->getRowCount();
-            const unsigned columns = type->getColumnCount();
-            if (element != "Float" || rows < 2u || rows > 4u || columns < 2u || columns > 4u) return {};
-            return "Float" + std::to_string(rows) + "x" + std::to_string(columns);
-        }
-        case Kind::Struct: {
-            const char *name = type->getName();
-            if (name == nullptr || name[0] == '\0') return {};
-            if (is_struct != nullptr) *is_struct = true;
-            // The shader's short name; emission qualifies it per context.
-            return sanitize_identifier(name);
-        }
-        default: return {};
-    }
-}
-
-// Raw value spelling of a DSL proxy type (Float3 -> float3). Reflected struct
-// fields use it so the generated C++ struct is a plain aggregate of value types.
-std::string map_value_type(slang::TypeReflection *type) {
-    // A struct field of struct type is not supported by the mirror yet.
-    if (type != nullptr && type->getKind() == slang::TypeReflection::Kind::Struct) return {};
-    std::string proxy = map_type(type);
-    if (proxy.empty() || proxy == "void") return {};
-    if (std::isupper(static_cast<unsigned char>(proxy.front()))) {
-        proxy.front() = static_cast<char>(std::tolower(static_cast<unsigned char>(proxy.front())));
-    }
-    return proxy;
-}
-
-// Mirrored structs live in a namespace of their library and keep the shader's
-// own name: the stage prints the short name, so it must stay `Material`.
-[[nodiscard]] std::string struct_namespace() { return g_struct_prefix + "_shader"; }
-
-[[nodiscard]] std::string struct_cpp_name(const std::string &name) {
-    return struct_namespace() + "::" + sanitize_identifier(name);
-}
-
-// Value type -> DSL proxy type (float3 -> Float3) for factory parameters.
-[[nodiscard]] std::string to_proxy_type(std::string value_type) {
-    if (!value_type.empty() && std::islower(static_cast<unsigned char>(value_type.front()))) {
-        value_type.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(value_type.front())));
-    }
-    return value_type;
-}
-
-bool has_reference_modifier(slang::VariableReflection *parameter) {    return parameter->findModifier(slang::Modifier::Out) != nullptr ||
-           parameter->findModifier(slang::Modifier::InOut) != nullptr;
-}
-
-// Reflects the module's global structs, functions and variables into metadata.
-void reflect_module(slang::IModule *module, const std::string &source_name,
-                    std::vector<StructInfo> &structs, std::vector<FunctionInfo> &functions,
-                    std::vector<VariableInfo> &variables) {
-    slang::DeclReflection *reflection = module->getModuleReflection();
-    if (reflection == nullptr) fail("Slang returned no module reflection for " + source_name);
-    using Kind = slang::DeclReflection::Kind;
-    for (unsigned index = 0u; index < reflection->getChildrenCount(); ++index) {
-        slang::DeclReflection *child = reflection->getChild(index);
-        if (child == nullptr) continue;
-
-        if (child->getKind() == Kind::Struct) {
-            slang::TypeReflection *type = child->getType();
-            if (type == nullptr) continue;
-
-            StructInfo info;
-            info.name = type->getName() != nullptr ? type->getName() : "";
-            bool supported = !info.name.empty();
-            for (unsigned field_index = 0u; supported && field_index < type->getFieldCount(); ++field_index) {
-                slang::VariableReflection *field = type->getFieldByIndex(field_index);
-                if (field == nullptr) {
-                    supported = false;
-                    break;
-                }
-                StructFieldInfo field_info;
-                field_info.type = map_value_type(field->getType());
-                field_info.proxy_type = to_proxy_type(field_info.type);
-                field_info.name = field->getName() != nullptr ? field->getName() : "";
-                if (field_info.type.empty() || field_info.name.empty()) {
-                    supported = false;
-                    break;
-                }
-                info.fields.push_back(std::move(field_info));
-            }
-            if (supported) {
-                structs.push_back(std::move(info));
-            } else {
-                std::cerr << "ocarina_shader_header: skipping struct " << info.name
-                          << " (unsupported field type)\n";
-            }
-            continue;
-        }
-
-        if (child->getKind() == Kind::Func) {
-            slang::FunctionReflection *function = child->asFunction();
-            if (function == nullptr) continue;
-            FunctionInfo info;
-            info.name = function->getName();
-            info.return_type = map_type(function->getReturnType(), &info.return_is_struct);
-            if (info.return_type.empty()) {
-                std::cerr << "ocarina_shader_header: skipping " << info.name << " (unsupported return type)\n";
-                continue;
-            }
-            bool supported = true;
-            for (unsigned parameter_index = 0u; parameter_index < function->getParameterCount(); ++parameter_index) {
-                slang::VariableReflection *parameter = function->getParameterByIndex(parameter_index);
-                if (parameter == nullptr || has_reference_modifier(parameter)) {
-                    supported = false;
-                    break;
-                }
-                ParameterInfo parameter_info;
-                parameter_info.type = map_type(parameter->getType(), &parameter_info.is_struct);
-                parameter_info.name = parameter->getName() != nullptr ? parameter->getName() : "arg";
-                if (parameter_info.type.empty()) {
-                    supported = false;
-                    break;
-                }
-                info.parameters.push_back(parameter_info);
-            }
-            if (!supported) {
-                std::cerr << "ocarina_shader_header: skipping " << info.name
-                          << " (unsupported parameter type or out/inout parameter)\n";
-                continue;
-            }
-            functions.push_back(std::move(info));
-            continue;
-        }
-
-        if (child->getKind() == Kind::Variable) {
-            slang::VariableReflection *variable = child->asVariable();
-            if (variable == nullptr) continue;
-            VariableInfo info;
-            info.name = variable->getName() != nullptr ? variable->getName() : "";
-            info.type = map_type(variable->getType());
-            if (info.name.empty() || info.type.empty()) {
-                std::cerr << "ocarina_shader_header: skipping variable " << info.name
-                          << " (unsupported type)\n";
-                continue;
-            }
-            variables.push_back(std::move(info));
-        }
-    }
-}
-
-// Keeps a generated parameter name safe: `impl` would shadow the nested
-// implementation struct the accessor body compiles against.
-std::string parameter_name(const std::string &name, size_t index) {
-    if (name.empty() || name == "impl") return "arg" + std::to_string(index);
+string identifier(string name) {
+    static const std::set<string_view> keywords{
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break",
+        "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept",
+        "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
+        "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast",
+        "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+        "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+        "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+        "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static", "static_assert",
+        "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "true", "try",
+        "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile",
+        "wchar_t", "while", "xor", "xor_eq"};
+    if (name.empty() || (name.front() >= '0' && name.front() <= '9') ||
+        !std::all_of(name.begin(), name.end(), identifier_char) || keywords.contains(name))
+        fail("invalid C++ identifier '" + name + "'");
     return name;
 }
 
-// Reflected declaration of a struct, used to convert a C++ value into the
-// shader's struct (and back) field by field.
-const StructInfo *find_struct(const std::vector<StructInfo> &structs, const std::string &name) {
-    for (const StructInfo &structure : structs) {
-        if (structure.name == name) return &structure;
+Options parse_options(int argc, char **argv) {
+    Options opt;
+    for (int i = 1; i < argc; ++i) {
+        const string arg = argv[i];
+        if (++i == argc) fail("missing value for " + arg);
+        const string value = argv[i];
+        if (arg == "--input") opt.input = value;
+        else if (arg == "--output") opt.header = value;
+        else if (arg == "--source") opt.source = value;
+        else if (arg == "--depfile") opt.depfile = value;
+        else if (arg == "--include-name") opt.include_name = value;
+        else if (arg == "--alias") opt.alias = identifier(value);
+        else fail("unknown option " + arg);
     }
-    return nullptr;
+    if (opt.input.empty() || opt.header.empty() || opt.source.empty() || opt.depfile.empty() || opt.include_name.empty())
+        fail("usage: ocarina_shader_header --input <shader> --output <header.hpp> --source <source.cpp> "
+             "--include-name <relative shader path> --depfile <file> [--alias <identifier>]");
+    opt.input = fs::absolute(opt.input).lexically_normal();
+    const string ext = opt.input.extension().string();
+    if (ext != ".slang" && ext != ".hlsl" && ext != ".hlsli" && ext != ".glsl")
+        fail("unsupported function library extension " + ext);
+    if (opt.alias.empty()) {
+        opt.alias = opt.input.stem().string() + '_' + ext.substr(1);
+        for (char &c : opt.alias) if (!identifier_char(c)) c = '_';
+        if (opt.alias.front() >= '0' && opt.alias.front() <= '9') opt.alias.insert(0, "_");
+    }
+    if (opt.alias == "oc_library") fail("reserved proxy name 'oc_library'");
+    // Stable across checkouts. Use the logical path, including directories, to
+    // isolate same-named files, and allow different aliases for the same path.
+    const auto logical = fs::path(opt.include_name).lexically_normal();
+    if (logical.is_absolute()) fail("--include-name must be relative");
+    uint64_t hash = 14695981039346656037ull;
+    for (unsigned char c : logical.generic_string() + ':' + opt.alias)
+        hash = (hash ^ c) * 1099511628211ull;
+    std::ostringstream id;
+    id << "oc_lib_" << std::hex << std::setw(16) << std::setfill('0') << hash;
+    opt.module = id.str();
+    return opt;
 }
 
-void write_header(const fs::path &output, const std::string &include_name, const std::string &display_path,
-                  const std::string &name_space, const std::string &symbol, const std::string &source_text,
-                  const std::vector<StructInfo> &structs, const std::vector<FunctionInfo> &functions,
-                  const std::vector<VariableInfo> &variables, const std::vector<uint32_t> &spirv) {
-    std::ostringstream header;
-    header << "// Generated by ocarina_shader_header from " << display_path << ".\n"
-           << "// Do not edit: rebuild the target to regenerate it.\n"
-           << "#pragma once\n\n"
-           << "#include \"dsl/api/external.h\"\n\n"
-           << "namespace " << name_space << " {\n\n";
-
-    // Mirrored shader structs first, in a namespace of their own: the DSL keeps
-    // the shader's short name (Material) while the C++ type stays unique.
-    if (!structs.empty()) {
-        header << "namespace " << struct_namespace() << " {\n\n";
-        for (const StructInfo &structure : structs) {
-            header << "// struct " << structure.name << "\n"
-                   << "struct " << sanitize_identifier(structure.name) << " {\n";
-            for (const StructFieldInfo &field : structure.fields) {
-                // Inside namespace ocarina, so the value type needs no qualification.
-                header << "    " << field.type << " " << field.name << ";\n";
-            }
-            header << "};\n\n";
-        }
-        header << "}// namespace " << struct_namespace() << "\n\n";
-        header << "}// namespace " << name_space << "\n\n";
-        // Register each struct before anything uses Var<Struct>: the macro
-        // specializes the proxy, and the definition comes from the library.
-        for (const StructInfo &structure : structs) {
-            header << "OC_BUILTIN_STRUCT(" << name_space << "::" << struct_namespace() << ", "
-                   << sanitize_identifier(structure.name);
-            for (const StructFieldInfo &field : structure.fields) {
-                header << ", " << field.name;
-            }
-            header << ") {};\n\n";
-        }
-        header << "namespace " << name_space << " {\n\n";
-    }
-
-    header << "struct " << symbol << " {\n"
-           << "    // Generated implementation detail: the embedded source and the\n"
-           << "    // library handle the accessors below compile against.\n"
-           << "    struct impl {\n"
-           << "        static const ::ocarina::string &source() noexcept {\n"
-           << "            static const ::ocarina::string value = R\"OCARINA_SHADER("
-           << source_text << ")OCARINA_SHADER\";\n"
-           << "            return value;\n"
-           << "        }\n"
-           << "        static const ::ocarina::ExternalShader &library() noexcept {\n"
-           << "            static const ::ocarina::ExternalShader value{\""
-           << escape_string(include_name) << "\", source()};\n"
-           << "            return value;\n"
-           << "        }\n";
-    if (!spirv.empty()) {
-        header << "\n        // SPIR-V compiled from this file's entry points at build time.\n"
-               << "        inline static const ::ocarina::vector<uint32_t> spirv = {";
-        for (size_t index = 0u; index < spirv.size(); ++index) {
-            if (index != 0u) header << ", ";
-            header << spirv[index] << "u";
-        }
-        header << "};\n";
-    }
-    header << "    };\n";
-
-    // Shader structs as C++ values: the fields are DSL types, so a value can be
-    // filled with constants or with kernel expressions and passed straight to
-    // the library functions below.
-    if (!structs.empty()) header << '\n';
-    for (const StructInfo &structure : structs) {
-        header << "    // struct " << structure.name << " (declared by the shader)\n"
-               << "    struct " << sanitize_identifier(structure.name) << " {\n";
-        for (const StructFieldInfo &field : structure.fields) {
-            header << "        ::ocarina::" << field.proxy_type << " " << field.name << ";\n";
-        }
-        header << "    };\n\n";
-    }
-
-    // Every reflected symbol is a static member: access is by class name, the
-    // types are concrete, and no signature template is instantiated at a call
-    // site, which is what the legacy generated headers did.
-    if (!functions.empty()) header << '\n';
-    for (const FunctionInfo &function : functions) {
-        const bool is_void = function.return_type == "void";
-        const std::string return_type =
-            is_void ? "void"
-                    : (function.return_is_struct ? function.return_type
-                                                 : "::ocarina::" + function.return_type);
-        header << "    // " << function.return_type << " " << function.name << "(";
-        for (size_t index = 0u; index < function.parameters.size(); ++index) {
-            if (index != 0u) header << ", ";
-            header << function.parameters[index].type << " " << function.parameters[index].name;
-        }
-        header << ")\n"
-               << "    static " << return_type << " " << function.name << "(";
-        for (size_t index = 0u; index < function.parameters.size(); ++index) {
-            if (index != 0u) header << ", ";
-            const ParameterInfo &parameter = function.parameters[index];
-            header << "const "
-                   << (parameter.is_struct ? sanitize_identifier(parameter.type)
-                                           : "::ocarina::" + parameter.type)
-                   << " &" << parameter_name(parameter.name, index);
-        }
-        header << ") noexcept {\n";
-
-        const auto emit_argument = [&](size_t index) {
-            const ParameterInfo &parameter = function.parameters[index];
-            const std::string name = parameter_name(parameter.name, index);
-            if (!parameter.is_struct) {
-                header << name;
-                return;
-            }
-            // Pass the C++ value as the shader struct: one field per member.
-            const StructInfo *structure = find_struct(structs, parameter.type);
-            header << "impl::library().construct<" << struct_namespace() << "::"
-                   << sanitize_identifier(parameter.type) << ">(\"" << parameter.type << "\"";
-            if (structure != nullptr) {
-                for (const StructFieldInfo &field : structure->fields) {
-                    header << ", " << name << "." << field.name;
-                }
-            }
-            header << ")";
-        };
-
-        if (function.return_is_struct) {
-            // Call, then turn the shader value back into the C++ struct.
-            header << "        auto value = impl::library().call<::ocarina::Var<"
-                   << struct_namespace() << "::" << sanitize_identifier(function.return_type) << ">>(\""
-                   << function.name << "\"";
-            for (size_t index = 0u; index < function.parameters.size(); ++index) {
-                header << ", ";
-                emit_argument(index);
-            }
-            header << ");\n"
-                   << "        return " << sanitize_identifier(function.return_type) << "{";
-            const StructInfo *structure = find_struct(structs, function.return_type);
-            if (structure != nullptr) {
-                for (size_t index = 0u; index < structure->fields.size(); ++index) {
-                    if (index != 0u) header << ", ";
-                    header << "value." << structure->fields[index].name;
-                }
-            }
-            header << "};\n";
-        } else {
-            header << "        " << (is_void ? "" : "return ") << "impl::library()."
-                   << (is_void ? "call_statement" : "call<" + return_type + ">")
-                   << "(\"" << function.name << "\"";
-            for (size_t index = 0u; index < function.parameters.size(); ++index) {
-                header << ", ";
-                emit_argument(index);
-            }
-            header << ");\n";
-        }
-        header << "    }\n\n";
-    }
-
-    // A variable is materialised inside a kernel, so it is a static accessor;
-    // calling it yields the DSL value directly, with no get() suffix.
-    if (!variables.empty()) header << '\n';
-    for (const VariableInfo &variable : variables) {
-        header << "    // " << variable.type << " " << variable.name << "\n"
-               << "    inline static const ::ocarina::" << variable.type << " " << variable.name
-               << "{impl::library().variable_of<::ocarina::" << variable.type << ">(\""
-               << variable.name << "\")};\n\n";
-    }
-
-    header << "};\n\n"
-           << "}// namespace " << name_space << "\n";
-
-    const fs::path directory = output.parent_path();
-    if (!directory.empty()) fs::create_directories(directory);
-    std::ofstream file{output, std::ios::binary};
-    if (!file) fail("cannot write " + output.string());
-    file << header.str();
-    if (!file) fail("cannot write " + output.string());
+string read_source(const fs::path &path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) fail("cannot read " + path.string());
+    return {std::istreambuf_iterator<char>(file), {}};
 }
 
-}// namespace
+void write_file(const fs::path &path, string_view contents) {
+    if (path.has_parent_path()) fs::create_directories(path.parent_path());
+    std::ofstream file(path, std::ios::binary);
+    file << contents;
+    file.close();
+    if (!file) fail("cannot write " + path.string());
+}
 
-int main(int argc, char **argv) {
-    fs::path input;
-    fs::path output;
-    std::string include_name;
-    std::string name_space = "ocarina::shader_library";
+void diagnose(slang::IBlob *blob) {
+    if (blob && blob->getBufferSize())
+        std::cerr.write(static_cast<const char *>(blob->getBufferPointer()), blob->getBufferSize());
+}
 
-    for (int index = 1; index < argc; ++index) {
-        const std::string argument = argv[index];
-        const auto next = [&]() -> std::string {
-            if (index + 1 >= argc) fail("missing value for " + argument);
-            return argv[++index];
-        };
-        if (argument == "--input") {
-            input = next();
-        } else if (argument == "--output") {
-            output = next();
-        } else if (argument == "--include-name") {
-            include_name = next();
-        } else if (argument == "--namespace") {
-            name_space = next();
-        } else {
-            fail("unknown argument: " + argument);
-        }
-    }
-    if (input.empty() || output.empty()) {
-        fail("usage: ocarina_shader_header --input <shader> --output <header.hpp> [--namespace <ns>]");
-    }
-    if (!fs::exists(input)) fail("shader not found: " + input.string());
-
-    const std::string extension = input.extension().string();
-    if (extension != ".slang" && extension != ".hlsl" && extension != ".glsl" && extension != ".hlsli") {
-        fail("unsupported shader extension: " + input.string());
-    }
-
-    // Slang compiles the library with the front-end matching the extension.
-    SlangGlobalSessionDesc global_desc;
-    global_desc.enableGLSL = true;
-    slang::IGlobalSession *global_session = nullptr;
-    if (SLANG_FAILED(slang::createGlobalSession(&global_desc, &global_session)) || global_session == nullptr) {
-        fail("cannot create the Slang global session");
-    }
-
+ComPtr<slang::ISession> create_session(slang::IGlobalSession &global) {
     slang::TargetDesc target{};
     target.format = SLANG_SPIRV;
-    target.profile = global_session->findProfile("spirv_1_5");
+    target.profile = global.findProfile("spirv_1_5");
+    target.floatingPointMode = SLANG_FLOATING_POINT_MODE_PRECISE;
+    slang::SessionDesc desc{};
+    desc.targets = &target;
+    desc.targetCount = 1;
+    desc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_ROW_MAJOR;
+    desc.allowGLSLSyntax = true;
+    ComPtr<slang::ISession> session;
+    if (SLANG_FAILED(global.createSession(desc, session.writeRef()))) fail("cannot create Slang session");
+    return session;
+}
 
-    const std::string search_path = fs::absolute(input).parent_path().generic_string();
-    const char *search_paths[] = {search_path.c_str()};
-
-    slang::SessionDesc session_desc{};
-    session_desc.targets = &target;
-    session_desc.targetCount = 1;
-    session_desc.searchPaths = search_paths;
-    session_desc.searchPathCount = 1;
-    session_desc.allowGLSLSyntax = true;
-    session_desc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_ROW_MAJOR;
-
-    slang::ISession *session = nullptr;
-    if (SLANG_FAILED(global_session->createSession(session_desc, &session)) || session == nullptr) {
-        fail("cannot create the Slang session");
+// One fresh session per pass. Native import dependencies would require shipping
+// more modules to the runtime. Textual #includes become part of the serialized IR.
+slang::IModule *load_library(slang::ISession &session, const string &name, const fs::path &path,
+                            const string &source) {
+    ComPtr<slang::IBlob> diagnostics;
+    auto *module = session.loadModuleFromSourceString(name.c_str(), path.generic_string().c_str(),
+                                                      source.c_str(), diagnostics.writeRef());
+    diagnose(diagnostics);
+    if (!module) fail("Slang failed to compile " + path.string());
+    if (module->getDefinedEntryPointCount()) fail("shader stage entry points are not allowed in function libraries");
+    for (SlangInt i = 0; i < session.getLoadedModuleCount(); ++i) {
+        auto *dependency = session.getLoadedModule(i);
+        if (dependency != module)
+            fail("cannot embed Slang import '" + string(dependency->getName()) + "'; use #include for library dependencies");
     }
+    auto *layout = module->getLayout(0, diagnostics.writeRef());
+    diagnose(diagnostics);
+    if (!layout) fail("cannot reflect function library layout");
+    if (layout->getParameterCount()) fail("global shader parameters and resources are not allowed in function libraries");
+    return module;
+}
 
-    const std::string source = read_file(input);
-    const std::string absolute_path = fs::absolute(input).generic_string();
-    const std::string symbol = library_name(input);
-    g_struct_prefix = symbol;
+struct Type {
+    string slang, proxy, value;
+    bool structure = false;
+};
 
-    Slang::ComPtr<slang::IBlob> diagnostics;
-    Slang::ComPtr<slang::IModule> module;
-    module.attach(session->loadModuleFromSourceString(symbol.c_str(), absolute_path.c_str(),
-                                                      source.c_str(), diagnostics.writeRef()));
-    if (diagnostics && diagnostics->getBufferSize() != 0u) {
-        std::cerr << static_cast<const char *>(diagnostics->getBufferPointer()) << '\n';
-    }
-    if (!module) fail("Slang could not compile " + input.string());
+struct Field {
+    Type type;
+    string name;
+};
 
-    std::vector<StructInfo> structs;
-    std::vector<FunctionInfo> functions;
-    std::vector<VariableInfo> variables;
-    reflect_module(module.get(), input.string(), structs, functions, variables);
+struct Function {
+    string name;
+    Type result;
+    std::vector<Type> arguments;
+    bool constant = false;
+};
 
-    // SPIR-V is only produced for files that declare entry points; a pure
-    // library file is included as source by the stages that use it.
-    std::vector<uint32_t> spirv;
-    if (module->getDefinedEntryPointCount() > 0) {
-        Slang::ComPtr<slang::IBlob> target_diagnostics;
-        Slang::ComPtr<slang::IBlob> target_code;
-        const SlangResult result = module->getTargetCode(0, target_code.writeRef(), target_diagnostics.writeRef());
-        if (target_diagnostics && target_diagnostics->getBufferSize() != 0u) {
-            std::cerr << static_cast<const char *>(target_diagnostics->getBufferPointer()) << '\n';
+struct Library {
+    std::map<string, std::vector<Field>> structs;
+    std::vector<Function> functions;
+};
+
+Type reflect_type(slang::TypeReflection *type, const string &where, bool allow_struct = true) {
+    using Kind = slang::TypeReflection::Kind;
+    if (type) switch (type->getKind()) {
+        case Kind::Scalar:
+            switch (type->getScalarType()) {
+                case SLANG_SCALAR_TYPE_VOID: return {"void", "void", "void"};
+                case SLANG_SCALAR_TYPE_BOOL: return {"bool", "Bool", "bool"};
+                case SLANG_SCALAR_TYPE_FLOAT16: return {"float16_t", "Half", "half"};
+                case SLANG_SCALAR_TYPE_FLOAT32: return {"float", "Float", "float"};
+                case SLANG_SCALAR_TYPE_INT32: return {"int", "Int", "int"};
+                case SLANG_SCALAR_TYPE_UINT32: return {"uint", "Uint", "uint"};
+                default: break;
+            }
+            break;
+        case Kind::Vector: {
+            const auto n = type->getElementCount();
+            if (n < 2 || n > 4) break;
+            const auto element = reflect_type(type->getElementType(), where, false);
+            const auto dim = std::to_string(n);
+            return {"vector<" + element.slang + "," + dim + ">", element.proxy + dim, element.value + dim};
         }
-        if (SLANG_SUCCEEDED(result) && target_code) {
-            const auto *words = static_cast<const uint32_t *>(target_code->getBufferPointer());
-            spirv.assign(words, words + target_code->getBufferSize() / sizeof(uint32_t));
+        case Kind::Matrix: {
+            const auto rows = type->getRowCount(), columns = type->getColumnCount();
+            if (rows < 2 || rows > 4 || columns < 2 || columns > 4 ||
+                type->getElementType()->getScalarType() != slang::TypeReflection::Float32) break;
+            // Ocarina emits each column as a Slang row.
+            const auto r = std::to_string(rows), c = std::to_string(columns);
+            return {"float" + r + "x" + c, "Float" + c + "x" + r, "float" + c + "x" + r};
+        }
+        case Kind::Struct:
+            if (!allow_struct) fail(where + ": nested structures are not supported");
+            if (type->getName()) {
+                auto name = identifier(type->getName());
+                return {name, name, name, true};
+            }
+            break;
+        default: break;
+    }
+    fail(where + ": unsupported type (expected scalar, vector, float matrix or flat struct)");
+}
+
+Library reflect(slang::IModule &module, const string &alias) {
+    using Kind = slang::DeclReflection::Kind;
+    auto *root = module.getModuleReflection();
+    if (!root) fail("missing Slang module reflection");
+    Library lib;
+    std::set<std::vector<string>> signatures;
+    for (auto *decl : root->getChildren()) {
+        if (decl->getKind() == Kind::Unsupported) continue;
+        if (!decl->getName()) fail("anonymous declarations cannot be exported");
+        const auto name = identifier(decl->getName());
+        if (name == alias || name == "oc_library") fail("reserved proxy name '" + name + "'; choose another --alias or symbol");
+        if (decl->findModifier(slang::Modifier::Extern)) fail(name + ": extern declarations are not supported");
+        if (decl->getKind() == Kind::Struct) {
+            auto &fields = lib.structs[name];
+            // TypeReflection omits static fields and methods. Inspect all
+            // declarations, ignoring the initializer synthesized by Slang.
+            for (auto *child : decl->getChildren()) {
+                if (child->getKind() == Kind::Func && child->getName() && string_view(child->getName()) == "$init")
+                    continue;
+                if (child->getKind() != Kind::Variable || child->asVariable()->findModifier(slang::Modifier::Static))
+                    fail(name + ": only non-static data fields are supported in library structures");
+                auto *field = child->asVariable();
+                const auto member = identifier(field->getName());
+                fields.push_back({reflect_type(field->getType(), name + "." + member, false), member});
+            }
+            if (fields.empty()) fail(name + ": empty structures cannot be exported");
+        } else if (decl->getKind() == Kind::Variable) {
+            auto *variable = decl->asVariable();
+            if (!variable->findModifier(slang::Modifier::Static) || !variable->findModifier(slang::Modifier::Const))
+                fail(name + ": only static const globals are supported");
+            lib.functions.push_back({name, reflect_type(variable->getType(), name), {}, true});
+        } else if (decl->getKind() == Kind::Func) {
+            if (name == "main") fail("main is not allowed in a function library");
+            auto *fn = decl->asFunction();
+            Function function{name, reflect_type(fn->getReturnType(), name + " return"), {}};
+            std::vector<string> signature{name};
+            for (unsigned i = 0; i < fn->getParameterCount(); ++i) {
+                auto *param = fn->getParameterByIndex(i);
+                const auto where = name + " parameter " + std::to_string(i + 1);
+                if (param->findModifier(slang::Modifier::Out) || param->findModifier(slang::Modifier::InOut))
+                    fail(where + ": out/inout arguments are not supported");
+                function.arguments.push_back(reflect_type(param->getType(), where));
+                signature.push_back(function.arguments.back().slang);
+            }
+            // A forward declaration and its definition share one proxy.
+            if (signatures.insert(std::move(signature)).second) lib.functions.push_back(std::move(function));
         } else {
-            std::cerr << "ocarina_shader_header: no SPIR-V produced for " << input.string() << '\n';
+            fail(name + ": only top-level functions, static constants and flat structures are supported");
         }
     }
+    if (lib.functions.empty()) fail("the library exposes no functions or constants");
+    return lib;
+}
 
-    if (include_name.empty()) include_name = input.generic_string();
-    // Distinct namespace so the compiler can tell embedded libraries apart from
-    // ordinary files when it resolves the include.
-    include_name = "ocarina_embedded/" + include_name;
-    write_header(output, include_name, input.generic_string(), name_space, symbol, source, structs,
-                 functions, variables, spirv);
-    std::cout << "ocarina_shader_header: " << input.string() << " -> " << output.string() << " ("
-              << structs.size() << " structs, " << functions.size() << " functions, "
-              << variables.size() << " variables, "
-              << spirv.size() * 4u << " SPIR-V bytes)\n";
-    // The tool exits right away; Slang's teardown order across the global
-    // session, the session and the reflected module is not worth risking here.
-    return EXIT_SUCCESS;
+template<typename Sequence, typename Emit>
+void list(std::ostream &out, const Sequence &items, Emit emit) {
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) out << ", ";
+        emit(items[i], i);
+    }
+}
+
+// Keep the original source private. Export only uniquely named value types and
+// forwarding functions, so modules can be imported into the same kernel.
+string wrapper(const Options &opt, const Library &lib) {
+    std::ostringstream out;
+    const string prefix = opt.module + "_";
+    const string impl = prefix + "implementation";
+    const auto type_name = [&](const Type &type) { return type.structure ? prefix + type.slang : type.slang; };
+    out << "module " << opt.module << ";\nnamespace " << impl << " {\n#include \""
+        << opt.input.filename().generic_string() << "\"\n}\n";
+    for (const auto &[name, fields] : lib.structs) {
+        out << "public struct " << prefix << name << " {\n";
+        for (const auto &field : fields) out << "    public " << field.type.slang << ' ' << field.name << ";\n";
+        out << "}\n";
+    }
+    for (const auto &fn : lib.functions) {
+        // Slang checks the full call graph against the baseline profile. A
+        // helper cannot silently add e.g. subgroup arithmetic to an EDSL kernel.
+        out << "[require(spirv_1_5)]\npublic " << type_name(fn.result) << ' ' << prefix << fn.name << '(';
+        list(out, fn.arguments, [&](const Type &arg, size_t i) { out << type_name(arg) << " a" << i; });
+        out << ") {\n    ";
+        if (fn.result.structure) out << "let result = ";
+        else if (fn.result.slang != "void") out << "return ";
+        out << impl << "::" << fn.name;
+        if (!fn.constant) {
+            out << '(';
+            list(out, fn.arguments, [&](const Type &arg, size_t i) {
+                if (!arg.structure) {
+                    out << "a" << i;
+                    return;
+                }
+                out << impl << "::" << arg.slang << '(';
+                list(out, lib.structs.at(arg.slang), [&](const Field &field, size_t) { out << "a" << i << '.' << field.name; });
+                out << ')';
+            });
+            out << ')';
+        }
+        out << ";\n";
+        if (fn.result.structure) {
+            out << "    return " << type_name(fn.result) << '(';
+            list(out, lib.structs.at(fn.result.slang), [&](const Field &field, size_t) { out << "result." << field.name; });
+            out << ");\n";
+        }
+        out << "}\n";
+    }
+    return out.str();
+}
+
+string generate_header(const Options &opt, const Library &lib) {
+    std::ostringstream out;
+    const string prefix = opt.module + "_";
+    const string ns = "ocarina::shader_library::" + opt.alias + "_shader";
+    out << "// Generated by ocarina_shader_header.\n#pragma once\n\n"
+        << "#include \"dsl/api/external.h\"\n";
+    // OC_BUILTIN_STRUCT uses the unqualified C++ type name in emitted Slang.
+    if (!lib.structs.empty()) {
+        out << "#include \"dsl/types/struct.h\"\n\nnamespace " << ns << " {\n";
+        for (const auto &[name, fields] : lib.structs) {
+            out << "struct " << prefix << name << " {\n";
+            for (const auto &field : fields) out << "    " << field.type.value << ' ' << field.name << ";\n";
+            out << "};\n";
+        }
+        out << "}\n";
+        for (const auto &[name, fields] : lib.structs) {
+            out << "OC_BUILTIN_STRUCT(" << ns << ", " << prefix << name;
+            for (const auto &field : fields) out << ", " << field.name;
+            out << ") {};\n";
+        }
+    }
+    out << "\nnamespace ocarina::shader_library {\nstruct " << opt.alias << " {\n"
+        << "private:\n    static const ::std::shared_ptr<const ::ocarina::ShaderLibrary> &oc_library();\npublic:\n";
+    for (const auto &[name, fields] : lib.structs) {
+        out << "    struct " << name << " {\n";
+        for (const auto &field : fields) out << "        ::ocarina::" << field.type.proxy << ' ' << field.name << ";\n";
+        out << "    };\n";
+    }
+    const auto type_name = [&](const Type &type) {
+        if (type.structure) return "::ocarina::Var<::" + ns + "::" + prefix + type.value + ">";
+        return type.value == "void" ? type.value : "::ocarina::" + type.proxy;
+    };
+    for (const auto &fn : lib.functions) {
+        out << "    static auto " << fn.name << '(';
+        list(out, fn.arguments, [&](const Type &arg, size_t i) {
+            out << "const " << (arg.structure ? arg.proxy : type_name(arg)) << " &a" << i;
+        });
+        out << ") {\n        " << (fn.result.structure ? "auto result = " : "return ")
+            << "::ocarina::detail::external_call<" << type_name(fn.result) << ">(oc_library(), \""
+            << prefix << fn.name << '"';
+        for (size_t i = 0; i < fn.arguments.size(); ++i) {
+            const auto &arg = fn.arguments[i];
+            if (!arg.structure) {
+                out << ", a" << i;
+                continue;
+            }
+            out << ", ::ocarina::detail::external_call<" << type_name(arg) << ">(oc_library(), \""
+                << prefix << arg.value << '"';
+            for (const auto &field : lib.structs.at(arg.value)) out << ", a" << i << '.' << field.name;
+            out << ')';
+        }
+        out << ");\n";
+        if (fn.result.structure) {
+            out << "        return " << fn.result.proxy << '{';
+            list(out, lib.structs.at(fn.result.value), [&](const Field &field, size_t) { out << "result." << field.name; });
+            out << "};\n";
+        }
+        out << "    }\n";
+    }
+    out << "};\n} // namespace ocarina::shader_library\n";
+    return out.str();
+}
+
+string generate_cpp(const Options &opt, const char *build_tag, slang::IBlob &ir) {
+    std::ostringstream out;
+    out << "// Generated by ocarina_shader_header.\n#include \""
+        << opt.header.lexically_relative(opt.source.parent_path()).generic_string() << "\"\n\n"
+        << "namespace ocarina::shader_library {\n"
+        << "const ::std::shared_ptr<const ::ocarina::ShaderLibrary> &" << opt.alias << "::oc_library() {\n"
+        << "    static constexpr unsigned char ir[] = {";
+    const auto *bytes = static_cast<const unsigned char *>(ir.getBufferPointer());
+    for (size_t i = 0; i < ir.getBufferSize(); ++i) {
+        if (i % 24 == 0) out << "\n        ";
+        out << unsigned(bytes[i]) << ',';
+    }
+    out << "\n    };\n    static const auto library = ::std::make_shared<const ::ocarina::ShaderLibrary>("
+        << std::quoted(opt.module) << ", " << std::quoted(build_tag) << ", ir, sizeof(ir));\n"
+        << "    return library;\n}\n} // namespace ocarina::shader_library\n";
+    return out.str();
+}
+
+string escape_depfile(const fs::path &path) {
+    string result;
+    for (char c : path.generic_string()) {
+        if (c == ' ' || c == '#' || c == '\t') result += '\\';
+        if (c == '$') result += '$';
+        result += c;
+    }
+    return result;
+}
+
+string depfile(const Options &opt, slang::IModule &root) {
+    std::set<fs::path> paths{opt.input};
+    for (SlangInt32 i = 0; i < root.getDependencyFileCount(); ++i)
+        paths.insert(fs::absolute(root.getDependencyFilePath(i)).lexically_normal());
+    string result = escape_depfile(opt.header) + ':';
+    for (const auto &path : paths) result += ' ' + escape_depfile(path);
+    return result + '\n';
+}
+
+} // namespace
+
+int main(int argc, char **argv) try {
+    const auto opt = parse_options(argc, argv);
+    SlangGlobalSessionDesc desc{};
+    desc.enableGLSL = true;
+    ComPtr<slang::IGlobalSession> global;
+    if (SLANG_FAILED(slang::createGlobalSession(&desc, global.writeRef()))) fail("cannot initialize Slang");
+    auto discovery = create_session(*global.get());
+    auto *root = load_library(*discovery.get(), opt.module + "_root", opt.input, read_source(opt.input));
+    const auto lib = reflect(*root, opt.alias);
+
+    auto packaging = create_session(*global.get());
+    const auto path = opt.input.parent_path() / (opt.module + ".slang");
+    auto *module = load_library(*packaging.get(), opt.module, path, wrapper(opt, lib));
+    ComPtr<slang::IBlob> ir;
+    if (SLANG_FAILED(module->serialize(ir.writeRef())) || !ir || !ir->getBufferSize())
+        fail("cannot serialize Slang module " + opt.module);
+    write_file(opt.source, generate_cpp(opt, global->getBuildTagString(), *ir.get()));
+    write_file(opt.header, generate_header(opt, lib));
+    write_file(opt.depfile, depfile(opt, *root));
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << "ocarina_shader_header: " << e.what() << '\n';
+    return 1;
 }

@@ -89,11 +89,24 @@ if(HORIZON_BUILD_OCARINA)
     install(DIRECTORY "${HORIZON_SLANG_ROOT}/include/"
         DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
     install(DIRECTORY "${HORIZON_SLANG_ROOT}/lib/"
-        DESTINATION "${HORIZON_PACKAGE_SLANG_DIR}/lib")
+        DESTINATION "${HORIZON_PACKAGE_SLANG_DIR}/lib" USE_SOURCE_PERMISSIONS)
     if(WIN32)
         install(FILES ${HORIZON_SLANG_RUNTIME_FILES}
             DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
+    else()
+        # The installed generator must find the bundled SDK after relocation.
+        file(RELATIVE_PATH _slang_from_bin "${CMAKE_INSTALL_FULL_BINDIR}"
+            "${CMAKE_INSTALL_FULL_LIBDIR}/horizon/slang/lib")
+        if(APPLE)
+            set_property(TARGET ocarina_shader_header PROPERTY INSTALL_RPATH "@loader_path/${_slang_from_bin}")
+        else()
+            set_property(TARGET ocarina_shader_header PROPERTY INSTALL_RPATH "$ORIGIN/${_slang_from_bin}")
+        endif()
     endif()
+    install(TARGETS ocarina_shader_header EXPORT HorizonTargets
+        RUNTIME DESTINATION "${HORIZON_PACKAGE_BIN_DIR}")
+    install(FILES "${CMAKE_CURRENT_LIST_DIR}/OcarinaShaderLibrary.cmake"
+        DESTINATION "${HORIZON_PACKAGE_CMAKE_DIR}")
 
     foreach(_target IN ITEMS ocarina ocarina-core ocarina-math ocarina-ast
             ocarina-dsl ocarina-generator)
@@ -165,6 +178,7 @@ install(EXPORT HorizonTargets
 set(_horizon_package_artifacts Horizon horizon-logging ${_horizon_vendor_libraries})
 if(HORIZON_BUILD_OCARINA)
     list(APPEND _horizon_package_artifacts
+        ocarina_shader_header
         ocarina
         ocarina-core
         ocarina-math

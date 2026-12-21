@@ -83,6 +83,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/HorizonTargets.cmake")
 # Ocarina libraries (when the package was built with it)
 # ------------------------------------------------------------------------------
 if(@HORIZON_PACKAGE_HAS_OCARINA@)
+    include("${CMAKE_CURRENT_LIST_DIR}/OcarinaShaderLibrary.cmake")
+
     function(_horizon_import_ocarina_shared target_name file_name)
         if(TARGET ${target_name})
             return()

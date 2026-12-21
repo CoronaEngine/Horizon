@@ -11,6 +11,7 @@ struct EmittedSlangSource {
     string source;
     string function_name;
     bool requires_half_rte;
+    ShaderLibraries libraries;
 };
 
 struct EmittedSlangPipeline {
@@ -34,6 +35,7 @@ struct EmittedSlangPrunedStage {
     vector<EmittedSlangPrunedBranch> branches;
     string function_name;
     bool requires_half_rte{false};
+    ShaderLibraries libraries;
 };
 
 struct EmittedSlangPrunedPipeline {
@@ -84,7 +86,7 @@ private:
     void _flush_pruned_helpers() noexcept;
     void _emit_pruned_if(const IfStmt *stmt) noexcept;
     [[nodiscard]] string _pruned_externs(const vector<size_t> &refs) const noexcept;
-    [[nodiscard]] EmittedSlangPrunedStage _pruned_result(const Function &function,
+    [[nodiscard]] EmittedSlangPrunedStage _pruned_result(const Function &function, ShaderLibraries libraries,
                                                          uint64_t stage_hash) noexcept;
     const vector<Variable> *raster_pipeline_uniforms_{nullptr};
     // Captured textures/buffers of both stages, appended to the same block.
