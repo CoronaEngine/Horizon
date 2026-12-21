@@ -89,7 +89,7 @@ ImageBinding image_binding(const HardwareImage &image, PixelStorage requested, b
 ImageArgument::ImageArgument(const HardwareImage &image, PixelStorage storage, bool volume)
     : binding_(image_binding(image, storage, volume)) {
     // Both descriptor tables can use slot zero. An absent view uses all ones.
-    const TextureDesc record{UINT64_MAX, UINT64_MAX, binding_.format};
+    const TextureDesc record{.pixel_storage = binding_.format};
     block_ = resource_block(record, [binding = binding_](Parameters &params, Target target,
                                                          uint32_t offset, Usage usage) {
         const bool writes = is_write(usage);
@@ -103,7 +103,14 @@ ImageArgument::ImageArgument(const HardwareImage &image, PixelStorage storage, b
         if (has_usage(usage, Usage::SAMPLED) || !surface) {
             if (!binding.sampled)
                 throw std::invalid_argument("Texture access requires a sampled image");
-            params.bindings.push_back({*binding.sampled, target, offset});
+            params.bindings.push_back({*binding.sampled, target, offset, 0u, true});
+            using Sampler = HardwareImage::Sampler;
+            if (has_usage(usage, Usage::POINT_CLAMP))
+                params.bindings.push_back({*binding.sampled, target, offset + uint32_t(offsetof(TextureDesc, point_clamp)),
+                                           0u, true, 0u, Sampler::PointClamp});
+            if (has_usage(usage, Usage::LINEAR_CLAMP))
+                params.bindings.push_back({*binding.sampled, target, offset + uint32_t(offsetof(TextureDesc, linear_clamp)),
+                                           0u, true, 0u, Sampler::LinearClamp});
         }
         if (surface) {
             auto descriptor = writes ? binding.storage.storeReadWriteDescriptor()

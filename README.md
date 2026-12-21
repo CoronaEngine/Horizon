@@ -28,6 +28,8 @@ gpu.commit().wait();
 - **计数与绑定表**　`CountedBuffer` 使用载荷末尾的 4 字节对齐计数器，首次追加前由应用清零。已满时 `push_back` 返回 `UINT32_MAX`。绑定表删槽会压紧索引。再次编码前须恢复捕获时的槽位数量或重新构建 Kernel。
 - **设备能力**　`ComputePipeline<>::capabilities()` 返回设备本地堆总字节数 `deviceLocalMemoryBytes` 和各表实际容量 `bindlessCapacity`。用 `RuntimeShaderLayout` 的集合编号索引容量，2D 和 3D 纹理共用采样表。用 `HardwareImage::supportsFormat(format, usage, linearFiltering)` 查询二维格式支持。
 - **图像**　默认使用最近点采样和重复寻址。需要线性过滤和镜像重复时，请在 `CreateInfo` 中设置 `linearFiltering` 和 `mirroredRepeat`。用 `HardwareImage::Usage` 指定访问用途，通过 `viewInfo()` 和 `transferByteSize()` 查询当前视图。`sample()` 要求图像支持采样。
+- **二维纹理采样**　`texture.sample(uv, TextureSampler::PointClamp)` 和 `texture.sample(uv, TextureSampler::LinearClamp)` 使用归一化坐标，分别在第 0 级做最近点和双线性采样，返回 `float4`。可在同一内核中混用，两者均将越界坐标限制到图像边缘。`texture.sample(4u, uv)` 继续使用图像的默认采样器。
+- **二维纹理 Gather**　`texture.gather<2>(uv)` 取双线性覆盖的四个纹素的蓝色通道，按左下、右下、右上、左上返回，越界时取边缘值。通道编号为 0 到 3，默认为 0。对浮点或归一化纹理使用默认返回类型 `float4`，对无符号整数纹理使用 `texture.gather<0, uint4>(uv)` 保留整数精度。
 - **纹素读写**　`read<T>(pixel)` 和 `write(pixel, value)` 使用图像范围内的整数坐标，也可写成 `read<T>(x, y)`、`write(x, y, value)`，三维纹理增加 `z` 坐标。每次访问一个纹素，写入会覆盖整个纹素，未提供的通道填零。只读时优先使用采样视图直接加载，只有存储视图时可直接读取。同一参数既读又写时使用存储视图。按字节寻址请使用 `ByteBuffer`。
 - **只读纹理输入**　当计算内核的输入纹理都能采样时，可设置 `ShaderCompileOptions::sampled_texture_inputs`，省去每次读取时选择视图的分支。此时只读纹理必须有采样视图，绑定时会检查。内核中存在同时读写的纹理时，整个内核自动沿用通用读取路径。
 - **传输与同步**　将 `buffer.fill(byte, offset, size)`、`copyTo` 和着色器命令排入同一个 `HardwareExecutor`。缓冲区填充和复制省略长度时处理剩余字节，显式长度为零时不执行。不同格式的非压缩颜色图像仅在单像素字节数相同时支持按位复制。需要在 CPU 读取结果时，先提交并等待完成，再调用映射缓冲区的 `copyToData`。主机任务和异常由应用调度，跨执行器依赖使用 `wait(&producer)`。

@@ -1485,6 +1485,13 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
             current_scratch() << "oc_tex2d_sample_float<" << N << ">";
             break;
         }
+        case CallOp::TEX2D_SAMPLE_CLAMP:
+            current_scratch() << "oc_tex2d_sample_clamp<" << std::get<uint>(expr->template_arg(0)) << ">";
+            break;
+        case CallOp::TEX2D_GATHER:
+            current_scratch() << "oc_tex2d_gather_" << expr->type()->name()
+                              << "<" << std::get<uint>(expr->template_arg(0)) << ">";
+            break;
         case CallOp::TEX2D_READ: {
             current_scratch() << "oc_tex2d_read_" << expr->type()->name();
             break;

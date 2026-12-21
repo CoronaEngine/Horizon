@@ -386,7 +386,7 @@ float3 oc_offset_ray_origin(float3 p, float3 n) {
 // ── Buffer helpers ────────────────────────────────────────────────────────────
 
 bool oc_is_null_buffer<T>(OCBuffer<T> buf)  { return buf.handle == 0; }
-// Parameters::capture leaves missing views at UINT64_MAX. Both tables can use slot zero.
+// Missing indices have all bits set. Both tables can use slot zero.
 bool oc_is_null_texture(OCTextureDesc desc) { return desc.tex_index == ~uint64_t(0); }
 bool oc_has_surface(OCTextureDesc desc) { return desc.surf_index != ~uint64_t(0); }
 
@@ -843,6 +843,36 @@ OCTextureDesc oc_sampled_slot(uint packed) {
     uint64_t index = packed == ~0u ? ~uint64_t(0) : uint64_t(packed & OC_DESCRIPTOR_MASK);
     OCTextureDesc desc = {index, ~uint64_t(0), packed >> OC_DESCRIPTOR_BITS, 0u};
     return desc;
+}
+
+uint oc_point_clamp(OCTextureDesc desc) { return uint(desc.tex_index >> 32); }
+
+float4 oc_tex2d_sample_clamp<uint Linear>(OCTextureDesc desc, float2 uv) {
+    uint index = Linear != 0 ? desc.linear_clamp : oc_point_clamp(desc);
+    if (index == ~0u) return float4(0);
+    float4 value = g_bindless_tex2d[NonUniformResourceIndex(index)].SampleLevel(uv, 0);
+    return oc_sample_components(value, desc.pixel_storage);
+}
+
+float4 oc_tex2d_gather_float4<uint C>(OCTextureDesc desc, float2 uv) {
+    if (oc_point_clamp(desc) == ~0u) return float4(0);
+    uint i = NonUniformResourceIndex(oc_point_clamp(desc));
+    if (C == 0) return g_bindless_tex2d[i].GatherRed(uv);
+    if (C == 1) return g_bindless_tex2d[i].GatherGreen(uv);
+    if (C == 2) return g_bindless_tex2d[i].GatherBlue(uv);
+    // A missing alpha channel must agree with read() and sample().
+    if (oc_sample_components(float4(1), desc.pixel_storage).w == 0.f) return float4(0);
+    return g_bindless_tex2d[i].GatherAlpha(uv);
+}
+
+uint4 oc_tex2d_gather_uint4<uint C>(OCTextureDesc desc, float2 uv) {
+    if (oc_point_clamp(desc) == ~0u) return uint4(0);
+    uint i = NonUniformResourceIndex(oc_point_clamp(desc));
+    if (C == 0) return g_bindless_uint_tex2d[i].GatherRed(uv);
+    if (C == 1) return g_bindless_uint_tex2d[i].GatherGreen(uv);
+    if (C == 2) return g_bindless_uint_tex2d[i].GatherBlue(uv);
+    if (desc.pixel_storage != 5u) return uint4(0); // Only UINT4 has alpha.
+    return g_bindless_uint_tex2d[i].GatherAlpha(uv);
 }
 
 float[N] oc_tex2d_sample_float<uint N>(OCTextureDesc desc, float u, float v) {

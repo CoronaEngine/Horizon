@@ -6,10 +6,10 @@ struct OCBuffer<T> {
     uint64_t size;
 };
 struct OCTextureDesc {
-    uint64_t tex_index;
+    uint64_t tex_index; // Low word: default sampled view. High word: point clamp.
     uint64_t surf_index;
     uint pixel_storage;
-    uint padding;
+    uint linear_clamp;
 };
 struct OCBindlessArrayDesc {
     uint64_t buffer_slot;

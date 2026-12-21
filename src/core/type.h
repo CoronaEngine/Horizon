@@ -648,10 +648,12 @@ struct BindlessArrayDesc {
 };
 
 struct TextureDesc {
-    handle_ty texture{};
-    handle_ty surface{};
+    // The shader reads the two sampled indices as one 64-bit word.
+    uint32_t texture{UINT32_MAX};
+    uint32_t point_clamp{UINT32_MAX};
+    handle_ty surface{UINT64_MAX};
     PixelStorage pixel_storage{};
-    uint32_t padding{};
+    uint32_t linear_clamp{UINT32_MAX};
 };
 
 template<typename T = std::byte>

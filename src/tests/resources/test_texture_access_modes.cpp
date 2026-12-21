@@ -140,6 +140,62 @@ int test_texture_param(HardwareExecutor &gpu) {
     return failures;
 }
 
+int test_sampler_selection(HardwareExecutor &gpu) {
+    // The same image must support default repeat, point clamp and linear clamp in one kernel.
+    const float4 texels[]{make_float4(1.f, 0.f, 11.f, 1.f), make_float4(2.f, 0.f, 12.f, 1.f),
+                          make_float4(3.f, 0.f, 13.f, 1.f), make_float4(4.f, 0.f, 14.f, 1.f)};
+    const uint ids[]{0x80000001u, 2u, 3u, 0xffffffffu};
+    HardwareImage image(2, 2, HardwareImage::Format::RGBA32_FLOAT);
+    HardwareImage labels(2, 2, HardwareImage::Format::R32_UINT);
+    HardwareBuffer colors(9, sizeof(float4), storage_buffer), integers(2, sizeof(uint4), storage_buffer);
+    Buffer<float4> dst{colors};
+    Buffer<uint4> raw{integers};
+    Kernel kernel = [&](Texture2DVar color, Texture2DVar id) {
+        auto center = make_float2(.5f);
+        auto edge = make_float2(1.25f, .25f);
+        dst.write(0u, color.sample(4u, edge).as_vec4());
+        dst.write(1u, color.sample(edge, TextureSampler::PointClamp));
+        dst.write(2u, color.sample(center, TextureSampler::LinearClamp));
+        dst.write(3u, color.gather<0>(center));
+        dst.write(4u, color.gather<2>(center));
+        dst.write(5u, color.gather<0>(edge));
+        dst.write(6u, color.gather<1>(center));
+        dst.write(7u, color.gather<3>(center));
+        dst.write(8u, color.sample(edge, TextureSampler::LinearClamp));
+        raw.write(0u, id.gather<0, uint4>(center));
+        raw.write(1u, id.gather<3, uint4>(center));
+    };
+    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "texture_sampler_selection");
+    const ComputePipeline<> pipeline{shader.variant().compute};
+    gpu << image.copyFrom(texels) << labels.copyFrom(ids);
+    const auto args = shader.encode(1u, image, labels);
+    for (const auto &part : args.parts)
+        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                 args.arguments, args.address_offset, args.pointers);
+    gpu.commit().wait();
+    float4 values[9]{};
+    uint4 gathered[2]{};
+    if (!colors.copyToData(values) || !integers.copyToData(gathered))
+        throw std::runtime_error("Sampler readback failed");
+    const float4 expected[]{texels[0], texels[1], make_float4(2.5f, 0.f, 12.5f, 1.f),
+                            make_float4(3.f, 4.f, 2.f, 1.f), make_float4(13.f, 14.f, 12.f, 11.f),
+                            make_float4(4.f, 4.f, 2.f, 2.f), make_float4(0.f), make_float4(1.f), texels[1]};
+    int failures = 0;
+    for (uint i = 0; i < std::size(expected); ++i)
+        if (!equal_float4(values[i], expected[i])) {
+            log_pixel_mismatch("sampler_selection", i, 0, values[i], expected[i]);
+            ++failures;
+        }
+    const auto &red = gathered[0];
+    const auto &alpha = gathered[1];
+    if (red.x != ids[2] || red.y != ids[3] || red.z != ids[1] || red.w != ids[0] ||
+        alpha.x || alpha.y || alpha.z || alpha.w) {
+        std::cerr << "Incorrect unsigned gather order or precision\n";
+        ++failures;
+    }
+    return failures;
+}
+
 int test_host_image_sampler(HardwareExecutor &gpu) {
     std::cout << "=== test_host_image_sampler ===" << std::endl;
     const float2 pixels[]{make_float2(0.25f, 0.5f), make_float2(0.75f, 1.f)};
@@ -567,6 +623,7 @@ int main() {
 
     int total_failures = 0;
     total_failures += test_texture_param(gpu);
+    total_failures += test_sampler_selection(gpu);
     total_failures += test_host_image_sampler(gpu);
     total_failures += test_sampled_only_views(gpu);
     total_failures += test_texture_capture(gpu);

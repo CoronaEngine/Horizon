@@ -20,6 +20,8 @@ namespace ocarina {
 template<typename T>
 struct Eval;
 
+enum class TextureSampler { PointClamp, LinearClamp };
+
 namespace detail {
 template<typename Lhs, typename Rhs>
 requires(!is_param_struct_v<expr_value_t<Lhs>> && !is_param_struct_v<expr_value_t<Rhs>>)
@@ -272,6 +274,29 @@ template<typename T, size_t Dim>
 struct EnableTextureSample {
     static_assert(Dim == 2 || Dim == 3, "The dimension of texture must be 2 or 3!");
     static constexpr CallOp call_op = Dim == 2 ? CallOp::TEX2D_SAMPLE : CallOp::TEX3D_SAMPLE;
+
+    // Select filtering per operation without changing the image's default sampler.
+    template<typename UV>
+    requires(Dim == 2 && is_general_float_vector2_v<remove_device_t<UV>>)
+    OC_NODISCARD auto sample(const UV &uv, TextureSampler sampler) const noexcept {
+        const auto *texture = static_cast<const T *>(this)->expression();
+        const bool linear = sampler == TextureSampler::LinearClamp;
+        texture->mark(linear ? Usage::LINEAR_CLAMP : Usage::POINT_CLAMP);
+        return eval<float4>(Function::current()->call_builtin(
+            Type::of<float4>(), CallOp::TEX2D_SAMPLE_CLAMP, {texture, OC_EXPR(decay_swizzle(uv))}, {uint(linear)}));
+    }
+
+    // Gather a single component at mip zero in BL, BR, TR, TL order, clamping at the edges.
+    template<uint Component = 0, typename Output = float4, typename UV>
+    requires(Dim == 2 && Component < 4 && is_general_float_vector2_v<remove_device_t<UV>> &&
+             (std::is_same_v<Output, float4> || std::is_same_v<Output, uint4>))
+    OC_NODISCARD auto gather(const UV &uv) const noexcept {
+        const auto *texture = static_cast<const T *>(this)->expression();
+        texture->mark(Usage::POINT_CLAMP);
+        return eval<Output>(Function::current()->call_builtin(
+            Type::of<Output>(), CallOp::TEX2D_GATHER, {texture, OC_EXPR(decay_swizzle(uv))}, {Component}));
+    }
+
     template<typename U, typename V>
     requires(is_all_floating_point_expr_v<U, V>)
     OC_NODISCARD DynamicArray<float> sample(uint channel_num, const U &u, const V &v)
