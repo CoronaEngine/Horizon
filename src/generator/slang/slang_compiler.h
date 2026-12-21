@@ -64,8 +64,7 @@ private:
     mutable std::array<slang::ISession *, 4> sessions_{};
 
     slang::ISession *session_for(ShaderExecutionMode mode) const noexcept;
-    slang::ISession *create_session(ShaderExecutionMode mode, const Function *first = nullptr,
-                                    const Function *second = nullptr) const noexcept;
+    slang::ISession *create_session(ShaderExecutionMode mode) const noexcept;
     [[nodiscard]] std::shared_ptr<SlangPrunedStage> compile_pruned_impl(
         const Function &vertex, const Function &fragment, bool raster, bool vertex_stage,
         uint3 workgroup_size, const ShaderCompilationContext &context) const noexcept;

@@ -4,22 +4,19 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <ranges>
-#include <source_location>
-#include <span>
-#include <string>
-#include <utility>
 #include <memory>
 #include <optional>
+#include <ranges>
+#include <span>
+#include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
-#include "Codegen/ComputePipelineObject.h"
-#include "Codegen/CustomLibrary.h"
-#include "Codegen/RasterPipelineObject.h"
-#include "Codegen/VariateProxy.h"
-#include "Compiler/ShaderCodeCompiler.h"
 #include <ktm/ktm.h>
+
+struct HardwareBuffer;
+struct HardwareImage;
 
 // Descriptor layout shared by runtime SPIR-V compute, raster and ray shaders.
 // Sets [0, tableCount) are arrays at tableBinding. The optional parameter set
@@ -72,7 +69,6 @@ public:
         friend struct HardwareDisplayer;
         template<class> friend struct ComputePipeline;
         template<class, class> friend struct RasterPipeline;
-        template<class...> friend struct MeshPipeline;
         template<class...> friend struct RayTracePipeline;
 
         struct Impl;
@@ -80,7 +76,7 @@ public:
         std::shared_ptr<Impl> impl_;
     };
 
-    // Assign to a shader field to retain the resource and its intended use.
+    // Retains a bound resource and its intended use.
     class Descriptor
     {
     public:
@@ -122,7 +118,6 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-
 
 struct HardwareExecutor::Descriptor::BufferPatch
 {
@@ -312,12 +307,9 @@ private:
 template<class CS = void>
 struct ComputePipeline
 {
-    static_assert(std::same_as<CS, void>, "Include the generated compute shader header for this stage");
+    static_assert(std::same_as<CS, void>, "Use ComputePipeline<> with a runtime shader");
 
 private:
-    friend struct EmbeddedShader::BoundField<ComputePipeline>;
-    using Descriptor = HardwareExecutor::Descriptor;
-
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
@@ -325,15 +317,9 @@ public:
     // Creates an empty handle for later assignment. Assign a pipeline before dispatching.
     ComputePipeline();
 
-    ComputePipeline(EmbeddedShader::ComputeEntry shader, ktm::uvec3 numthreads = ktm::uvec3(1),
-                    EmbeddedShader::CompilerOption options = {},
-                    const std::source_location& location = std::source_location::current());
-
     ~ComputePipeline();
     ComputePipeline(ComputePipeline&&) noexcept;
     ComputePipeline& operator=(ComputePipeline&&) noexcept;
-
-    [[nodiscard]] HardwareExecutor::Command operator()(uint16_t x, uint16_t y = 1, uint16_t z = 1);
 
     // Runtime-compiled SPIR-V uses Horizon's three descriptor tables and optional set-3 UBO.
     struct RuntimeShader {
@@ -362,6 +348,7 @@ public:
         uint32_t maxRayDispatchInvocationCount{};
         ktm::uvec3 maxRayDimensions{};
         bool accelerationStructureCompaction{};
+        bool drawIndirectFirstInstance{}; // Otherwise all indirect packets must use firstInstance == 0.
         uint64_t deviceLocalMemoryBytes{}; // Sum of device-local heaps, including shared memory on UMA.
         std::array<uint32_t, RuntimeShaderLayout::tableCount> bindlessCapacity{}; // Indexed by the set constants.
 
@@ -403,12 +390,9 @@ template<class VS = void, class FS = void>
 struct RasterPipeline
 {
     static_assert(std::same_as<VS, void> && std::same_as<FS, void>,
-                  "Register this VS/FS pair in RASTER_PAIRS and include both stage headers or the generated pipeline header");
+                  "Use RasterPipeline<> with runtime shaders");
 
 private:
-    friend struct EmbeddedShader::BoundField<RasterPipeline>;
-    using Descriptor = HardwareExecutor::Descriptor;
-
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
@@ -436,14 +420,6 @@ public:
         uint32_t width{}, height{};
     };
 
-    // The first four words are the indirect draw arguments. The vertex shader reads the remaining words.
-    struct IndirectPacket {
-        uint32_t vertexCount{}, instanceCount{}, firstVertex{}, firstInstance{};
-        uint32_t geometryIndex{}, firstIndex{};
-        int32_t baseVertex{};
-        uint32_t parameterWord{};
-    };
-
     // Runtime stages use ordinary vertex inputs, one color output and optional depth.
     enum class VertexFormat { Float, Float2, Float3, Float4, UInt, UInt2, UInt3, UInt4 };
     struct VertexAttribute {
@@ -467,6 +443,7 @@ public:
         float clearDepth{1.f};
         uint32_t firstIndex{};
         int32_t vertexOffset{};
+        std::optional<ScissorRect> scissor;
     };
     [[nodiscard]] HardwareExecutor::Command drawIndexed(
         const DrawInfo& info, std::span<const std::byte> push = {},
@@ -474,77 +451,48 @@ public:
         std::span<const std::byte> arguments = {}, uint32_t argumentAddressOffset = UINT32_MAX,
         std::span<const ComputePipeline<>::ArgumentPointer> pointers = {}) const;
 
+    // Native command layouts. Commands can be uploaded or written by a compute dispatch.
+    struct IndirectPacket {
+        uint32_t vertexCount{}, instanceCount{1}, firstVertex{}, firstInstance{};
+    };
+    struct IndexedIndirectPacket {
+        uint32_t indexCount{}, instanceCount{1}, firstIndex{};
+        int32_t vertexOffset{};
+        uint32_t firstInstance{};
+    };
+    struct IndirectDrawInfo {
+        DrawInfo draw; // Counts and offsets come from the packets.
+        HardwareBuffer commands; // Usage::RasterIndirect
+        uint32_t count{};
+        uint64_t offset{}; // Byte offset of the first packet.
+        uint32_t stride{}; // Bytes between packets, zero for tightly packed records.
+    };
+    [[nodiscard]] HardwareExecutor::Command drawIndirect(
+        const IndirectDrawInfo& info, std::span<const std::byte> push = {},
+        std::span<const ComputePipeline<>::Binding> bindings = {}, std::span<const std::byte> uniform = {},
+        std::span<const std::byte> arguments = {}, uint32_t argumentAddressOffset = UINT32_MAX,
+        std::span<const ComputePipeline<>::ArgumentPointer> pointers = {}) const;
+
+    [[nodiscard]] HardwareExecutor::Command drawIndexedIndirect(
+        const IndirectDrawInfo& info, std::span<const std::byte> push = {},
+        std::span<const ComputePipeline<>::Binding> bindings = {}, std::span<const std::byte> uniform = {},
+        std::span<const std::byte> arguments = {}, uint32_t argumentAddressOffset = UINT32_MAX,
+        std::span<const ComputePipeline<>::ArgumentPointer> pointers = {}) const;
+
     // Creates an empty handle for later assignment. Assign a pipeline before drawing.
     RasterPipeline();
-
-    RasterPipeline(EmbeddedShader::VertexEntry vertex, EmbeddedShader::FragmentEntry fragment,
-                   State state = {}, EmbeddedShader::CompilerOption options = {}, uint32_t views = 1,
-                   std::source_location location = std::source_location::current());
-
-    template<class V, class F> requires EmbeddedShader::RasterStagePairMismatch<V, F>
-    RasterPipeline(V&&, F&&, State = {}, EmbeddedShader::CompilerOption = {}, uint32_t = 1,
-                   std::source_location = {}) = delete;
 
     ~RasterPipeline();
     RasterPipeline(RasterPipeline&&) noexcept;
     RasterPipeline& operator=(RasterPipeline&&) noexcept;
-
-    // Capture the current bindings for an indirect draw of the first count packets.
-    // Supplying a depth attachment enables depth testing with the pipeline's compare and write settings.
-    // An explicit pass starts a new drawIndex sequence and applies its attachment load/clear operations,
-    // even with zero draws. Adjacent draws on the same attachments and extent otherwise continue the pass.
-    [[nodiscard]] HardwareExecutor::Command operator()(
-        const HardwareBuffer& vertices, const HardwareBuffer& indices, const HardwareBuffer& packets, uint32_t count,
-        const HardwareBuffer& parameters = {}, const HardwareImage& depth = {},
-        std::optional<ScissorRect> scissor = {}, std::optional<Pass> pass = {},
-        std::optional<ktm::uvec2> extent = {});
 };
 
 extern template struct RasterPipeline<void, void>;
 
 template<class... Stages>
-struct MeshPipeline
-{
-    static_assert(sizeof...(Stages) == 0,
-                  "Register the mesh shader combination and include each generated stage header");
-
-    struct State {
-        bool depthWrite{true};
-        RasterPipeline<>::Compare compare{RasterPipeline<>::Compare::Less};
-        RasterPipeline<>::Blend blend{RasterPipeline<>::Blend::Alpha};
-    };
-
-    // One entry launches task workgroups when a task stage is present, otherwise mesh workgroups.
-    struct IndirectPacket {
-        uint32_t groupCountX{}, groupCountY{}, groupCountZ{};
-    };
-
-    ~MeshPipeline();
-    MeshPipeline(MeshPipeline&&) noexcept;
-    MeshPipeline& operator=(MeshPipeline&&) noexcept;
-
-    [[nodiscard]] HardwareExecutor::Command operator()(
-        const HardwareBuffer& groups, uint32_t drawCount, const HardwareImage& depth = {},
-        std::optional<RasterPipeline<>::ScissorRect> scissor = {}, std::optional<RasterPipeline<>::Pass> pass = {},
-        std::optional<ktm::uvec2> extent = {});
-
-private:
-    template<class...> friend struct MeshPipeline;
-    friend struct EmbeddedShader::BoundField<MeshPipeline>;
-    using Descriptor = HardwareExecutor::Descriptor;
-
-    MeshPipeline(const EmbeddedShader::ShaderCodeModule* task, const EmbeddedShader::ShaderCodeModule& mesh,
-                 const EmbeddedShader::ShaderCodeModule& fragment, State state, uint32_t views);
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
-
-extern template struct MeshPipeline<>;
-
-template<class... Stages>
 struct RayTracePipeline
 {
-    static_assert(sizeof...(Stages) == 0, "Register the raygen/miss/closest-hit combination and include each stage header");
+    static_assert(sizeof...(Stages) == 0, "Use RayTracePipeline<> with runtime shaders");
 
     struct Instance;
 
@@ -604,22 +552,8 @@ struct RayTracePipeline
     RayTracePipeline(RayTracePipeline&&) noexcept;
     RayTracePipeline& operator=(RayTracePipeline&&) noexcept;
 
-    [[nodiscard]] HardwareExecutor::Command operator()(uint32_t width, uint32_t height = 1, uint32_t depth = 1);
-
 private:
-    template<class...> friend struct RayTracePipeline;
     friend class HardwareExecutor::Command;
-    friend struct EmbeddedShader::BoundField<RayTracePipeline>;
-    using Descriptor = HardwareExecutor::Descriptor;
-    class SceneField {
-    public:
-        explicit SceneField(RayTracePipeline& pipeline) : pipeline_(pipeline) {}
-        void operator=(const AccelerationStructure& scene);
-    private:
-        RayTracePipeline& pipeline_;
-    };
-    RayTracePipeline(const EmbeddedShader::ShaderCodeModule& raygen, const EmbeddedShader::ShaderCodeModule& miss,
-                     const EmbeddedShader::ShaderCodeModule& closestHit);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

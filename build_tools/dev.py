@@ -30,6 +30,7 @@ from build_tools.workflow import (
 
 
 DEFAULT_TARGET = "HorizonExamples"
+TRACE_TEST_TARGETS = {"ocarina-trace-mode-tests", "test-trace-modes"}
 FEATURE_CMAKE_OPTIONS = {
     "&:with_ocarina=True": "-DHORIZON_BUILD_OCARINA=ON",
     "&:with_ocarina_tests=True": "-DHORIZON_BUILD_OCARINA_TESTS=ON",
@@ -38,19 +39,17 @@ FEATURE_CMAKE_OPTIONS = {
 
 
 def target_family_for_target(target: str) -> str:
-    if target in {"Horizon", "Helicon", "horizon-test-legacy"}:
+    if target in {"Horizon", "HorizonPackageArtifacts", "horizon-test-hardware"}:
         return "engine"
-    if target == "ShaderCompileScripts":
-        return "tools"
     if target in {
         "HorizonExamples", "OcarinaRasterizationExample", "OcarinaRasterReadbackBenchmark", "OcarinaRasterScene"
     }:
         return "examples"
-    if target.startswith("test-"):
+    if target == "ocarina-tests" or target in TRACE_TEST_TARGETS or target.startswith("test-"):
         return "ocarina-tests"
     if target.startswith("horizon-hotfix"):
         return "core"
-    if target == "copy_slang_headers" or target.startswith("ocarina"):
+    if target.startswith("ocarina"):
         return "ocarina"
     return "core"
 
@@ -61,7 +60,7 @@ def target_family_for_targets(targets: list[str]) -> str:
 
     families = {target_family_for_target(target) for target in targets}
     if "examples" in families:
-        families.difference_update({"engine", "tools", "ocarina"})
+        families.difference_update({"engine", "ocarina"})
     if families & {"examples", "engine"} and "core" in families:
         core_targets = (target for target in targets if target_family_for_target(target) == "core")
         if all(target == "horizon-tests" or target.startswith("horizon-test-") for target in core_targets):
@@ -75,8 +74,11 @@ def target_family_for_targets(targets: list[str]) -> str:
     return families.pop()
 
 
-def feature_cmake_options(extra_options: list[str] | None = None) -> list[str]:
-    return [FEATURE_CMAKE_OPTIONS[option] for option in dict.fromkeys(extra_options or [])]
+def feature_cmake_options(extra_options: list[str] | None = None, targets: list[str] | None = None) -> list[str]:
+    options = [FEATURE_CMAKE_OPTIONS[option] for option in dict.fromkeys(extra_options or [])]
+    if TRACE_TEST_TARGETS.intersection(targets or []):
+        options.append("-DHORIZON_BUILD_TRACE_MODE_TESTS=ON")
+    return options
 
 
 def install(
@@ -86,9 +88,10 @@ def install(
     extra_options: list[str] | None = None,
     update: bool = False,
 ) -> None:
-    del extra_options, update
+    del update
     ensure_submodules(REPO_ROOT)
-    ensure_binary_dependencies(REPO_ROOT)
+    if target_family in {"examples", "ocarina", "ocarina-tests"} or "&:with_ocarina=True" in (extra_options or []):
+        ensure_binary_dependencies(REPO_ROOT)
     write_build_environment(REPO_ROOT, configuration, target_family)
 
 
@@ -96,6 +99,7 @@ def execute(args: argparse.Namespace) -> None:
     targets = args.targets or [DEFAULT_TARGET]
     configuration = args.configuration
     target_family = args.target_family or target_family_for_targets(targets)
+    cmake_options = feature_cmake_options(args.extra_options, targets)
     if args.command != "clean":
         ensure_git()
     if args.command in {"install", "_bootstrap", "configure", "build", "build-fast", "rebuild", "update"}:
@@ -109,21 +113,21 @@ def execute(args: argparse.Namespace) -> None:
         install(configuration, target_family, extra_options=args.extra_options)
     elif args.command == "configure":
         install(configuration, target_family, extra_options=args.extra_options)
-        cmake_configure(REPO_ROOT, configuration, target_family, feature_cmake_options(args.extra_options))
+        cmake_configure(REPO_ROOT, configuration, target_family, cmake_options)
     elif args.command == "build":
         install(configuration, target_family, extra_options=args.extra_options)
-        cmake_configure(REPO_ROOT, configuration, target_family, feature_cmake_options(args.extra_options))
+        cmake_configure(REPO_ROOT, configuration, target_family, cmake_options)
         cmake_build(REPO_ROOT, configuration, targets, target_family)
     elif args.command == "build-fast":
         cmake_build(REPO_ROOT, configuration, targets, target_family)
     elif args.command == "rebuild":
         safe_remove(REPO_ROOT, build_dir(REPO_ROOT, configuration, target_family))
         install(configuration, target_family, extra_options=args.extra_options)
-        cmake_configure(REPO_ROOT, configuration, target_family, feature_cmake_options(args.extra_options))
+        cmake_configure(REPO_ROOT, configuration, target_family, cmake_options)
         cmake_build(REPO_ROOT, configuration, targets, target_family)
     elif args.command == "update":
         install(configuration, target_family, extra_options=args.extra_options, update=True)
-        cmake_configure(REPO_ROOT, configuration, target_family, feature_cmake_options(args.extra_options))
+        cmake_configure(REPO_ROOT, configuration, target_family, cmake_options)
     elif args.command == "clean":
         clean_repo(REPO_ROOT)
     else:

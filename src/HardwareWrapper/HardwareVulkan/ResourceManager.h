@@ -35,10 +35,8 @@ struct ResourceManager
         VkDescriptorPool descriptorPool{VK_NULL_HANDLE};
         VkDescriptorSetLayout descriptorSetLayout{VK_NULL_HANDLE};
         VkDescriptorSet descriptorSet{VK_NULL_HANDLE};
-        enum class Slot : uint8_t { Free, Automatic, Fixed, Retired };
         uint32_t capacity{0};
         uint32_t nextIndex{0};
-        std::vector<Slot> slots;
         std::vector<uint32_t> freeIndices;
         std::vector<uint32_t> retiredIndices;
     };
@@ -79,9 +77,7 @@ struct ResourceManager
     // Descriptor operations
     [[nodiscard]] int32_t storeDescriptor(ImageHardwareWrap &image);
     [[nodiscard]] int32_t storeDescriptor(BufferHardwareWrap &buffer);
-    [[nodiscard]] bool storeDescriptorAt(ImageHardwareWrap &image, uint32_t descriptorIndex, bool sampled = false);
     int32_t storeSampledDescriptor(ImageHardwareWrap& image);
-    [[nodiscard]] bool storeDescriptorAt(BufferHardwareWrap &buffer, uint32_t descriptorIndex);
 
     // Copy operations
     ResourceManager &copyBuffer(VkCommandBuffer &commandBuffer, BufferHardwareWrap &srcBuffer, BufferHardwareWrap &dstBuffer);
@@ -127,8 +123,10 @@ struct ResourceManager
     void captureQueueTimelines(std::vector<VkSemaphore> &semaphores,
                                std::vector<uint64_t> &values, bool skipCompleted = false);
     void reclaimRetiredResources(bool force = false);
+    // Called with the descriptor lock held and a newly allocated index.
+    [[nodiscard]] bool storeDescriptorAt(ImageHardwareWrap &image, uint32_t descriptorIndex, bool sampled = false);
+    [[nodiscard]] bool storeDescriptorAt(BufferHardwareWrap &buffer, uint32_t descriptorIndex);
     uint32_t allocateDescriptorIndex(uint32_t binding);
-    void reserveDescriptorIndex(uint32_t binding, uint32_t index, int32_t automaticIndex);
     void retireDescriptorIndex(uint32_t binding, int32_t &index);
     void reclaimDescriptorIndices();
     struct DescriptorWait

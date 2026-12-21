@@ -74,12 +74,10 @@ struct ReadOnlyParameterLeaves {
                 if (call->function() && parameters.size() != call->arguments().size()) complete = false;
                 uint index = 0;
                 for (const Expression *arg : call->arguments()) {
-                    // __ref must retain an l-value even if its callee happens
-                    // to read only. Unknown named calls have no AST signature.
-                    if (!call->function_name().empty() ||
-                        (index < parameters.size() &&
-                         (parameters[index].tag() == Variable::Tag::REFERENCE ||
-                          is_write(parameters[index].usage())))) reject(arg);
+                    // __ref must retain an l-value even if the callee only reads it.
+                    if (index < parameters.size() &&
+                        (parameters[index].tag() == Variable::Tag::REFERENCE ||
+                         is_write(parameters[index].usage()))) reject(arg);
                     const auto op = call->call_op();
                     if ((op == CallOp::COORDINATE_SYSTEM && index >= 1u) ||
                         (op == CallOp::MAKE_NORMAL_TANGENT && index >= 2u) ||

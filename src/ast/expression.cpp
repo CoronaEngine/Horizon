@@ -120,7 +120,6 @@ const CallExpr::Template &CallExpr::template_arg(ocarina::uint index) const noex
 uint64_t CallExpr::compute_hash() const noexcept {
     uint64_t ret = function_ ? function_->hash() : Hash64::default_seed;
     ret = hash64(call_op_, ret);
-    ret = hash64(function_name_, ret);
     for (auto _template_arg : template_args_) {
         ret = ocarina::visit(
             [&](auto &&arg) {

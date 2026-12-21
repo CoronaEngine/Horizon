@@ -91,46 +91,6 @@
       }
     },
     {
-      "name": "tools-debug",
-      "displayName": "Tools - Debug",
-      "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/tools/debug",
-      "cacheVariables": {
-        "HORIZON_DEV_CONFIGURATION": "Debug",
-        "HORIZON_DEV_TARGET_FAMILY": "tools"
-      }
-    },
-    {
-      "name": "tools-relwithdebinfo",
-      "displayName": "Tools - RelWithDebInfo",
-      "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/tools/relwithdebinfo",
-      "cacheVariables": {
-        "HORIZON_DEV_CONFIGURATION": "RelWithDebInfo",
-        "HORIZON_DEV_TARGET_FAMILY": "tools"
-      }
-    },
-    {
-      "name": "tools-release",
-      "displayName": "Tools - Release",
-      "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/tools/release",
-      "cacheVariables": {
-        "HORIZON_DEV_CONFIGURATION": "Release",
-        "HORIZON_DEV_TARGET_FAMILY": "tools"
-      }
-    },
-    {
-      "name": "tools-minsizerel",
-      "displayName": "Tools - MinSizeRel",
-      "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/tools/minsizerel",
-      "cacheVariables": {
-        "HORIZON_DEV_CONFIGURATION": "MinSizeRel",
-        "HORIZON_DEV_TARGET_FAMILY": "tools"
-      }
-    },
-    {
       "name": "examples-debug",
       "displayName": "Examples - Debug",
       "generator": "Ninja Multi-Config",
@@ -305,26 +265,6 @@
     {
       "name": "engine-minsizerel",
       "configurePreset": "engine-minsizerel",
-      "configuration": "MinSizeRel"
-    },
-    {
-      "name": "tools-debug",
-      "configurePreset": "tools-debug",
-      "configuration": "Debug"
-    },
-    {
-      "name": "tools-relwithdebinfo",
-      "configurePreset": "tools-relwithdebinfo",
-      "configuration": "RelWithDebInfo"
-    },
-    {
-      "name": "tools-release",
-      "configurePreset": "tools-release",
-      "configuration": "Release"
-    },
-    {
-      "name": "tools-minsizerel",
-      "configurePreset": "tools-minsizerel",
       "configuration": "MinSizeRel"
     },
     {

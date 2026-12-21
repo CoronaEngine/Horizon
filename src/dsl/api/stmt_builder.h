@@ -523,11 +523,9 @@ public:
     }
 };
 
-// `$if`: records the then branch on the first pass and the else branch on the
-// second, exactly like Helicon's `$IF`: the enclosing `for` runs twice, the
-// condition reports true on the then pass and false on the else pass, so the
-// `else` statement written after the macro becomes the second pass. A missing
-// `$else` simply records nothing on the second pass.
+// The enclosing loop runs twice. The condition is true on the first pass
+// to record the then branch and false on the second to record the else branch.
+// A missing `$else` simply records nothing on the second pass.
 class IfContext {
 private:
     Function *function_{};
@@ -870,10 +868,6 @@ void for_range(Begin &&begin, End &&end, Step &&step, Body &&body) noexcept {
                   std::forward<End>(end),
                   std::forward<Step>(step)) /
         std::forward<Body>(body);
-}
-
-inline void include(string_view fn) noexcept {
-    Function::current()->add_header(fn);
 }
 
 template<typename... Args>

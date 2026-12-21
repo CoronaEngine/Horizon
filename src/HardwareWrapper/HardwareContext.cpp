@@ -160,7 +160,6 @@ void HardwareContext::prepareFeaturesChain()
             // VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,  // 移除: 部分 AMD 核显不支持
             VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
             VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
-            VK_KHR_MULTIVIEW_EXTENSION_NAME,
             //VK_AMD_GPU_SHADER_HALF_FLOAT_EXTENSION_NAME,
             VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
             VK_EXT_SHADER_SUBGROUP_BALLOT_EXTENSION_NAME,
@@ -193,11 +192,10 @@ void HardwareContext::prepareFeaturesChain()
 
         VkPhysicalDeviceVulkan11Features features11{};
         features11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-        features11.multiview = VK_TRUE;
         features11.storageBuffer16BitAccess = VK_TRUE;
         features11.uniformAndStorageBuffer16BitAccess = VK_TRUE;
         features11.storagePushConstant16 = VK_TRUE;
-        // Slang's SV_VertexID lowering uses the DrawParameters capability.
+        // Allow runtime vertex stages to access Vulkan draw parameters when supported.
         features11.shaderDrawParameters = VK_TRUE;
 
         VkPhysicalDeviceVulkan12Features features12{};

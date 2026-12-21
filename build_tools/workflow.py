@@ -16,7 +16,7 @@ from build_tools.paths import WORKSPACE_LOCK_DIR
 
 CONFIGURATIONS = ("Debug", "Release", "RelWithDebInfo", "MinSizeRel")
 DEFAULT_CONFIGURATION = "RelWithDebInfo"
-TARGET_FAMILIES = ("core", "engine", "tools", "examples", "ocarina", "ocarina-tests")
+TARGET_FAMILIES = ("core", "engine", "examples", "ocarina", "ocarina-tests")
 DEFAULT_TARGET_FAMILY = "examples"
 BOOTSTRAP_ENV = "HORIZON_DEV_BOOTSTRAP_ACTIVE"
 

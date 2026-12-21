@@ -2,10 +2,6 @@
 	path = third_party/ktm
 	url = https://github.com/YGXXD/ktm.git
 	shallow = true
-[submodule "third_party/pfr"]
-	path = third_party/pfr
-	url = https://github.com/boostorg/pfr.git
-	shallow = true
 [submodule "third_party/fmt"]
 	path = third_party/fmt
 	url = https://github.com/fmtlib/fmt.git
@@ -30,14 +26,6 @@
 	path = third_party/stb
 	url = https://github.com/nothings/stb.git
 	shallow = true
-[submodule "third_party/spirv-tools"]
-	path = third_party/spirv-tools
-	url = https://github.com/KhronosGroup/SPIRV-Tools.git
-	shallow = true
-[submodule "third_party/spirv-headers"]
-	path = third_party/spirv-headers
-	url = https://github.com/KhronosGroup/SPIRV-Headers.git
-	shallow = true
 [submodule "third_party/vulkan-memory-allocator"]
 	path = third_party/vulkan-memory-allocator
 	url = https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
@@ -57,14 +45,6 @@
 [submodule "third_party/vulkan-loader"]
 	path = third_party/vulkan-loader
 	url = https://github.com/KhronosGroup/Vulkan-Loader.git
-	shallow = true
-[submodule "third_party/glfw"]
-	path = third_party/glfw
-	url = https://github.com/glfw/glfw.git
-	shallow = true
-[submodule "third_party/glm"]
-	path = third_party/glm
-	url = https://github.com/g-truc/glm.git
 	shallow = true
 [submodule "third_party/tinyobjloader"]
 	path = third_party/tinyobjloader

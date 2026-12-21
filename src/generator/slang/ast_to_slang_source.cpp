@@ -430,7 +430,7 @@ struct PrunedRefs {
 void note_branch_ref(const Variable &variable, const std::set<uint> &locals, PrunedRefs &refs) noexcept {
     if (locals.contains(variable.uid())) return;
     const auto tag = variable.tag();
-    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED || tag == Variable::Tag::EXTERNAL) return;
+    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED) return;
     if (tag == Variable::Tag::RASTER_POSITION || tag == Variable::Tag::RASTER_TARGET) {
         refs.uses_output = true;
         return;
@@ -469,8 +469,7 @@ void mark_branch_write(const Expression *lhs, const std::set<uint> &locals, Prun
         refs.writes_output = true;
         return;
     }
-    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED || tag == Variable::Tag::EXTERNAL ||
-        tag == Variable::Tag::REFERENCE) {
+    if (tag == Variable::Tag::MEMBER || tag == Variable::Tag::SHARED || tag == Variable::Tag::REFERENCE) {
         return;
     }
     // Writing through a buffer/texture descriptor (buffer[i] = ...) does not
@@ -736,12 +735,6 @@ EmittedSlangPipeline AstToSlangSource::generate_raster_pipeline(
 
 void AstToSlangSource::emit(const Function &function) noexcept {
     if (!reachable_functions_.contains(&function)) return;
-    if (!supports_warp32_) {
-        // Native source can hide subgroup operations from the AST checks.
-        function.for_each_header([](string_view) {
-            OC_ERROR("Device without warp32 support cannot validate custom shader headers");
-        });
-    }
     AstToCppSource::emit(function, function.is_kernel() ? context_.description : function.description());
 }
 
@@ -808,12 +801,6 @@ void AstToSlangSource::_emit_pruned_stage(const Function &function) noexcept {
         SCRATCH_GUARD(pruned_header_types_)
         _emit_comment(function.description());
         _emit_newline();
-        function.for_each_header([&](string_view header) {
-            current_scratch() << "#include \"" << header << "\"\n";
-        });
-        function.for_each_embedded_source([&](const EmbeddedShaderFile &file) {
-            current_scratch() << "#include \"" << file.name << "\"\n";
-        });
         std::function<void(const Function &)> emit_structs = [&](const Function &f) {
             f.for_each_structure([&](const Type *type) { visit(type); });
             f.for_each_custom_func([&](const Function *callee) {
@@ -1168,15 +1155,6 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
         if (!e->arguments().empty()) current_scratch().pop_back();
         current_scratch() << ")";
     };
-
-    string_view func_name = expr->function_name();
-    if (!func_name.empty()) {
-        OC_ERROR_IF(!supports_warp32_,
-                    "Device without warp32 support cannot validate native shader calls");
-        current_scratch() << func_name;
-        emit_args(expr);
-        return;
-    }
 
     if (op == CallOp::CUSTOM) {
         _emit_custom_call(expr);

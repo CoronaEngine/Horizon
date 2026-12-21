@@ -41,7 +41,7 @@ VkImageLayout imageSubresourceLayout(const ResourceManager::ImageHardwareWrap& i
 
 void setImageSubresourceLayout(ResourceManager::ImageHardwareWrap& image, const VkImageSubresourceRange& range, VkImageLayout layout)
 {
-    image.imageLayout = layout; // Compatibility for legacy operations on this wrapper.
+    image.imageLayout = layout; // Copy and display commands read the view's current layout.
     if (!image.allocationOwner || image.allocationOwner->layouts.empty()) return;
     for (uint32_t layer = range.baseArrayLayer; layer < range.baseArrayLayer + range.layerCount; ++layer)
         for (uint32_t mip = range.baseMipLevel; mip < range.baseMipLevel + range.levelCount; ++mip)

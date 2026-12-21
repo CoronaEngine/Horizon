@@ -38,17 +38,6 @@ private:
             }
         }
         f.body()->accept(*this);
-        // Function::call propagates headers to its callers for linking. Attribute
-        // restrictions to the reachable functions that introduced the headers.
-        f.for_each_header([&](string_view header) {
-            bool inherited = false;
-            f.for_each_custom_func([&](const Function *callee) {
-                if (inherited || !result_.reachable_functions.contains(callee)) return;
-                callee->for_each_header([&](string_view included) { inherited |= included == header; });
-            });
-            if (!inherited)
-                record(result_.has_native_source, ocarina::format("custom header '{}'", header));
-        });
         current_ = caller;
     }
 
@@ -67,8 +56,6 @@ private:
             result_.uses_subgroup_arithmetic |= op == CallOp::SUBGROUP_ACTIVE_SUM;
             result_.uses_subgroup_ballot |= op == CallOp::SUBGROUP_ACTIVE_COUNT_BITS;
         }
-        if (!e->function_name().empty())
-            record(result_.has_native_source, ocarina::format("native call '{}'", e->function_name()));
         if (e->function()) function(*e->function());
         for (const auto *arg : e->arguments()) expression(arg);
     }

@@ -152,8 +152,7 @@ void DeviceManager::createDevices(const CreateCallback &initInfo, const VkInstan
 
     deviceFeaturesUtils.rayTracingPipelineProperties.pNext = &deviceFeaturesUtils.accelerationStructureProperties;
     deviceFeaturesUtils.supportedProperties.pNext = &deviceFeaturesUtils.rayTracingPipelineProperties;
-    deviceFeaturesUtils.accelerationStructureProperties.pNext = &deviceFeaturesUtils.multiviewProperties;
-    deviceFeaturesUtils.multiviewProperties.pNext = &deviceFeaturesUtils.subgroup;
+    deviceFeaturesUtils.accelerationStructureProperties.pNext = &deviceFeaturesUtils.subgroup;
     deviceFeaturesUtils.subgroup.pNext = &deviceFeaturesUtils.floatControls;
 
     vkGetPhysicalDeviceProperties2(physicalDevice, &deviceFeaturesUtils.supportedProperties);
@@ -269,26 +268,6 @@ void DeviceManager::createDevices(const CreateCallback &initInfo, const VkInstan
                 enabledFeatures = &rayQuery;
                 deviceFeaturesUtils.rayQuery = true;
             }
-        }
-    }
-
-    auto& mesh = deviceFeaturesUtils.meshShaderFeatures;
-    if (std::ranges::any_of(availableExtensions, [](const auto& extension) {
-            return strcmp(extension.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME) == 0;
-        })) {
-        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mesh};
-        vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
-        if (mesh.meshShader) {
-            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                                                   &deviceFeaturesUtils.meshShaderProperties};
-            vkGetPhysicalDeviceProperties2(physicalDevice, &properties);
-            mesh.primitiveFragmentShadingRateMeshShader = VK_FALSE;
-            mesh.meshShaderQueries = VK_FALSE;
-            if (!deviceFeaturesUtils.featuresChain.supportsMultiview())
-                mesh.multiviewMeshShader = VK_FALSE;
-            mesh.pNext = enabledFeatures;
-            enabledFeatures = &mesh;
-            requiredExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
         }
     }
 

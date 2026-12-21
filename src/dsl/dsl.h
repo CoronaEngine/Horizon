@@ -15,7 +15,6 @@
 #include "api/operators.h"
 #include "api/func.h"
 #include "api/raster.h"
-#include "api/external.h"
 #include "types/soa.h"
 #include "types/struct.h"
 #include "rtx.h"

@@ -13,7 +13,7 @@ void validateBufferImageRegion(const ResourceManager::BufferHardwareWrap& buffer
     const auto extent = image.extent(mip);
     const uint64_t width = extent.width;
     const uint64_t height = extent.height;
-    // All compressed formats exposed by the legacy API use 4x4 blocks.
+    // All compressed HardwareImage formats use 4x4 blocks.
     const bool compressed = image.compressed;
     const uint64_t blockBytes = static_cast<uint64_t>(image.pixelSize * (compressed ? 16 : 1));
     const uint64_t blockCount = compressed ? ((width + 3) / 4) * ((height + 3) / 4) : width * height;

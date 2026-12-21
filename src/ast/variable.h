@@ -74,10 +74,6 @@ public:
         // raster SV outputs
         RASTER_POSITION,
         RASTER_TARGET,
-
-        // A symbol defined by an external shader library: the emitter prints the
-        // name only, and the kernel imports it from the context that created it.
-        EXTERNAL
     };
 
     struct Data {

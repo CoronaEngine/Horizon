@@ -551,22 +551,8 @@ const MemberExpr *Function::member(const Type *type, const Expression *obj, int 
 const CallExpr *Function::call(const Type *type, SP<const Function> func,
                                ocarina::list<const Expression *> args) noexcept {
     const Function *ptr = add_used_function(func);
-    // Callables may call into external shader libraries; the entry point that
-    // links them is the one that must include those files.
-    for (const string &header : ptr->headers_) {
-        add_header(header);
-    }
-    // Embedded library sources travel with the call graph the same way.
-    for (const EmbeddedShaderFile &file : ptr->embedded_sources_) {
-        add_embedded_source(file.name, file.source);
-    }
     const Type *resolved = ptr->return_type() != nullptr ? ptr->return_type() : resolve_ast_type(type);
     return create_expression<CallExpr>(resolved, ptr, std::move(args));
-}
-
-const CallExpr *Function::call(const ocarina::Type *type, string_view func_name,
-                               ocarina::list<const Expression *> args) noexcept {
-    return create_expression<CallExpr>(resolve_ast_type(type), func_name, ocarina::move(args));
 }
 
 const CallExpr *Function::call_builtin(const Type *type, CallOp op,
@@ -667,83 +653,6 @@ ScopeStmt *Function::scope() noexcept {
     return create_statement<ScopeStmt>(false);
 }
 
-void Function::add_header(std::string_view fn) noexcept {
-    const auto existing = std::find_if(headers_.begin(), headers_.end(),
-                                       [&](const string &header) { return header == fn; });
-    if (existing == headers_.end()) {
-        headers_.emplace_back(fn);
-    }
-}
-
-void Function::add_embedded_source(std::string_view name, std::string_view source) noexcept {
-    const auto existing = std::find_if(embedded_sources_.begin(), embedded_sources_.end(),
-                                       [&](const EmbeddedShaderFile &file) { return file.name == name; });
-    if (existing == embedded_sources_.end()) {
-        embedded_sources_.push_back(EmbeddedShaderFile{string(name), string(source)});
-    }
-}
-
-const RefExpr *Function::external(const Type *type, string_view name,
-                                  string_view include_name, string_view source) noexcept {
-    // The definition lives in the included file, so the emitter only prints the
-    // name: the variable never joins a scope and is never declared here.
-    Variable var = create_variable(type, Variable::Tag::EXTERNAL, string(name), "", VarClass::LOCAL);
-    external_files_.emplace(var.uid(), EmbeddedShaderFile{string(include_name), string(source)});
-    // Exactly one include per library: a file-backed library is a header, an
-    // embedded one is its own source text.
-    if (source.empty()) {
-        add_header(include_name);
-    } else {
-        add_embedded_source(include_name, source);
-    }
-    return _ref(var);
-}
-
-const EmbeddedShaderFile *Function::external_file(uint uid) const noexcept {
-    if (const auto iter = external_files_.find(uid); iter != external_files_.end()) {
-        return &iter->second;
-    }
-    return nullptr;
-}
-
-const Expression *Function::import_external_expression(const Expression *expression) noexcept {
-    if (auto *ref = dynamic_cast<const RefExpr *>(expression)) {
-        const Variable &outer = ref->variable();
-        if (outer.tag() != Variable::Tag::EXTERNAL) {
-            return expression;
-        }
-        if (const auto iter = external_imports_.find(expression); iter != external_imports_.end()) {
-            return iter->second;
-        }
-        // Re-create the symbol in this kernel: same name, same library, but the
-        // node now belongs to the function that emits it.
-        Variable imported = create_variable(outer.type(), Variable::Tag::EXTERNAL,
-                                            outer.final_name(), "", VarClass::LOCAL);
-        if (const EmbeddedShaderFile *file = outer.context()->external_file(outer.uid())) {
-            external_files_.emplace(imported.uid(), *file);
-            if (file->source.empty()) {
-                add_header(file->name);
-            } else {
-                add_embedded_source(file->name, file->source);
-            }
-        }
-        const RefExpr *ret = _ref(imported);
-        external_imports_.emplace(expression, ret);
-        return ret;
-    }
-    if (auto *member = dynamic_cast<const MemberExpr *>(expression)) {
-        const Expression *parent = import_external_expression(member->parent());
-        if (parent == member->parent()) {
-            return expression;
-        }
-        if (member->is_swizzle()) {
-            return swizzle(member->type(), parent, member->member_index(), member->swizzle_size());
-        }
-        return this->member(member->type(), parent, member->member_index());
-    }
-    return expression;
-}
-
 IfStmt *Function::if_(const Expression *expr) noexcept {
     return create_statement<IfStmt>(expr);
 }
@@ -827,15 +736,6 @@ void Function::assign(const Expression *lhs, const Expression *rhs) noexcept {
 
 uint64_t Function::compute_hash() const noexcept {
     auto ret = ret_ ? ret_->hash() : 0;
-    for_each_header([&](string_view fn) {
-        ret = hash64(ret, fn);
-    });
-    // The embedded text is part of the shader identity; otherwise editing a
-    // library would keep hitting a stale cached stage.
-    for_each_embedded_source([&](const EmbeddedShaderFile &file) {
-        ret = hash64(ret, string_view{file.name});
-        ret = hash64(ret, string_view{file.source});
-    });
     ret = hash64(ret,
                  static_cast<uint>(storage_policy_.policy),
                  static_cast<uint>(storage_policy_.allow_real_in_storage));

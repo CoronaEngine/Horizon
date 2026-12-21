@@ -1,5 +1,4 @@
 include_guard(GLOBAL)
-include("${CMAKE_CURRENT_LIST_DIR}/horizon_runtime_deps.cmake")
 
 _horizon_require_target(Vulkan::Loader "in-tree third_party/vulkan-loader")
 
