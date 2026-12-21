@@ -34,6 +34,7 @@ endif()
 
 if(HORIZON_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     enable_testing()
+    add_subdirectory(tests)
 endif()
 
 if(HORIZON_BUILD_EXAMPLES)

@@ -39,7 +39,7 @@ set_tests_properties(horizon.python.build_tools PROPERTIES
     ENVIRONMENT_MODIFICATION "${_horizon_test_build_tool_path}")
 
 if(HORIZON_BUILD_ENGINE)
-    add_subdirectory(legacy)
+    add_subdirectory(hardware)
 endif()
 
 set(_quill_logging_boundary_build_dir
@@ -57,7 +57,6 @@ add_test(
             -DHORIZON_INSTALL_PACKAGE=OFF
             -DHORIZON_BUILD_TESTS=OFF
             -DHORIZON_BUILD_EXAMPLES=OFF
-            -DHORIZON_BUILD_TOOLS=OFF
             -DHORIZON_BUILD_OCARINA=OFF
             -DHORIZON_BUILD_OCARINA_TESTS=OFF
             -DCMAKE_DISABLE_FIND_PACKAGE_spdlog=TRUE

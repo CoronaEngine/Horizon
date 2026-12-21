@@ -90,15 +90,36 @@ int main() {
         target(1) = make_float4(1.f - color.x, 1.f - color.y, 1.f - color.z, 1.f);
     };
 
-    auto reject_empty = [](const auto &vs, const auto &fs) {
+    auto reject_invalid = [](const auto &vs, const auto &fs, TargetCapabilities caps = {}) {
         try {
-            (void)compile_raster(vs, fs, TargetCapabilities{});
-            check(false, "empty raster kernel accepted");
+            (void)compile_raster(vs, fs, caps);
+            check(false, "invalid raster kernel accepted");
         } catch (const std::invalid_argument &) {
         }
     };
-    reject_empty(decltype(vertex){}, fragment);
-    reject_empty(vertex, decltype(fragment){});
+    reject_invalid(decltype(vertex){}, fragment);
+    reject_invalid(vertex, decltype(fragment){});
+    reject_invalid(vertex, fragment, {.maxColorAttachments = 1u});
+    Kernel sparse = [](Float2 uv) {
+        target(0) = make_float4(uv, 0.f, 1.f);
+        target(2) = make_float4(uv, 1.f, 1.f);
+    };
+    reject_invalid(vertex, sparse);
+
+    // Compile offline against a larger target limit than typical GPUs expose.
+    // Both host variants keep the same attachment layout.
+    bool flip = false;
+    Kernel many = [&](Float2 uv) {
+        for (uint32_t i = 0; i < 11u; ++i)
+            target(i) = make_float4(uv, float(i), 1.f);
+        $if (flip) { target(11u) = make_float4(uv, 1.f, 1.f); }
+        $else { target(11u) = make_float4(uv, 0.f, 1.f); };
+    };
+    const auto multi = compile_raster(vertex, many, {.maxColorAttachments = 12u}, "mrt-layout");
+    for (bool value : {false, true}) {
+        flip = value;
+        check(multi.variant().colorTargetCount == 12u, "pruned raster variant lost its color targets");
+    }
 
     // Neither body records a stage: both are the same Kernel type and the
     // pipeline generator decides which side each one plays. Only the AST shape

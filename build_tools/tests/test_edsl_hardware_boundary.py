@@ -17,17 +17,11 @@ from build_tools.workflow import _cache_value
 
 
 SOURCE = ROOT / "src"
-MODULES = ("ast", "core", "dsl", "generator", "math", "Helicon")
+MODULES = ("ast", "core", "dsl", "generator", "math")
 EDSL_DIRS = tuple(SOURCE / name for name in MODULES)
-CLIENT_DIRS = (
-    SOURCE / "tests", ROOT / "examples/OcarinaRasterization", ROOT / "examples/RasterExamples",
-    *(ROOT / "examples" / example / path
-      for example in ("Baseline", "Disney", "DrawStress") for path in ("Ocarina", "Raster")),
-)
+CLIENT_DIRS = (SOURCE / "tests", ROOT / "examples")
 CLIENT_FILES = (
     ROOT / "tests/package/edsl.cpp", ROOT / "tests/core/test_shader_compile_options_api.cpp",
-    ROOT / "examples/ExampleOutput.h", ROOT / "examples/ExampleOutput.cpp",
-    ROOT / "examples/ExampleWindow.h", ROOT / "examples/RayExampleSupport.h",
 )
 SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".inl"}
 # Slang source strings use vk:: attributes. Inspect C++ tokens, not quoted
@@ -188,7 +182,6 @@ class EdslHardwareBoundary(unittest.TestCase):
     def test_cpp_dependencies(self):
         errors = []
         files = [SOURCE / "main.cpp", ROOT / "include/Horizon.h", *CLIENT_FILES]
-        compiler_dirs = {SOURCE / name for name in MODULES if name != "Helicon"}
         # Clients issue native commands, but share the same public-header boundary.
         for directory in EDSL_DIRS + CLIENT_DIRS:
             files.extend(path for path in directory.rglob("*") if path.suffix in SUFFIXES)
@@ -196,7 +189,7 @@ class EdslHardwareBoundary(unittest.TestCase):
             rel = path.relative_to(ROOT).as_posix()
             for issue in violations(path.read_text(encoding="utf-8-sig"),
                                     public_header=rel == "include/Horizon.h",
-                                    compiler=any(directory in path.parents for directory in compiler_dirs)):
+                                    compiler=any(directory in path.parents for directory in EDSL_DIRS)):
                 errors.append(f"{rel}:{issue}")
         self.assertFalse(errors, "\n" + "\n".join(errors))
 

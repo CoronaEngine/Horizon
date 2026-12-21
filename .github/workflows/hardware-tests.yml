@@ -1,4 +1,4 @@
-name: Legacy Tests
+name: Hardware Tests
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   test:
-    name: Linux Legacy CPU and Vulkan Tests
+    name: Linux Hardware CPU and Vulkan Tests
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
@@ -53,26 +53,26 @@ jobs:
           with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as output:
               output.write(sysconfig.get_path("scripts") + "\n")
 
-      - name: Build Legacy tests
-        run: python build_tools/dev.py build horizon-test-legacy --configuration Release --target-family engine
+      - name: Build Hardware tests
+        run: python build_tools/dev.py build horizon-test-hardware --configuration Release --target-family engine
 
-      - name: Run Legacy CPU and Vulkan tests with Lavapipe
+      - name: Run Hardware CPU and Vulkan tests with Lavapipe
         shell: bash
         run: |
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           test -f "${icds[0]}"
           export VK_DRIVER_FILES="${icds[0]}"
           export XDG_RUNTIME_DIR="$RUNNER_TEMP"
-          ctest --test-dir build/engine/release -C Release -L '^legacy$' \
-            --no-tests=error --verbose --output-junit "$RUNNER_TEMP/legacy-tests.xml"
-          python - "$RUNNER_TEMP/legacy-tests.xml" <<'PY'
+          ctest --test-dir build/engine/release -C Release -L '^hardware$' \
+            --no-tests=error --verbose --output-junit "$RUNNER_TEMP/hardware-tests.xml"
+          python - "$RUNNER_TEMP/hardware-tests.xml" <<'PY'
           import sys
           import xml.etree.ElementTree as ET
 
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
           passed = {case.attrib["name"] for case in cases if case.get("status") == "run"
                     and case.find("failure") is None and case.find("skipped") is None}
-          missing = {"horizon-test-legacy", "horizon.legacy.gpu"} - passed
+          missing = {"horizon-test-hardware", "horizon.hardware.gpu"} - passed
           if missing:
-              raise SystemExit("Legacy checks did not pass: " + ", ".join(sorted(missing)))
+              raise SystemExit("Hardware checks did not pass: " + ", ".join(sorted(missing)))
           PY

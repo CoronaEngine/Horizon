@@ -1,0 +1,1 @@
+#define PACKAGE_FACTOR 2u
