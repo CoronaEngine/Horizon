@@ -65,6 +65,8 @@ if(TARGET Horizon::ocarina-native)
     add_executable(horizon_package_edsl edsl.cpp)
     target_link_libraries(horizon_package_edsl PRIVATE Horizon::ocarina-native)
     ocarina_shader_library(horizon_package_edsl ALIAS package_math FILES shaders/scale.slang)
+    ocarina_shader_library(horizon_package_edsl STAGE compute ENTRY packageProbe
+        ALIAS package_stage FILES shaders/stage.slang)
     horizon_install_runtime_deps(horizon_package_edsl)
     add_test(NAME horizon.package.edsl COMMAND horizon_package_edsl)
 elseif(TARGET Horizon::vendor::slang OR TARGET Horizon::ocarina_shader_header OR COMMAND ocarina_shader_library)

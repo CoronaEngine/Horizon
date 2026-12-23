@@ -74,6 +74,30 @@ Kernel scale = [](BufferVar<uint> input, BufferVar<uint> output) {
 
 [三语言光栅示例](examples/OcarinaRasterization/README.md#calling-glsl-hlsl-and-slang-functions) 展示了结构体返回、常量读取和调用组合。[GPU 测试](src/tests/runtime/test_shader_library.cpp) 覆盖计算、光栅、Callable 和主机分支裁剪。
 
+### 编译完整的着色器入口
+
+已有阶段入口时，给 `ocarina_shader_library` 指定 `STAGE compute`、`vertex` 或 `fragment`。构建时会把 SPIR-V 写入生成头文件中的 `std::array<uint32_t, N>`。`ENTRY` 默认为 `main`。下面用[安装包测试中的无资源计算着色器](tests/package/shaders/stage.slang) 演示如何指定其他入口名。
+
+```cmake
+ocarina_shader_library(my_renderer STAGE compute ENTRY packageProbe
+    ALIAS package_stage FILES shaders/stage.slang)
+```
+
+```cpp
+#include <Horizon.h>
+#include "dsl/api/shader.h"
+#include OCARINA_SHADER(shaders/stage.slang)
+
+void run_probe(HardwareExecutor &gpu) {
+    const auto &words = ocarina::shader_library::package_stage;
+    ComputePipeline<> probe{{.spirv = {words.begin(), words.end()}, .entryPoint = "packageProbe"}};
+    gpu << probe.dispatch(ktm::uvec3(1), {});
+    gpu.commit().wait();
+}
+```
+
+管线的入口名要与 `ENTRY` 一致。使用资源或推送常量时，着色器声明和主机端绑定须符合 [Horizon.h](include/Horizon.h) 中的 `RuntimeShaderLayout` 和管线参数布局。
+
 ## Windows 构建指南
 
 这份指南适用于第一次接触 CMake 和 Git 子模块的 Windows 开发者。所有命令都在仓库根目录执行。

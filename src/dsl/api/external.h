@@ -1,15 +1,9 @@
 #pragma once
 
 #include "ast/shader_library.h"
+#include "shader.h"
 #include "stmt_builder.h"
 #include "../types/struct.h"
-
-// #include OCARINA_HLSL(shaders/lighting.hlsl) selects its generated proxy.
-#define OCARINA_STRINGIZE_(path) #path
-#define OCARINA_SHADER(path) OCARINA_STRINGIZE_(path.hpp)
-#define OCARINA_GLSL(path) OCARINA_STRINGIZE_(path.hpp)
-#define OCARINA_HLSL(path) OCARINA_STRINGIZE_(path.hpp)
-#define OCARINA_SLANG(path) OCARINA_STRINGIZE_(path.hpp)
 
 namespace ocarina::detail {
 

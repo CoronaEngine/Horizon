@@ -1,4 +1,6 @@
 #include <Horizon.h>
+#include "dsl/api/shader.h"
+#include OCARINA_SHADER(shaders/stage.slang)
 #include "dsl/compiler/compute.h"
 #include OCARINA_SHADER(shaders/scale.slang)
 #include <iostream>
@@ -15,6 +17,8 @@ int main() {
     auto producer = compile_kernel(kernel, caps, "package-producer");
     auto consumer = compile_kernel(verify, caps, "package-consumer");
     ComputePipeline<> write{producer.variant().compute}, check{consumer.variant().compute};
+    const auto &words = shader_library::package_stage;
+    ComputePipeline<> probe{{.spirv = {words.begin(), words.end()}, .entryPoint = "packageProbe"}};
 
     using Usage = HardwareBuffer::Usage;
     auto out = HardwareBuffer::deviceLocal(1u, sizeof(uint), Usage::StorageBuffer);
@@ -27,7 +31,8 @@ int main() {
                                      args.arguments, args.address_offset, args.pointers);
         }
     };
-    // Both kernels share the same allocation and submission before host readback.
+    // Submit the standalone stage alongside the two EDSL kernels.
+    gpu << probe.dispatch(ktm::uvec3(1), {});
     dispatch(write, producer.encode(1u, out, 41u));
     dispatch(check, consumer.encode(1u, out, checked));
     gpu << out.copyTo(readback);

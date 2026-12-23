@@ -5,6 +5,7 @@
 #include <slang.h>
 
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -26,8 +27,6 @@ string module_name(const string &include_name, const string &alias)
     // Stable across checkouts. Use the logical path, including directories, to
     // isolate same-named files, and allow different aliases for the same path.
     const auto logical = fs::path(include_name).lexically_normal();
-    if (logical.is_absolute())
-        throw std::runtime_error("--include-name must be relative");
     std::uint64_t hash = 14695981039346656037ull;
     for (unsigned char c : logical.generic_string() + ':' + alias)
         hash = (hash ^ c) * 1099511628211ull;
@@ -48,6 +47,24 @@ void diagnose(slang::IBlob *blob)
 {
     if (blob && blob->getBufferSize())
         std::cerr.write(static_cast<const char *>(blob->getBufferPointer()), blob->getBufferSize());
+}
+
+ComPtr<slang::IGlobalSession> create_global_session()
+{
+    SlangGlobalSessionDesc desc{};
+    desc.enableGLSL = true;
+    ComPtr<slang::IGlobalSession> global;
+    if (SLANG_FAILED(slang::createGlobalSession(&desc, global.writeRef())))
+        throw std::runtime_error("cannot initialize Slang");
+    return global;
+}
+
+template <typename T> std::set<fs::path> dependencies(const fs::path &input, T &compiled)
+{
+    std::set<fs::path> result{input};
+    for (int i = 0; i < compiled.getDependencyFileCount(); ++i)
+        result.insert(fs::absolute(compiled.getDependencyFilePath(i)).lexically_normal());
+    return result;
 }
 
 ComPtr<slang::ISession> create_session(slang::IGlobalSession &global)
@@ -100,11 +117,7 @@ slang::IModule *load_library(slang::ISession &session, const string &name, const
 CompiledLibrary compile_library(const fs::path &input, const string &include_name, const string &alias)
 {
     const auto module_id = module_name(include_name, alias);
-    SlangGlobalSessionDesc desc{};
-    desc.enableGLSL = true;
-    ComPtr<slang::IGlobalSession> global;
-    if (SLANG_FAILED(slang::createGlobalSession(&desc, global.writeRef())))
-        throw std::runtime_error("cannot initialize Slang");
+    auto global = create_global_session();
 
     // Copy declarations and include paths while the discovery session owns the module.
     CompiledLibrary result;
@@ -113,9 +126,7 @@ CompiledLibrary compile_library(const fs::path &input, const string &include_nam
         auto discovery = create_session(*global.get());
         auto *root = load_library(*discovery.get(), module_id + "_root", input, read_source(input));
         result.declarations = reflect(*root, module_id, alias);
-        result.dependencies.insert(input);
-        for (SlangInt32 i = 0; i < root->getDependencyFileCount(); ++i)
-            result.dependencies.insert(fs::absolute(root->getDependencyFilePath(i)).lexically_normal());
+        result.dependencies = dependencies(input, *root);
     }
 
     // Resolve the wrapper's #include relative to the original file.
@@ -128,6 +139,41 @@ CompiledLibrary compile_library(const fs::path &input, const string &include_nam
         throw std::runtime_error("cannot serialize Slang module " + module_id);
     const auto *bytes = static_cast<const unsigned char *>(ir->getBufferPointer());
     result.ir.assign(bytes, bytes + ir->getBufferSize());
+    return result;
+}
+
+CompiledStage compile_stage(const fs::path &input, const string &stage, const string &entry)
+{
+    auto global = create_global_session();
+    ComPtr<slang::ICompileRequest> request;
+    request.attach(spCreateCompileRequest(global.get()));
+    if (!request)
+        throw std::runtime_error("cannot initialize Slang compile request");
+
+    // Use Slang's command-line frontend to honor the input language and collect
+    // all textual includes in the same pass that produces the complete stage.
+    const auto path = input.generic_string();
+    const auto ext = input.extension();
+    const char *language = ext == ".glsl" ? "glsl" : ext == ".slang" ? "slang" : "hlsl";
+    const char *args[] = {"-lang", language, path.c_str(), "-entry", entry.c_str(), "-stage", stage.c_str(),
+                          "-target", "spirv", "-profile", "spirv_1_5", "-emit-spirv-directly", "-fvk-use-entrypoint-name"};
+    auto status = request->processCommandLineArguments(args, static_cast<int>(std::size(args)));
+    if (SLANG_SUCCEEDED(status))
+        status = request->compile();
+    if (const char *diagnostics = request->getDiagnosticOutput())
+        std::cerr << diagnostics;
+    if (SLANG_FAILED(status))
+        throw std::runtime_error("Slang failed to compile " + path);
+
+    // Slang emits direct SPIR-V as one whole-target blob.
+    ComPtr<slang::IBlob> code;
+    if (SLANG_FAILED(request->getTargetCodeBlob(0, code.writeRef())) || !code || !code->getBufferSize() ||
+        code->getBufferSize() % sizeof(std::uint32_t))
+        throw std::runtime_error("cannot read SPIR-V for " + path);
+    CompiledStage result;
+    result.words.resize(code->getBufferSize() / sizeof(std::uint32_t));
+    std::memcpy(result.words.data(), code->getBufferPointer(), code->getBufferSize());
+    result.dependencies = dependencies(input, *request.get());
     return result;
 }
 
