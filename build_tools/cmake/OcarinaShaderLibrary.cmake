@@ -37,6 +37,20 @@ function(ocarina_shader_library target)
 
     # Isolate multiple targets and simultaneous builds of different configurations.
     set(_root "${CMAKE_CURRENT_BINARY_DIR}/ocarina_shader_library/${target}/$<CONFIG>")
+    # Consumers export this directory as an imported include path. CMake rejects
+    # imported include directories that do not exist at generate time, even
+    # though the actual headers are produced later by the custom commands below.
+    if(CMAKE_CONFIGURATION_TYPES)
+        foreach(_corona_config IN LISTS CMAKE_CONFIGURATION_TYPES)
+            file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ocarina_shader_library/${target}/${_corona_config}")
+        endforeach()
+    else()
+        set(_corona_config "${CMAKE_BUILD_TYPE}")
+        if(_corona_config STREQUAL "")
+            set(_corona_config "Release")
+        endif()
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ocarina_shader_library/${target}/${_corona_config}")
+    endif()
     get_property(_symbols TARGET "${target}" PROPERTY OCARINA_SHADER_LIBRARY_SYMBOLS)
     get_property(_headers TARGET "${target}" PROPERTY OCARINA_SHADER_LIBRARY_HEADERS)
     foreach(_file IN LISTS arg_FILES)
