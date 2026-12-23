@@ -150,18 +150,3 @@ if(HORIZON_BUILD_EXAMPLES)
     horizon_third_party_include_target(tinyobjloader::tinyobjloader
         "${HORIZON_THIRD_PARTY_DIR}/tinyobjloader")
 endif()
-
-if(HORIZON_BUILD_TOOLS)
-    horizon_third_party_require("pfr/include/boost/pfr.hpp")
-    horizon_third_party_require("spirv-tools/CMakeLists.txt")
-    horizon_third_party_require("spirv-headers/include/spirv")
-    horizon_third_party_include_target(pfr::pfr "${HORIZON_THIRD_PARTY_DIR}/pfr/include")
-    set(SPIRV-Headers_SOURCE_DIR "${HORIZON_THIRD_PARTY_DIR}/spirv-headers")
-    set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
-    set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
-    set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
-    set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
-    set(SPIRV_TOOLS_BUILD_STATIC ON CACHE BOOL "" FORCE)
-    add_subdirectory("${HORIZON_THIRD_PARTY_DIR}/spirv-tools"
-        "${CMAKE_BINARY_DIR}/third_party/spirv-tools" EXCLUDE_FROM_ALL)
-endif()

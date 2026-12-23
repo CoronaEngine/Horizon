@@ -10,10 +10,6 @@ template<class CS>
 struct ComputePipeline<CS>::Impl
 {
     std::shared_ptr<ComputePipelineVulkan> backend;
-#ifdef HORIZON_ENABLE_HELICON
-    std::unique_ptr<EmbeddedShader::ComputePipelineObject> variants;
-    std::vector<EmbeddedShader::AutoBindEntry> autoBindEntries;
-#endif
 
     static Impl& checked(const std::unique_ptr<Impl>& impl)
     {
@@ -117,9 +113,6 @@ template<class CS>
 void ComputePipeline<CS>::prepare() const
 {
     auto& backend = Impl::checked(impl_).backend;
-#ifdef HORIZON_ENABLE_HELICON
-    if (!backend->runtime) throw std::logic_error("Explicit preparation requires a runtime compute shader");
-#endif
     backend->prepare();
 }
 
@@ -130,9 +123,6 @@ HardwareExecutor::Command ComputePipeline<CS>::dispatch(
     uint32_t argumentAddressOffset, std::span<const ArgumentPointer> pointers) const
 {
     auto& backend = Impl::checked(impl_).backend;
-#ifdef HORIZON_ENABLE_HELICON
-    if (!backend->runtime) throw std::logic_error("Explicit parameters require a runtime compute shader");
-#endif
     const auto caps = capabilities();
     for (unsigned i = 0; i < 3; ++i)
         if (groups[i] > caps.maxGroupCount[i]) throw std::out_of_range("Compute group count exceeds device limit");
@@ -140,24 +130,6 @@ HardwareExecutor::Command ComputePipeline<CS>::dispatch(
         backend, groups, push, bindings, uniform, arguments, argumentAddressOffset, pointers);
     return HardwareExecutor::Command(std::move(command));
 }
-
-#ifdef HORIZON_ENABLE_HELICON
-template<class CS>
-ComputePipeline<CS>::ComputePipeline(EmbeddedShader::ComputeEntry shader, ktm::uvec3 numthreads,
-                                     EmbeddedShader::CompilerOption options, const std::source_location& location)
-    : impl_(std::make_unique<Impl>())
-{
-    if (shader.module) {
-        impl_->backend = std::make_shared<ComputePipelineVulkan>(*shader.module);
-        return;
-    }
-    auto compiled = shader.compile(numthreads, std::move(options), location);
-    impl_->backend = std::make_shared<ComputePipelineVulkan>(compiled);
-    impl_->autoBindEntries = std::move(compiled.autoBindEntries);
-    if (!compiled.conditions.empty())
-        impl_->variants = std::make_unique<EmbeddedShader::ComputePipelineObject>(std::move(compiled));
-}
-#endif
 
 template<class CS>
 ComputePipeline<CS>::~ComputePipeline() = default;
@@ -168,67 +140,10 @@ ComputePipeline<CS>::ComputePipeline(ComputePipeline&&) noexcept = default;
 template<class CS>
 ComputePipeline<CS>& ComputePipeline<CS>::operator=(ComputePipeline&&) noexcept = default;
 
-#ifdef HORIZON_ENABLE_HELICON
-template<class CS>
-HardwareExecutor::Command ComputePipeline<CS>::operator()(uint16_t x, uint16_t y, uint16_t z)
-{
-    auto& impl = Impl::checked(impl_);
-    if (impl.backend->runtime) throw std::logic_error("Use dispatch() for a runtime compute shader");
-    if (auto& variants = impl.variants)
-    {
-        auto conditions = variants->compute->getCurrentConditionInfo();
-        if (conditions != variants->conditions)
-        {
-            impl.backend = std::make_shared<ComputePipelineVulkan>(variants->updateAutoBind(conditions));
-            impl.autoBindEntries = std::move(variants->autoBindEntries);
-            variants->conditions = std::move(conditions);
-        }
-    }
-
-    for (const auto& entry : impl.autoBindEntries) impl.backend->bindAuto(entry);
-    return HardwareExecutor::Command(std::make_shared<HardwareExecutor::Command::Impl::Dispatch>(
-        impl.backend, ktm::uvec3{x, y, z}));
-}
-
-template struct ComputePipeline<void>;
-template struct EmbeddedShader::BoundField<ComputePipeline<>>;
-
-ComputePipelineVulkan::ComputePipelineVulkan(const EmbeddedShader::ComputePipelineObject& shader)
-    : ComputePipelineVulkan(shader.compute->getShaderCode(EmbeddedShader::ShaderLanguage::SpirV, shader.conditions)) {}
-
-ComputePipelineVulkan::ComputePipelineVulkan(ComputePipeline<>::RuntimeShader shader)
-    : runtime(true), shaderCode(std::move(shader.spirv)), entryPoint(std::move(shader.entryPoint)),
-      uboSize(shader.uniformBytes)
-{
-    shaderCode.shaderResources.pushConstantSize = shader.pushBytes;
-    shaderCode.shaderResources.uniformBufferSize = shader.uniformBytes;
-}
-
-ComputePipelineVulkan::ComputePipelineVulkan(EmbeddedShader::ShaderCodeModule module)
-    : shaderCode(std::move(module))
-{
-    bindings.addLayout(shaderCode.shaderResources);
-    const auto &resources = shaderCode.shaderResources;
-
-    const uint32_t pushConstantSize = resources.pushConstantSize;
-    if (pushConstantSize > 0)
-    {
-        this->pushConstant = std::make_unique<uint8_t[]>(pushConstantSize);
-    }
-
-    uboSize = resources.uniformBufferSize;
-    if (uboSize > 0)
-    {
-        tempUBO = std::make_unique<uint8_t[]>(uboSize);
-    }
-}
-
-#else
 template struct ComputePipeline<void>;
 
 ComputePipelineVulkan::ComputePipelineVulkan(ComputePipeline<>::RuntimeShader shader)
     : shader(std::move(shader)) {}
-#endif
 ComputePipelineVulkan::~ComputePipelineVulkan()
 {
     if (!pipeline && !pipelineLayout && !uboDescriptorSetLayout) return;
@@ -261,26 +176,6 @@ ComputePipelineVulkan::~ComputePipelineVulkan()
     }
 }
 
-#ifdef HORIZON_ENABLE_HELICON
-void ComputePipelineVulkan::setPushConstantDirect(uint64_t byteOffset, const void *data, size_t size, int32_t bindType)
-{
-    bindings.writeValue({pushConstant.get(), shaderCode.shaderResources.pushConstantSize}, {tempUBO.get(), uboSize},
-                        bindType, byteOffset, data, size);
-}
-
-void ComputePipelineVulkan::setResourceDirect(uint64_t byteOffset, uint32_t typeSize, PipelineBinding value,
-                                              int32_t bindType, uint32_t slot)
-{
-    bindings.writeResource({pushConstant.get(), shaderCode.shaderResources.pushConstantSize}, {tempUBO.get(), uboSize},
-                           bindType, byteOffset, typeSize, std::move(value), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, slot);
-}
-
-void ComputePipelineVulkan::bindAuto(const EmbeddedShader::AutoBindEntry& entry)
-{
-    bindings.bindAuto({pushConstant.get(), shaderCode.shaderResources.pushConstantSize}, {tempUBO.get(), uboSize}, entry);
-}
-
-#endif
 void ComputePipelineVulkan::prepare()
 {
     std::call_once(initialization, [this] { createComputePipeline(); });
@@ -300,29 +195,17 @@ void ComputePipelineVulkan::createComputePipeline()
     VkPipelineShaderStageCreateInfo shaderStageInfo{};
     shaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     shaderStageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-#ifdef HORIZON_ENABLE_HELICON
-    shaderStageInfo.pName = entryPoint.c_str();
-#else
     shaderStageInfo.pName = shader.entryPoint.c_str();
-#endif
 
     // 配置推送常量
     VkPushConstantRange pushConstantRange{};
     pushConstantRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pushConstantRange.offset = 0;
-#ifdef HORIZON_ENABLE_HELICON
-    pushConstantRange.size = shaderCode.shaderResources.pushConstantSize;
-
-    // 获取描述符集布局
-    // 创建 per-pipeline UBO 描述符（如果有 UBO）
-    if (uboSize > 0)
-#else
     pushConstantRange.size = shader.pushBytes;
 
     // 获取描述符集布局
     // 创建 per-pipeline UBO 描述符（如果有 UBO）
     if (shader.uniformBytes > 0)
-#endif
     {
         if (!uboDescriptorSetLayout)
             uboDescriptorSetLayout = createUniformSnapshotLayout(device);
@@ -334,11 +217,7 @@ void ComputePipelineVulkan::createComputePipeline()
     {
         setLayouts.push_back(mainDevice->resourceManager.bindlessDescriptors[i].descriptorSetLayout);
     }
-#ifdef HORIZON_ENABLE_HELICON
-    if (uboSize > 0)
-#else
     if (shader.uniformBytes > 0)
-#endif
     {
         setLayouts.push_back(uboDescriptorSetLayout);
     }
@@ -360,23 +239,11 @@ void ComputePipelineVulkan::createComputePipeline()
     pipelineInfo.stage = shaderStageInfo;
     pipelineInfo.layout = pipelineLayout;
 
-#ifdef HORIZON_ENABLE_HELICON
-    pipelineInfo.stage.module = mainDevice->resourceManager.createShaderModule(shaderCode);
-#else
     pipelineInfo.stage.module = mainDevice->resourceManager.createShaderModule(shader.spirv);
-#endif
     const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
     vkDestroyShaderModule(device, pipelineInfo.stage.module, nullptr);
     coronaHardwareCheck(result);
 }
-#ifdef HORIZON_ENABLE_HELICON
-
-HardwareExecutor::Command::Impl::Dispatch::Dispatch(std::shared_ptr<ComputePipelineVulkan> pipeline, ktm::uvec3 groups)
-    : backend(std::move(pipeline)), groupCount(groups),
-      pushConstant(copyParameterBytes(backend->pushConstant.get(), backend->shaderCode.shaderResources.pushConstantSize)),
-      uniformBytes(copyParameterBytes(backend->tempUBO.get(), backend->uboSize)),
-      bindings(backend->bindings.snapshot()) {}
-#endif
 
 HardwareExecutor::Command::Impl::Dispatch::Dispatch(
     std::shared_ptr<ComputePipelineVulkan> pipeline, ktm::uvec3 groups, std::span<const std::byte> push,
@@ -385,11 +252,7 @@ HardwareExecutor::Command::Impl::Dispatch::Dispatch(
     std::span<const Compute::ArgumentPointer> pointers)
     : backend(std::move(pipeline)), groupCount(groups), bindings(std::make_shared<BindingSnapshot>())
 {
-#ifdef HORIZON_ENABLE_HELICON
-    if (push.size() != backend->shaderCode.shaderResources.pushConstantSize || uniforms.size() != backend->uboSize)
-#else
     if (push.size() != backend->shader.pushBytes || uniforms.size() != backend->shader.uniformBytes)
-#endif
         throw std::invalid_argument("Compute parameter size differs from the runtime shader layout");
     pushConstant = copyParameterBytes(reinterpret_cast<const uint8_t*>(push.data()), push.size());
     uniformBytes = copyParameterBytes(reinterpret_cast<const uint8_t*>(uniforms.data()), uniforms.size());
@@ -407,17 +270,8 @@ void HardwareExecutor::Command::Impl::Dispatch::commitCommand(HardwareExecutorVu
     backend->prepare();
     const auto commandBuffer = executor.currentRecordQueue->commandBuffer;
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipeline);
-#ifdef HORIZON_ENABLE_HELICON
-    if (!backend->runtime) {
-        bindings->prepareDescriptors();
-        bindings->writeParameters(pushConstant, uniformBytes);
-    }
-    if (!uniform) uniform = backend->uniformPool.acquire(uniformBytes, backend->uboDescriptorSetLayout);
-    bindShaderTables(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipelineLayout, bindings.get(),
-#else
     if (!uniform) uniform = backend->uniformPool.acquire(uniformBytes, backend->uboDescriptorSetLayout);
     bindShaderTables(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipelineLayout,
-#endif
                      uniform ? uniform->set : VK_NULL_HANDLE);
     if (!pushConstant.empty())
         vkCmdPushConstants(commandBuffer, backend->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,

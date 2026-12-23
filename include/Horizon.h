@@ -13,14 +13,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef HORIZON_ENABLE_HELICON
-#include <source_location>
-#include "Codegen/ComputePipelineObject.h"
-#include "Codegen/CustomLibrary.h"
-#include "Codegen/RasterPipelineObject.h"
-#include "Codegen/VariateProxy.h"
-#include "Compiler/ShaderCodeCompiler.h"
-#endif
 #include <ktm/ktm.h>
 
 struct HardwareBuffer;
@@ -80,9 +72,6 @@ public:
         friend struct HardwareDisplayer;
         template<class> friend struct ComputePipeline;
         template<class, class> friend struct RasterPipeline;
-#ifdef HORIZON_ENABLE_HELICON
-        template<class, class> friend struct HeliconRasterPipeline;
-#endif
         template<class...> friend struct RayTracePipeline;
 
         struct Impl;
@@ -350,22 +339,12 @@ struct ComputePipeline
     static_assert(std::same_as<CS, void>, "Use ComputePipeline<> with a runtime shader");
 
 private:
-#ifdef HORIZON_ENABLE_HELICON
-    friend struct EmbeddedShader::BoundField<ComputePipeline>;
-    using Descriptor = HardwareExecutor::Descriptor;
-#endif
     struct Impl;
     std::unique_ptr<Impl> impl_;
 
 public:
     // Creates an empty handle for later assignment. Assign a pipeline before dispatching.
     ComputePipeline();
-#ifdef HORIZON_ENABLE_HELICON
-    ComputePipeline(EmbeddedShader::ComputeEntry shader, ktm::uvec3 numthreads = ktm::uvec3(1),
-                    EmbeddedShader::CompilerOption options = {},
-                    const std::source_location& location = std::source_location::current());
-    [[nodiscard]] HardwareExecutor::Command operator()(uint16_t x, uint16_t y = 1, uint16_t z = 1);
-#endif
 
     ~ComputePipeline();
     ComputePipeline(ComputePipeline&&) noexcept;
@@ -551,61 +530,6 @@ public:
 };
 
 extern template struct RasterPipeline<void, void>;
-
-#ifdef HORIZON_ENABLE_HELICON
-// Generated shaders pull geometry from device addresses. Their 32-byte packets
-// must not be interpreted as native Vulkan indirect commands.
-template<class VS = void, class FS = void>
-struct HeliconRasterPipeline
-{
-private:
-    friend struct EmbeddedShader::BoundField<HeliconRasterPipeline>;
-    using Descriptor = HardwareExecutor::Descriptor;
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-public:
-    using State = RasterPipeline<>::State;
-    using Blend = RasterPipeline<>::Blend;
-    using Compare = RasterPipeline<>::Compare;
-    using Topology = RasterPipeline<>::Topology;
-    using Pass = RasterPipeline<>::Pass;
-    using ScissorRect = RasterPipeline<>::ScissorRect;
-    // The first four words are the indirect draw arguments. The vertex shader reads the remaining words.
-    struct IndirectPacket {
-        uint32_t vertexCount{}, instanceCount{}, firstVertex{}, firstInstance{};
-        uint32_t geometryIndex{}, firstIndex{};
-        int32_t baseVertex{};
-        uint32_t parameterWord{};
-    };
-
-    // Creates an empty handle for later assignment. Assign a pipeline before drawing.
-    HeliconRasterPipeline();
-
-    HeliconRasterPipeline(EmbeddedShader::VertexEntry vertex, EmbeddedShader::FragmentEntry fragment,
-                   State state = {}, EmbeddedShader::CompilerOption options = {}, uint32_t views = 1,
-                   std::source_location location = std::source_location::current());
-
-    template<class V, class F> requires EmbeddedShader::RasterStagePairMismatch<V, F>
-    HeliconRasterPipeline(V&&, F&&, State = {}, EmbeddedShader::CompilerOption = {}, uint32_t = 1,
-                   std::source_location = {}) = delete;
-
-    ~HeliconRasterPipeline();
-    HeliconRasterPipeline(HeliconRasterPipeline&&) noexcept;
-    HeliconRasterPipeline& operator=(HeliconRasterPipeline&&) noexcept;
-
-    // Capture the current bindings for an indirect draw of the first count packets.
-    // Supplying a depth attachment enables depth testing with the pipeline's compare and write settings.
-    // An explicit pass starts a new drawIndex sequence and applies its attachment load/clear operations,
-    // even with zero draws. Adjacent draws on the same attachments and extent otherwise continue the pass.
-    [[nodiscard]] HardwareExecutor::Command operator()(
-        const HardwareBuffer& vertices, const HardwareBuffer& indices, const HardwareBuffer& packets, uint32_t count,
-        const HardwareBuffer& parameters = {}, const HardwareImage& depth = {},
-        std::optional<ScissorRect> scissor = {}, std::optional<Pass> pass = {},
-        std::optional<ktm::uvec2> extent = {});
-};
-
-extern template struct HeliconRasterPipeline<void, void>;
-#endif
 
 template<class... Stages>
 struct RayTracePipeline

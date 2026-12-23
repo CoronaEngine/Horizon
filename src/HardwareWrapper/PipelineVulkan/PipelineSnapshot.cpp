@@ -3,30 +3,7 @@
 #include <cstring>
 #include <stdexcept>
 
-#ifdef HORIZON_ENABLE_HELICON
-bool sameResource(const PipelineResource& a, const PipelineResource& b)
-{
-    if (a.index() != b.index()) return false;
-    if (const auto* buffer = std::get_if<HardwareBuffer>(&a))
-        return ResourceManager::get(*buffer) == ResourceManager::get(std::get<HardwareBuffer>(b));
-    return ResourceManager::get(std::get<HardwareImage>(a)) == ResourceManager::get(std::get<HardwareImage>(b));
-}
-
-void PipelineBindings::erase(uint64_t offset, size_t size, bool uniform)
-{
-    const auto count = std::erase_if(values, [&](const PipelineBinding& binding) {
-        return binding.fixedSlot == UINT32_MAX && binding.uniform == uniform &&
-               binding.offset < offset + size && offset < binding.offset + binding.size;
-    });
-    if (count) cached.reset();
-}
-
-#endif
-
 namespace {
-#ifdef HORIZON_ENABLE_HELICON
-using BindType = EmbeddedShader::ShaderCodeModule::ShaderResources::BindType;
-#endif
 using Descriptor = HardwareExecutor::Descriptor;
 
 VkAccessFlags2 shaderAccess(Descriptor::Use use)
@@ -38,44 +15,6 @@ VkAccessFlags2 shaderAccess(Descriptor::Use use)
     }
     throw std::invalid_argument("Invalid shader descriptor access");
 }
-
-#ifdef HORIZON_ENABLE_HELICON
-Descriptor::Use reflectedUse(EmbeddedShader::Ast::AccessPermissions access, bool sampled)
-{
-    using Access = EmbeddedShader::Ast::AccessPermissions;
-    using Use = Descriptor::Use;
-    if (sampled && access != Access::ReadOnly)
-        throw std::invalid_argument("Sampling requires a read-only image binding");
-    switch (access) {
-    case Access::ReadOnly: return sampled ? Use::Sampled : Use::Read;
-    case Access::WriteOnly: return Use::Write;
-    case Access::ReadAndWrite: return Use::ReadWrite;
-    default: throw std::invalid_argument("Shader descriptor has no access");
-    }
-}
-
-inline bool writeBytes(std::span<uint8_t> target, uint64_t offset, const void* data, size_t size)
-{
-    if (!target.data() || !data || !size || offset > target.size() || size > target.size() - offset)
-        return false;
-    std::memcpy(target.data() + offset, data, size);
-    return true;
-}
-
-int32_t descriptorIndex(const PipelineBinding& binding)
-{
-    return std::visit([&](const auto& value) -> int32_t {
-        if (!value) throw std::invalid_argument("A pipeline binding has no resource");
-        if constexpr (std::is_same_v<std::decay_t<decltype(value)>, HardwareBuffer>)
-            return ResourceManager::get(value)->bindlessIndex;
-        else {
-            const auto* image = ResourceManager::get(value);
-            return binding.table == RuntimeShaderLayout::sampledImageSet && (image->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)
-                       ? image->sampledIndex : image->bindlessIndex;
-        }
-    }, binding.resource);
-}
-#endif
 }
 
 struct BindingSnapshot::BufferTable
@@ -174,274 +113,18 @@ Descriptor HardwareImage::storeWriteDescriptor() const { return Descriptor::Impl
 Descriptor HardwareImage::storeReadWriteDescriptor() const { return Descriptor::Impl::create(*this, Descriptor::Use::ReadWrite); }
 Descriptor HardwareImage::storeSampledDescriptor() const { return Descriptor::Impl::create(*this, Descriptor::Use::Sampled); }
 
-#ifdef HORIZON_ENABLE_HELICON
-PipelineBinding::PipelineBinding(const Descriptor& descriptor)
-    : PipelineBinding(descriptor.impl_ ? *descriptor.impl_ : throw std::invalid_argument("Cannot bind an empty descriptor")) {}
-
-PipelineBinding::PipelineBinding(PipelineResource resource, EmbeddedShader::Ast::AccessPermissions access, bool sampled)
-    : PipelineBinding(Descriptor::Impl(std::move(resource), reflectedUse(access, sampled))) {}
-
-PipelineBinding::PipelineBinding(Descriptor::Impl descriptor)
-    : resource(std::move(descriptor.resource))
-{
-    if (descriptor.scene || descriptor.table) throw std::invalid_argument("Indirect descriptors require a runtime shader binding");
-    using Use = Descriptor::Use;
-    table = std::holds_alternative<HardwareBuffer>(resource) ? RuntimeShaderLayout::storageBufferSet
-          : descriptor.use == Use::Sampled ? RuntimeShaderLayout::sampledImageSet : RuntimeShaderLayout::storageImageSet;
-    access = shaderAccess(descriptor.use);
-}
-
-void PipelineBinding::applyFieldAccess(uint32_t set, uint32_t binding, EmbeddedShader::Ast::AccessPermissions declared, bool aliased)
-{
-    using Access = EmbeddedShader::Ast::AccessPermissions;
-    if (binding != RuntimeShaderLayout::tableBinding || set != table)
-        throw std::invalid_argument("Descriptor does not match the shader field's table");
-    if (declared == Access::None && !aliased) return;
-    VkAccessFlags2 allowed{};
-    if ((declared & Access::ReadOnly) != Access::None) allowed |= VK_ACCESS_2_SHADER_READ_BIT;
-    if ((declared & Access::WriteOnly) != Access::None) allowed |= VK_ACCESS_2_SHADER_WRITE_BIT;
-    if ((allowed & access) != access)
-        throw std::invalid_argument("Descriptor access is incompatible with the shader field");
-    // All shader names for the same physical slot share this captured binding.
-    if (aliased) access = allowed;
-}
-
-void PipelineBindings::set(PipelineBinding next)
-{
-    for (const auto& binding : values)
-        if (binding.offset == next.offset && binding.size == next.size && binding.uniform == next.uniform &&
-            binding.fixedSlot == next.fixedSlot && binding.table == next.table &&
-            binding.access == next.access && binding.stages == next.stages &&
-            sameResource(binding.resource, next.resource)) return;
-    if (next.fixedSlot == UINT32_MAX)
-        erase(next.offset, next.size, next.uniform);
-    else
-        std::erase_if(values, [&](const PipelineBinding& binding) {
-            return binding.fixedSlot == next.fixedSlot && binding.table == next.table;
-        });
-    values.push_back(std::move(next));
-    cached.reset();
-}
-
-void PipelineBindings::writeValue(std::span<uint8_t> pushConstants, std::span<uint8_t> uniformBytes, int32_t bindType,
-                                  uint64_t offset, const void* data, size_t size)
-{
-    const bool uniform = bindType == BindType::uniformBufferMembers;
-    if (!uniform && bindType != BindType::pushConstantMembers)
-        throw std::invalid_argument("A descriptor field requires a resource object");
-    if (!writeBytes(uniform ? uniformBytes : pushConstants, offset, data, size))
-        throw std::invalid_argument("Shader parameter write exceeds its parameter block");
-    erase(offset, size, uniform);
-}
-
-void PipelineBindings::writeResource(std::span<uint8_t> pushConstants, std::span<uint8_t> uniformBytes, int32_t bindType,
-                                     uint64_t offset, uint32_t typeSize, PipelineBinding value,
-                                     VkPipelineStageFlags2 stages, std::optional<uint32_t> fixedSlot)
-{
-    value.stages = stages;
-    if (!value.access || !stages) throw std::invalid_argument("Shader descriptor has no access or stage");
-
-    if (bindType == BindType::uniformBufferMembers || bindType == BindType::pushConstantMembers) {
-        const uint32_t marker[] = {pendingDescriptorIndex, 0};
-        if (typeSize != sizeof(uint32_t) && typeSize != sizeof(marker))
-            throw std::invalid_argument("A shader descriptor index must occupy four or eight bytes");
-        value.uniform = bindType == BindType::uniformBufferMembers;
-        value.offset = offset;
-        value.size = typeSize;
-        if (!writeBytes(value.uniform ? uniformBytes : pushConstants, offset, marker, typeSize))
-            throw std::invalid_argument("Shader descriptor exceeds its parameter block");
-    } else {
-        uint32_t expectedTable;
-        switch (bindType) {
-        case BindType::storageBuffer: case BindType::rawBuffer: expectedTable = 1; break;
-        case BindType::storageTexture: expectedTable = 2; break;
-        case BindType::sampledImages: case BindType::texture: case BindType::sampler: expectedTable = 0; break;
-        default: throw std::invalid_argument("Shader field cannot bind a descriptor");
-        }
-        if (value.table != expectedTable || !fixedSlot)
-            throw std::invalid_argument("Descriptor does not match the shader field");
-        value.fixedSlot = *fixedSlot;
-    }
-    set(std::move(value));
-}
-
-void PipelineBindings::bindAuto(std::span<uint8_t> pushConstants, std::span<uint8_t> uniformBytes,
-                                const EmbeddedShader::AutoBindEntry& entry)
-{
-    if (entry.boundValueRef) {
-        writeValue(pushConstants, uniformBytes, entry.bindType, entry.byteOffset, entry.boundValueRef, entry.boundValueSize);
-        return;
-    }
-    if (!entry.boundResourceRef) return;
-    void* resource = *entry.boundResourceRef;
-    if (!resource) throw std::invalid_argument("An active EDSL shader resource has no binding");
-    auto handle = entry.boundResourceIsBuffer ? PipelineResource(*static_cast<HardwareBuffer*>(resource))
-                                              : PipelineResource(*static_cast<HardwareImage*>(resource));
-    VkPipelineStageFlags2 stages{};
-    if (entry.stages & 1) stages |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
-    if (entry.stages & 2) stages |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-    if (entry.stages & 4) stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    PipelineBinding value(std::move(handle), entry.access, entry.sampled);
-    writeResource(pushConstants, uniformBytes, entry.bindType, entry.byteOffset, entry.typeSize, std::move(value), stages);
-}
-
-void PipelineBindings::addLayout(const EmbeddedShader::ShaderCodeModule::ShaderResources& resources)
-{
-    for (const auto& info : resources.bindInfoPool) {
-        switch (info.bindType) {
-        case BindType::sampledImages: case BindType::texture: case BindType::sampler:
-        case BindType::storageBuffer: case BindType::rawBuffer: case BindType::storageTexture: break;
-        default: continue;
-        }
-        if (info.binding == RuntimeShaderLayout::tableBinding && info.set < tableLimits.size() && info.elementCount &&
-            info.elementCount < tableLimits[info.set])
-            tableLimits[info.set] = static_cast<uint32_t>(info.elementCount);
-    }
-}
-
-std::shared_ptr<BindingSnapshot> PipelineBindings::snapshot()
-{
-    if (!cached) {
-        auto next = std::make_shared<BindingSnapshot>();
-        next->values = values;
-        next->tableLimits = tableLimits;
-        cached = std::move(next);
-    }
-    return cached;
-}
-
-BindingSnapshot::~BindingSnapshot()
-{
-    for (auto pool : pools) if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
-}
-
-void BindingSnapshot::prepareDescriptors()
-{
-    std::lock_guard lock(prepareMutex);
-    if (prepared) return;
-    // An automatic slot belongs to its resource wrapper until retirement;
-    // fixed bindings cannot overwrite it. Reuse it across binding snapshots.
-    auto& manager = getHardwareContext().getMainDevice()->resourceManager;
-    for (auto& binding : values) {
-        if (auto buffer = std::get_if<HardwareBuffer>(&binding.resource))
-            (void)manager.storeDescriptor(*ResourceManager::get(*buffer));
-        else {
-            auto& image = *ResourceManager::get(std::get<HardwareImage>(binding.resource));
-            if (binding.table == RuntimeShaderLayout::sampledImageSet) manager.storeSampledDescriptor(image);
-            else (void)manager.storeDescriptor(image);
-        }
-    }
-    device = getHardwareContext().getMainDevice()->deviceManager.getLogicalDevice();
-    constexpr VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
-    for (uint32_t tableIndex = 0; tableIndex < RuntimeShaderLayout::tableCount; ++tableIndex)
-    {
-        if (sets[tableIndex]) continue;
-        const bool used = std::any_of(values.begin(), values.end(), [&](const auto& binding) {
-            return binding.table == tableIndex && (binding.fixedSlot != UINT32_MAX || tableLimits[tableIndex] != UINT32_MAX);
-        });
-        if (!used) continue;
-        const auto& table = manager.bindlessDescriptors[tableIndex];
-        // Private tables hold only descriptors dereferenced by this invocation.
-        // Reserve fixed slots first so a managed parameter can never alias a different resource.
-        const uint32_t managedLimit = std::min(table.capacity, tableLimits[tableIndex]);
-        std::vector<int32_t> slots(managedLimit, -1);
-        for (const auto& binding : values) {
-            if (binding.table != tableIndex || binding.fixedSlot == UINT32_MAX) continue;
-            if (binding.fixedSlot >= table.capacity) throw std::out_of_range("Fixed descriptor slot exceeds table capacity");
-            // A named field may refer to a longer alias of this table in another shader stage.
-            if (binding.fixedSlot >= slots.size()) slots.resize(binding.fixedSlot + 1, -1);
-            slots[binding.fixedSlot] = descriptorIndex(binding);
-        }
-        auto managed = std::span(slots).first(managedLimit);
-        for (auto& binding : values) {
-            if (binding.table != tableIndex || binding.fixedSlot != UINT32_MAX) continue;
-            const int32_t index = descriptorIndex(binding);
-            auto position = std::ranges::find(managed, index);
-            if (position == managed.end()) position = std::ranges::find(managed, -1);
-            if (position == managed.end()) throw std::length_error("Private descriptor table is full");
-            *position = index;
-            binding.privateSlot = static_cast<uint32_t>(position - managed.begin());
-        }
-        // PARTIALLY_BOUND lets us populate only the used slots. The shared
-        // layout still has a fixed count, which the pool must accommodate.
-        VkDescriptorPoolSize size{types[tableIndex], table.capacity};
-        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
-        poolInfo.maxSets = 1;
-        poolInfo.poolSizeCount = 1;
-        poolInfo.pPoolSizes = &size;
-        VkDescriptorPool pool{};
-        coronaHardwareCheck(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool));
-        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        allocate.descriptorPool = pool;
-        allocate.descriptorSetCount = 1;
-        allocate.pSetLayouts = &table.descriptorSetLayout;
-        VkDescriptorSet set{};
-        const VkResult result = vkAllocateDescriptorSets(device, &allocate, &set);
-        if (result != VK_SUCCESS) {
-            vkDestroyDescriptorPool(device, pool, nullptr);
-            coronaHardwareCheck(result);
-        }
-        pools[tableIndex] = pool;
-        sets[tableIndex] = set;
-        for (uint32_t destination = 0; destination < slots.size(); ++destination)
-        {
-            if (slots[destination] < 0) continue;
-            VkCopyDescriptorSet slot{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
-            slot.srcSet = table.descriptorSet;
-            slot.srcBinding = slot.dstBinding = RuntimeShaderLayout::tableBinding;
-            slot.srcArrayElement = static_cast<uint32_t>(slots[destination]);
-            slot.dstSet = sets[tableIndex];
-            slot.dstArrayElement = destination;
-            slot.descriptorCount = 1;
-            vkUpdateDescriptorSets(device, 0, nullptr, 1, &slot);
-        }
-    }
-    prepared = true;
-}
-
-void bindShaderTables(VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout layout,
-                      const BindingSnapshot* snapshot, VkDescriptorSet parameters)
-#else
 void bindShaderTables(VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout layout,
                       VkDescriptorSet parameters)
-#endif
 {
     using Layout = RuntimeShaderLayout;
     std::array<VkDescriptorSet, Layout::tableCount + 1> sets{};
     const auto& tables = getHardwareContext().getMainDevice()->resourceManager.bindlessDescriptors;
-    for (size_t i = 0; i < Layout::tableCount; ++i) {
-#ifdef HORIZON_ENABLE_HELICON
-        if (snapshot && snapshot->sets[i]) {
-            sets[i] = snapshot->sets[i];
-            continue;
-        }
-#endif
+    for (size_t i = 0; i < Layout::tableCount; ++i)
         sets[i] = tables[i].descriptorSet;
-    }
     sets[Layout::parameterSet] = parameters;
     vkCmdBindDescriptorSets(command, point, layout, 0, Layout::tableCount + uint32_t(parameters != VK_NULL_HANDLE),
                             sets.data(), 0, nullptr);
 }
-
-#ifdef HORIZON_ENABLE_HELICON
-void BindingSnapshot::writeParameters(std::span<uint8_t> pushConstants, std::span<uint8_t> uniformBytes) const
-{
-    for (const auto& binding : values)
-    {
-        if (binding.fixedSlot != UINT32_MAX) continue;
-        const auto target = binding.uniform ? uniformBytes : pushConstants;
-        if (binding.offset > target.size() || binding.size > target.size() - binding.offset) continue;
-        uint32_t stored{};
-        std::memcpy(&stored, target.data() + binding.offset, sizeof(stored));
-        if (stored != pendingDescriptorIndex) continue;
-        const int32_t index = binding.privateSlot == UINT32_MAX ? descriptorIndex(binding) : static_cast<int32_t>(binding.privateSlot);
-        if (index < 0) throw std::runtime_error("Pipeline descriptors have not been prepared");
-        std::memcpy(target.data() + binding.offset, &index, sizeof(index));
-    }
-}
-#endif
 
 std::vector<uint8_t> copyParameterBytes(const uint8_t* data, size_t size)
 {
@@ -630,9 +313,6 @@ void BindingSnapshot::captureRuntime(VkPipelineStageFlags2 stages, std::vector<u
 void BindingSnapshot::resolveResourceUses(ResourceAccessList& result) const
 {
     auto expected = runtimeUses.size();
-#ifdef HORIZON_ENABLE_HELICON
-    expected += values.size();
-#endif
     for (const auto& table : bufferTables) expected += table->entries.size() + 1;
     if (expected > 8) result.uses.reserve(result.uses.size() + expected);
     if (!scenes.empty()) resolveScenes(result);
@@ -643,17 +323,12 @@ void BindingSnapshot::resolveResourceUses(ResourceAccessList& result) const
         for (const auto& entry : table->entries)
             result.buffer(*ResourceManager::get(entry.buffer), runtimeStages, entry.access);
     }
-    const auto resolve = [&](const PipelineResource& resource, VkPipelineStageFlags2 stages, VkAccessFlags2 access) {
-        if (const auto* buffer = std::get_if<HardwareBuffer>(&resource))
-            result.buffer(*ResourceManager::get(*buffer), stages, access);
+    for (const auto& use : runtimeUses) {
+        if (const auto* buffer = std::get_if<HardwareBuffer>(&use.resource))
+            result.buffer(*ResourceManager::get(*buffer), runtimeStages, use.access);
         else {
-            auto* image = ResourceManager::get(std::get<HardwareImage>(resource));
-            result.image(*image, stages, access, VK_IMAGE_LAYOUT_GENERAL, imageViewRange(*image));
+            auto* image = ResourceManager::get(std::get<HardwareImage>(use.resource));
+            result.image(*image, runtimeStages, use.access, VK_IMAGE_LAYOUT_GENERAL, imageViewRange(*image));
         }
-    };
-    for (const auto& use : runtimeUses) resolve(use.resource, runtimeStages, use.access);
-#ifdef HORIZON_ENABLE_HELICON
-    for (const auto& binding : values)
-        if (binding.access) resolve(binding.resource, binding.stages, binding.access);
-#endif
+    }
 }

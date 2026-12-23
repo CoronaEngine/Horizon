@@ -25,17 +25,7 @@ if(HORIZON_BUILD_OCARINA)
     include(OcarinaShaderLibrary)
 endif()
 
-if(HORIZON_BUILD_TOOLS)
-    _horizon_alias_target(horizon::pfr pfr::pfr)
-    _horizon_alias_target(horizon::spirv_tools_link SPIRV-Tools-link)
-    include(horizon_runtime_deps)
-    include(HeliconShaderCompile)
-endif()
-
 add_subdirectory(src)
-if(HORIZON_BUILD_TOOLS)
-    add_subdirectory(tools)
-endif()
 add_subdirectory(src/hotfix)
 
 if(HORIZON_BUILD_OCARINA_TESTS)

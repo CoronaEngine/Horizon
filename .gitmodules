@@ -2,10 +2,6 @@
 	path = third_party/ktm
 	url = https://github.com/YGXXD/ktm.git
 	shallow = true
-[submodule "third_party/pfr"]
-	path = third_party/pfr
-	url = https://github.com/boostorg/pfr.git
-	shallow = true
 [submodule "third_party/fmt"]
 	path = third_party/fmt
 	url = https://github.com/fmtlib/fmt.git
@@ -29,14 +25,6 @@
 [submodule "third_party/stb"]
 	path = third_party/stb
 	url = https://github.com/nothings/stb.git
-	shallow = true
-[submodule "third_party/spirv-tools"]
-	path = third_party/spirv-tools
-	url = https://github.com/KhronosGroup/SPIRV-Tools.git
-	shallow = true
-[submodule "third_party/spirv-headers"]
-	path = third_party/spirv-headers
-	url = https://github.com/KhronosGroup/SPIRV-Headers.git
 	shallow = true
 [submodule "third_party/vulkan-memory-allocator"]
 	path = third_party/vulkan-memory-allocator

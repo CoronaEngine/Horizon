@@ -1,8 +1,5 @@
 #include "Horizon.h"
 #include "HardwareWrapper/HardwareVulkan/HardwareExecutorVulkan.h"
-#ifdef HORIZON_ENABLE_HELICON
-#include "HardwareWrapper/PipelineVulkan/HeliconRasterPipeline.h"
-#endif
 #include <stdexcept>
 
 HardwareExecutor::DeviceMemoryStats HardwareExecutor::deviceMemoryStats()
@@ -28,48 +25,7 @@ HardwareExecutor& HardwareExecutor::operator<<(Command command)
     if (gpu && gpu->type == CommandRecordVulkan::ExecutorType::Invalid)
         return *this;
 
-#ifdef HORIZON_ENABLE_HELICON
-    using Draw = Command::Impl::PulledDraw;
-    auto* draw = gpu ? dynamic_cast<Draw*>(gpu->command) : nullptr;
-    if (!draw) {
-        pending.push_back(std::move(entry));
-        return *this;
-    }
-
-    Draw* previous = nullptr;
-    if (!draw->startsPass && !pending.empty()) {
-        if (const auto* last = std::get_if<RecordedCommand>(&pending.back()))
-            previous = dynamic_cast<Draw*>(last->command);
-    }
-
-    const bool continuesPass = previous && previous->sameAttachments(*draw);
-    if (continuesPass) {
-        if (draw->drawCount > UINT32_MAX - previous->drawCount)
-            throw std::length_error("Raster pass exceeds the draw index range");
-        if (previous->canMerge(*draw)) {
-            previous->groups.push_back(draw->groups.front());
-            previous->groups.back().root.drawBase = previous->drawCount;
-            previous->drawCount += draw->drawCount;
-            return *this;
-        }
-    }
-
-    // A queued pass may acquire more draws. Keep any saved command independent.
-    if (gpu->owner.use_count() > 1) {
-        auto queued = std::make_shared<Draw>(*draw);
-        draw = queued.get();
-        gpu->command = draw;
-        gpu->owner = std::move(queued);
-    }
     pending.push_back(std::move(entry));
-    if (continuesPass) {
-        draw->pass = {.loadColor = true, .loadDepth = static_cast<bool>(draw->depthImage)};
-        draw->groups.front().root.drawBase = previous->drawCount;
-        draw->drawCount += previous->drawCount;
-    }
-#else
-    pending.push_back(std::move(entry));
-#endif
     return *this;
 }
 

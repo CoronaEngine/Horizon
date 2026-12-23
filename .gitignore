@@ -80,8 +80,6 @@ _deps/
 ehthumbs.db
 Thumbs.db
 
-/src/Helicon/Compiler/HardcodeShaders/
-
 # Thoth local dashboard/runtime cache
 /research.db
 /research.db-*
