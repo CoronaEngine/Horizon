@@ -14,9 +14,8 @@ TraceCapabilities trace_capabilities(const TargetCapabilities &caps) {
         return {.ray_query = caps.rayQuery, .ray_tracing_pipeline = caps.rayTracingPipeline};
     return {.software = caps.bufferDeviceAddress && caps.shaderInt64};
 }
-ShaderExecutionMode select_mode(const Function &function, ShaderCompileOptions options,
-                                const TargetCapabilities &caps, const string &name) {
-    const auto requirements = analyze_function_requirements(function);
+static ShaderExecutionMode select_mode(const FunctionRequirements &requirements, ShaderCompileOptions options,
+                                       const TargetCapabilities &caps, const string &name) {
     if (requirements.uses_subgroup && (!caps.subgroupBasic ||
         (requirements.uses_subgroup_arithmetic && !caps.subgroupArithmetic) ||
         (requirements.uses_subgroup_ballot && !caps.subgroupBallot)))
@@ -44,6 +43,11 @@ ShaderExecutionMode select_mode(const Function &function, ShaderCompileOptions o
     }
 }
 
+
+ShaderExecutionMode select_mode(const Function &function, ShaderCompileOptions options,
+                                const TargetCapabilities &caps, const string &name) {
+    return select_mode(analyze_function_requirements(function), options, caps, name);
+}
 
 namespace detail {
 
@@ -142,7 +146,8 @@ shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabil
                                     ShaderCompileOptions options, const string &name) {
     if (!fn || fn->has_raster_interface()) throw std::invalid_argument("Expected a compute kernel");
     auto kernel = std::make_shared<KernelCode>(fn);
-    kernel->mode = select_mode(*fn, options, caps, name);
+    const auto requirements = analyze_function_requirements(*fn, options.reuse_static_program);
+    kernel->mode = select_mode(requirements, options, caps, name);
     kernel->limits = caps.maxGroupCount;
     auto compiler = shader_compiler(caps);
     const bool native = kernel->mode == ShaderExecutionMode::RayTracingPipeline;
@@ -166,7 +171,7 @@ shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabil
         kernel->sampled_texture_inputs = options.sampled_texture_inputs;
     }
     // The argument block can reuse set 3 only when no explicit uniforms occupy it.
-    const bool pruned = AstToSlangSource::has_host_branches(*fn);
+    const bool pruned = requirements.has_host_branches;
     if (options.prefer_uniform_arguments && kernel->mode == ShaderExecutionMode::Compute &&
         !pruned && !kernel->layout.is_inline() && !kernel->uniforms.value_size) {
         const auto bytes = mem_offset(kernel->layout.extent, 16u);
@@ -177,7 +182,7 @@ shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabil
         if (native) throw std::invalid_argument("Branch pruning is unsupported with native ray tracing");
         kernel->pruned = compiler->compile_pruned_stage(*fn, group, context);
     } else
-        kernel->variants.emplace("", kernel->make_variant(compiler->compile_program(*fn, group, context), ""));
+        kernel->variants.emplace("", kernel->make_variant(compiler->compile_program(*fn, group, context, &requirements), ""));
     return kernel;
 }
 

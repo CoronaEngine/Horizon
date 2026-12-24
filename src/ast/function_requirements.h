@@ -9,6 +9,8 @@ namespace ocarina {
 class Function;
 
 struct FunctionRequirements {
+    bool has_host_branches{};
+    uint64_t expression_types{};
     bool uses_trace{};
     bool requires_compute_workgroups{};
     bool uses_warp{};
@@ -20,6 +22,6 @@ struct FunctionRequirements {
     vector<std::shared_ptr<const ShaderLibrary>> libraries;
 };
 
-[[nodiscard]] OC_AST_API FunctionRequirements analyze_function_requirements(const Function &function) noexcept;
+[[nodiscard]] OC_AST_API FunctionRequirements analyze_function_requirements(const Function &function, bool collect_types = false) noexcept;
 
 }// namespace ocarina

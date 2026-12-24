@@ -9,6 +9,7 @@ namespace {
 class RequirementVisitor final : private StmtVisitor, private ExprVisitor {
 private:
     FunctionRequirements result_;
+    bool collect_types_{};
     unordered_set<const Expression *> expressions_;
     const Function *current_{};
     set<std::pair<const Function *, string>> recorded_;
@@ -52,7 +53,12 @@ private:
     }
 
     void expression(const Expression *e) {
-        if (e && expressions_.insert(e).second) e->accept(*this);
+        if (!e || !expressions_.insert(e).second) return;
+        // The ordinary expression hash does not always include the result type
+        // (e.g. the destination of a cast). Preserve it for program reuse.
+        if (collect_types_)
+            result_.expression_types = hash64(result_.expression_types, e->tag(), e->type() ? e->type()->hash() : 0ull);
+        e->accept(*this);
     }
     void visit(const CallExpr *e) override {
         const auto op = e->call_op();
@@ -99,6 +105,7 @@ private:
         expression(s->rhs());
     }
     void visit(const IfStmt *s) override {
+        result_.has_host_branches |= s->has_condition_detector();
         expression(s->condition());
         s->true_branch()->accept(*this);
         s->false_branch()->accept(*this);
@@ -124,7 +131,8 @@ private:
     void visit(const CommentStmt *) override {}
 
 public:
-    FunctionRequirements analyze(const Function &entry) {
+    FunctionRequirements analyze(const Function &entry, bool collect_types) {
+        collect_types_ = collect_types;
         function(entry);
         // Module order must be independent of the order in which callables were visited.
         result_.libraries.reserve(libraries_.size());
@@ -135,8 +143,8 @@ public:
 
 }// namespace
 
-FunctionRequirements analyze_function_requirements(const Function &function) noexcept {
-    return RequirementVisitor{}.analyze(function);
+FunctionRequirements analyze_function_requirements(const Function &function, bool collect_types) noexcept {
+    return RequirementVisitor{}.analyze(function, collect_types);
 }
 
 }// namespace ocarina

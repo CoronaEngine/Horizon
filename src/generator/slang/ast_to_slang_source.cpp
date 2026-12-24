@@ -311,40 +311,6 @@ void collect_branch_locals(const Statement *statement, std::set<uint> &locals) n
     }
 }
 
-bool scope_has_host_branch(const ScopeStmt *scope) noexcept;
-
-bool statement_has_host_branch(const Statement *statement) noexcept {
-    if (statement == nullptr) return false;
-    switch (statement->tag()) {
-        case Statement::Tag::SCOPE:
-            return scope_has_host_branch(static_cast<const ScopeStmt *>(statement));
-        case Statement::Tag::IF: {
-            const auto *if_stmt = static_cast<const IfStmt *>(statement);
-            if (if_stmt->has_condition_detector()) return true;
-            return statement_has_host_branch(static_cast<const Statement *>(if_stmt->true_branch())) ||
-                   statement_has_host_branch(static_cast<const Statement *>(if_stmt->false_branch()));
-        }
-        case Statement::Tag::LOOP:
-            return scope_has_host_branch(static_cast<const LoopStmt *>(statement)->body());
-        case Statement::Tag::FOR:
-            return scope_has_host_branch(static_cast<const ForStmt *>(statement)->body());
-        case Statement::Tag::SWITCH:
-            return scope_has_host_branch(static_cast<const SwitchStmt *>(statement)->body());
-        case Statement::Tag::SWITCH_CASE:
-            return scope_has_host_branch(static_cast<const SwitchCaseStmt *>(statement)->body());
-        case Statement::Tag::SWITCH_DEFAULT:
-            return scope_has_host_branch(static_cast<const SwitchDefaultStmt *>(statement)->body());
-        default: return false;
-    }
-}
-
-bool scope_has_host_branch(const ScopeStmt *scope) noexcept {
-    for (const Statement *statement : scope->statements()) {
-        if (statement_has_host_branch(statement)) return true;
-    }
-    return false;
-}
-
 // A host-if branch becomes a separate function, so control flow that would
 // cross that function boundary is not representable. Bare returns are
 // representable as a boolean return from the branch function: the caller then
@@ -757,11 +723,7 @@ void AstToSlangSource::emit(const Function &function) noexcept {
 // ── Branch pruning (split Slang modules) ─────────────────────────────────────
 
 bool AstToSlangSource::has_host_branches(const Function &function) noexcept {
-    auto requirements = analyze_function_requirements(function);
-    for (const Function *reachable : requirements.reachable_functions) {
-        if (scope_has_host_branch(reachable->body())) return true;
-    }
-    return false;
+    return analyze_function_requirements(function).has_host_branches;
 }
 
 EmittedSlangPrunedStage AstToSlangSource::generate_pruned(

@@ -2,6 +2,7 @@
 #include "spirv_target.h"
 
 #include "ast_to_slang_source.h"
+#include "ast/function_requirements.h"
 #include "core/util/switch_profile.h"
 #include "core/util/util.h"
 #include <algorithm>
@@ -585,7 +586,8 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode,
 }
 
 ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uint3 workgroup_size,
-                                                      const ShaderCompilationContext &context) const noexcept {
+                                                      const ShaderCompilationContext &context,
+                                                      const FunctionRequirements *requirements) const noexcept {
     OC_ERROR_IF(function.has_raster_interface(),
                 "Raster shader compilation requires a raster pipeline");
     switch_profile::Scope profile{"SlangShaderCompiler::compile_program", "slang"};
@@ -596,19 +598,37 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
     OC_ERROR_IF(query && !config_.has_ray_query, "Slang ray query unavailable on device");
     OC_ERROR_IF(native && !config_.has_ray_tracing_pipeline, "Slang native ray tracing pipeline unavailable on device");
     const char *label = mode_label(mode);
+    const auto builtins = builtin_hash(config_.builtin_directory);
+    const auto defines = shader_defines(config_, context.options, mode, workgroup_size);
+    const auto cache_dir = config_.cache_directory / "slang_cache";
+    const bool reuse = context.options.reuse_static_program && !native && requirements && !requirements->has_host_branches;
+    uint64_t identity{};
+    if (reuse) {
+        // Code, not captured addresses, determines the module. The caller builds
+        // a fresh KernelCode (including its descriptor layout) on every edit.
+        const auto &libs = requirements->libraries;
+        const auto dependencies = FloatControls{config_, false}.cache_key(builtins, global_for(libs), libs);
+        identity = hash64(function.hash(), requirements->expression_types, function.grid_dim(),
+                          context.argument_uniform_bytes, context.description, mode, defines, dependencies);
+        if (auto it = compute_files_.find(identity); it != compute_files_.end()) {
+            auto spirv = read_spirv(cache_dir / (it->second + ".spv"));
+            if (!spirv.empty()) {
+                OC_INFO_FORMAT("shader SPIR-V program reuse: {}.spv", it->second);
+                return {mode, {{ShaderStage::Compute, "main", std::move(spirv)}}};
+            }
+            compute_files_.erase(it);
+        }
+    }
     auto [body, function_name, requires_half_rte, libraries] = AstToSlangSource::generate(
         function, context, config_.code_obfuscation, config_.supports_warp32);
     OC_ERROR_IF(body.empty(), "Slang source missing for ", function_name);
     const FloatControls controls{config_, requires_half_rte};
-    const string source = shader_defines(config_, context.options, mode, workgroup_size) +
-                          device_builtins() + body;
-    const auto builtins = builtin_hash(config_.builtin_directory);
+    const string source = defines + device_builtins() + body;
     const auto stages = native ? span<const Stage>(native_stages) : span<const Stage>(compute_stages);
     auto key = hash64(controls.cache_key(builtins, global_for(libraries), libraries),
                       source, context.description, string_view(label));
     for (const auto &stage : stages) key = hash64(key, stage.stage, string_view(stage.entry));
     const string program_key = ocarina::format("{}_{}_{:x}", function_name, label, key);
-    const auto cache_dir = config_.cache_directory / "slang_cache";
     fs::create_directories(cache_dir);
     Slang::ComPtr<slang::ISession> session;
     Slang::ComPtr<slang::IModule> module;
@@ -636,6 +656,10 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
             OC_INFO_FORMAT("task Slang compile {}.slang is take {} ms", name, ms);
         } else {
             OC_INFO_FORMAT("shader SPIR-V cache hit: {}.spv", name);
+        }
+        if (reuse) {
+            if (compute_files_.size() >= 64u) compute_files_.clear();
+            compute_files_.emplace(identity, name);
         }
         program.modules.push_back({stage.stage, stage.entry, std::move(spirv)});
     }

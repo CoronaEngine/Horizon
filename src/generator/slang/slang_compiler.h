@@ -12,6 +12,8 @@ namespace slang { struct IGlobalSession; struct ISession; }
 
 namespace ocarina {
 
+struct FunctionRequirements;
+
 using ShaderLibraries = vector<std::shared_ptr<const ShaderLibrary>>;
 
 // Resolved once from the public hardware capabilities. Compilation and cache
@@ -67,6 +69,8 @@ private:
     mutable slang::IGlobalSession *global_session_{};
     mutable slang::IGlobalSession *library_global_session_{};
     mutable std::array<slang::ISession *, 4> sessions_{};
+    // Protected by compile_mutex_. No captured resources or native handles.
+    mutable unordered_map<uint64_t, string> compute_files_;
 
     slang::ISession *acquire_session(ShaderExecutionMode mode, const ShaderLibraries &libraries) const noexcept;
     slang::IGlobalSession *global_for(const ShaderLibraries &libraries) const noexcept;
@@ -82,7 +86,8 @@ public:
     ~SlangShaderCompiler() noexcept;
 
     [[nodiscard]] ShaderProgram compile_program(const Function &function, uint3 workgroup_size,
-                                                  const ShaderCompilationContext &context) const noexcept;
+                                                  const ShaderCompilationContext &context,
+                                                  const FunctionRequirements *requirements = nullptr) const noexcept;
 
     // Compile the vertex/fragment pair the Ocarina raster code generator emits.
     // The returned program holds one module per stage in that order.

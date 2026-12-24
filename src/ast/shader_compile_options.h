@@ -26,6 +26,8 @@ struct ShaderCompileOptions {
     // Prefer the uniform buffer for compute arguments that exceed push constants.
     // An explicit uniform block or a device size limit keeps the address path.
     bool prefer_uniform_arguments = false;
+    // Static compute only. Index previous disk entries by the typed function graph.
+    bool reuse_static_program = false;
 };
 
 enum class ShaderExecutionMode {
