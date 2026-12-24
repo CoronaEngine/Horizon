@@ -108,17 +108,25 @@ void test_transforms(bool software, bool allow_update) {
     auto program = compile_kernel(kernel, ComputePipeline<>::capabilities(), "transform-update");
     HardwareBuffer output(1, sizeof(TriangleHit), test::storage);
     auto run = [&](const auto &pipeline) {
-        auto trace = [&](float x) {
+        auto record = [&](HardwareExecutor &executor, float x) {
             const auto args = program.encode(1u, scene, x, output);
             for (const auto &part : args.parts)
-                gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
-                                         args.arguments, args.address_offset, args.pointers);
+                executor << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
+                                              args.arguments, args.address_offset, args.pointers);
+        };
+        auto read_hit = [&] {
             TriangleHit actual{};
-            gpu.commit().wait();
             expect(output.copyToData(&actual, sizeof(actual)), "failed to read output");
             return actual;
         };
+        auto trace = [&](float x) {
+            record(gpu, x);
+            gpu.commit().wait();
+            return read_hit();
+        };
         expect_hit(trace(0.f), 0u, 0u, make_float2(.3f), "initial cube transform");
+        HardwareExecutor delayed;
+        if (!software && allow_update) record(delayed, 0.f);
 
         auto change_transform = [&](size_t index, float x) {
             transforms[index] = transform::translation<H>(x, 0.f, 0.f);
@@ -138,6 +146,28 @@ void test_transforms(bool software, bool allow_update) {
         change_transform(0, 0.f);
         expect_miss(trace(10.f), "stale translated cube");
         expect_hit(trace(0.f), 0u, 0u, make_float2(.3f), "restored cube transform");
+
+        if (!software && allow_update) {
+            // Queue two distinct updates before submission, then replay the
+            // first build while another executor still holds the initial TLAS.
+            transforms[0] = transform::translation<H>(4.f, 0.f, 0.f);
+            auto replay = tlas.update(test::instances(mesh, transforms), tlas);
+            auto first = Accel{tlas};
+            gpu << replay;
+            change_transform(0, 8.f);
+            expect_hit(trace(8.f), 0u, 0u, make_float2(.3f), "second queued update");
+            scene = first;
+            expect_hit(trace(4.f), 0u, 0u, make_float2(.3f), "first queued update lost its input");
+            change_transform(0, 12.f);
+            expect_hit(trace(12.f), 0u, 0u, make_float2(.3f), "update with retained bindings");
+            gpu << replay;
+            scene = first;
+            expect_hit(trace(4.f), 0u, 0u, make_float2(.3f), "replayed update lost its input");
+            delayed.commit().wait();
+            expect_hit(read_hit(), 0u, 0u, make_float2(.3f), "recorded trace lost its original TLAS");
+            change_transform(0, 0.f);
+            expect_hit(trace(0.f), 0u, 0u, make_float2(.3f), "restored after queued updates");
+        }
 
         // The new instance shares the original BLAS. A refit is invalid if
         // the instance count changed or the original build disallowed updates.

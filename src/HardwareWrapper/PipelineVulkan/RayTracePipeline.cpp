@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -80,23 +81,57 @@ struct RayBuffer {
             mapped, ResourceManager::AllocationPolicy::Automatic, true);
     }
 };
+
+struct AccelStorage {
+    VkAccelerationStructureKHR handle{};
+    VkDeviceAddress address{};
+    RayBuffer<> storage;
+
+    void swapStorage(AccelStorage& other)
+    {
+        std::swap(handle, other.handle);
+        std::swap(address, other.address);
+        std::swap(storage.value, other.storage.value);
+    }
+
+    ~AccelStorage() {
+        if (handle) {
+            auto& device = *storage.value.device;
+            device.getFeaturesUtils().destroyAS(device.getLogicalDevice(), handle, nullptr);
+        }
+    }
+};
+
+// Keep at most one idle destination and one set of build buffers per TLAS.
+// Descriptors and queued commands retain versions, not these free resources.
+struct TlasCache {
+    std::mutex mutex;
+    size_t peakInstances{};
+    AccelStorage spare;
+    RayBuffer<> input, scratch;
+};
 }
 
 template<class... Stages>
-struct RayTracePipeline<Stages...>::AccelerationStructure::Impl {
-    VkAccelerationStructureKHR handle{};
+struct RayTracePipeline<Stages...>::AccelerationStructure::Impl : AccelStorage {
     VkQueryPool compactedSize{};
-    VkDeviceAddress address{};
     VkAccelerationStructureTypeKHR type{};
     bool updateAllowed{};
     bool preferFastBuild{};
     uint32_t instanceCount{};
-    RayBuffer<> storage;
+    std::shared_ptr<TlasCache> cache;
     std::vector<AccelerationStructure> geometries;
 
     void allocate(VkAccelerationStructureTypeKHR kind, VkDeviceSize bytes)
     {
         type = kind;
+        if (cache) {
+            std::lock_guard lock(cache->mutex);
+            if (cache->spare.handle && cache->spare.storage.value.elementSize >= bytes) {
+                swapStorage(cache->spare);
+                return;
+            }
+        }
         storage.allocate(bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
         auto& device = *storage.value.device;
         const auto& caps = device.getFeaturesUtils();
@@ -111,10 +146,13 @@ struct RayTracePipeline<Stages...>::AccelerationStructure::Impl {
     }
 
     ~Impl() {
-        if (handle) {
-            auto& device = *storage.value.device;
-            if (compactedSize) vkDestroyQueryPool(device.getLogicalDevice(), compactedSize, nullptr);
-            device.getFeaturesUtils().destroyAS(device.getLogicalDevice(), handle, nullptr);
+        if (compactedSize) vkDestroyQueryPool(storage.value.device->getLogicalDevice(), compactedSize, nullptr);
+        // A captured dispatch can outlive its build. Only the last reference
+        // retires the target; the cache never retains the old BLAS references.
+        if (cache && handle) {
+            std::lock_guard lock(cache->mutex);
+            if (storage.value.elementSize > cache->spare.storage.value.elementSize)
+                swapStorage(cache->spare);
         }
     }
 };
@@ -157,6 +195,33 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
     VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     VkAccelerationStructureBuildRangeInfoKHR range{};
 
+    ~BuildAS() override
+    {
+        // Input and scratch belong to the command, including any replay or
+        // in-flight submission. They can be reused before the TLAS retires.
+        if (const auto& cache = target->cache) {
+            std::lock_guard lock(cache->mutex);
+            if (input.value.elementSize > cache->input.value.elementSize)
+                std::swap(input.value, cache->input.value);
+            if (scratch.value.elementSize > cache->scratch.value.elementSize)
+                std::swap(scratch.value, cache->scratch.value);
+        }
+    }
+
+    void acquireBuildBuffer(RayBuffer<>& buffer, RayBuffer<> TlasCache::*slot,
+                            VkDeviceSize bytes, VkBufferUsageFlags usage, bool mapped = false)
+    {
+        if (const auto& cache = target->cache) {
+            std::lock_guard lock(cache->mutex);
+            auto& spare = (*cache).*slot;
+            if (spare.value.elementSize >= bytes) {
+                std::swap(buffer.value, spare.value);
+                return;
+            }
+        }
+        buffer.allocate(bytes, usage, mapped);
+    }
+
     Entry queueEntry(std::shared_ptr<HardwareExecutor::Command::Impl> owner) override
     {
         // Rebuilding the source could invalidate the size used by a queued compact copy.
@@ -198,7 +263,8 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
         const auto scratchBytes = source.impl_ ? sizes.updateScratchSize : sizes.buildScratchSize;
         if (scratchBytes) {
             const auto alignment = caps.accelerationStructureProperties.minAccelerationStructureScratchOffsetAlignment;
-            scratch.allocate(scratchBytes + alignment - 1, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            acquireBuildBuffer(scratch, &TlasCache::scratch, scratchBytes + alignment - 1,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
             info.scratchData.deviceAddress = alignUp(address(scratch.value), alignment);
         }
     }
@@ -374,6 +440,23 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::bu
 
     auto build = std::make_shared<HardwareExecutor::Command::Impl::BuildAS>();
     if (source) build->source = *source;
+    if (allowUpdate) {
+        const auto& previous = source ? source->impl_ : impl_;
+        auto& cache = build->target->cache;
+        if (previous && previous->cache) {
+            std::lock_guard lock(previous->cache->mutex);
+            // Release the high-water mark after a large scene shrinks, even
+            // when the editor removes just one instance at a time.
+            if (instances.size() * 2 >= previous->cache->peakInstances) {
+                cache = previous->cache;
+                cache->peakInstances = std::max(cache->peakInstances, instances.size());
+            }
+        }
+        if (!cache) {
+            cache = std::make_shared<TlasCache>();
+            cache->peakInstances = instances.size();
+        }
+    }
     build->target->updateAllowed = allowUpdate;
     build->target->preferFastBuild = preferFastBuild;
     build->target->instanceCount = static_cast<uint32_t>(instances.size());
@@ -400,7 +483,7 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::bu
     data.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
     // Vulkan also requires a valid input address for zero active primitives.
     const size_t bytes = std::max<size_t>(native.size(), 1) * sizeof(VkAccelerationStructureInstanceKHR);
-    build->input.allocate(bytes, buildInput, true);
+    build->acquireBuildBuffer(build->input, &TlasCache::input, bytes, buildInput, true);
     if (!native.empty()) build->input.value.resourceManager->writeMapped(build->input.value, native.data(), bytes);
     data.data.deviceAddress = address(build->input.value);
     build->allocate(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, static_cast<uint32_t>(instances.size()), allowCompaction);

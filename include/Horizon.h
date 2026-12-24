@@ -554,7 +554,7 @@ struct RayTracePipeline
         // Static builds with allowCompaction are single-use. After commit().wait(), queue a smaller copy.
         // Existing handles and TLAS references keep the original. Zero savings returns a no-op.
         [[nodiscard]] HardwareExecutor::Command compact(uint64_t* savedBytes = nullptr);
-        // Refit from a retained, update-enabled TLAS into a new allocation.
+        // Refit from a retained, update-enabled TLAS into separate storage.
         [[nodiscard]] HardwareExecutor::Command update(std::span<const Instance> instances, const AccelerationStructure& source);
         [[nodiscard]] HardwareExecutor::Command build(const HardwareBuffer& vertices, const HardwareBuffer& indices,
                                                       TriangleRange range);
