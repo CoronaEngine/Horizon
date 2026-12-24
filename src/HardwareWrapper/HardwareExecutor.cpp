@@ -31,9 +31,20 @@ HardwareExecutor& HardwareExecutor::operator<<(Command command)
 
 HardwareExecutor& HardwareExecutor::commit()
 {
+    return commit({});
+}
+
+HardwareExecutor& HardwareExecutor::commit(std::shared_ptr<const void> owner)
+{
     auto& state = HardwareBackendAccess::state(*this);
     auto& pending = state.pending;
     auto& executor = state.backend;
+    // A display command can split this commit into several native submissions.
+    struct SubmissionScope {
+        HardwareExecutorVulkan& executor;
+        ~SubmissionScope() { executor.submissionOwner.reset(); }
+    } scope{executor};
+    executor.submissionOwner = std::move(owner);
     while (!pending.empty()) {
         size_t count = 0;
         while (count < pending.size() && std::holds_alternative<RecordedCommand>(pending[count]))

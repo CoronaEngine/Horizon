@@ -3,14 +3,15 @@
 #include <algorithm>
 
 #include "HardwareUtilsVulkan.h"
+#include "HardwareVulkan/HardwareExecutorVulkan.h"
 
 #include <volk.h>
 
 HardwareContext &getHardwareContext()
 {
 #ifdef _WIN32
-    // A DLL's static destructors run under the loader lock, where waiting on
-    // retirement threads or calling a partially unloaded Vulkan loader is unsafe.
+    // A DLL's static destructors run under the loader lock, where calling
+    // a partially unloaded Vulkan loader is unsafe.
     static const bool inDll = [] {
         HMODULE module{};
         return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -108,15 +109,62 @@ HardwareContext::HardwareContext()
     CFW_LOG_DEBUG("Hardware Context initialized with {} device(s)", hardwareUtils.size());
 }
 
+HardwareContext::HardwareUtils::HardwareUtils() = default;
+HardwareContext::HardwareUtils::~HardwareUtils() = default;
+
+void HardwareContext::HardwareUtils::adoptSubmissions(std::list<DeferredRelease>& submissions) noexcept
+{
+    std::lock_guard lock(submissionsMutex);
+    orphanedSubmissions.splice(orphanedSubmissions.end(), submissions);
+    hasOrphans.store(true, std::memory_order_release);
+}
+
+void HardwareContext::HardwareUtils::collectCompletedSubmissions() noexcept
+{
+    while (hasOrphans.load(std::memory_order_acquire))
+    {
+        // A resource deleter may re-enter the executor. Release owners outside
+        // the lock and avoid allocating a temporary list on the recovery path.
+        DeferredRelease ready;
+        std::lock_guard lock(submissionsMutex);
+        const auto it = std::find_if(orphanedSubmissions.begin(), orphanedSubmissions.end(),
+                                     [](const auto& batch) { return batch.point.completed(); });
+        if (it == orphanedSubmissions.end()) return;
+        ready = std::move(*it);
+        orphanedSubmissions.erase(it);
+        hasOrphans.store(!orphanedSubmissions.empty(), std::memory_order_release);
+    }
+}
+
 HardwareContext::~HardwareContext()
 {
-    for (auto &utils : hardwareUtils)
+    // A cross-device transfer can own imports on both devices. Quiesce every
+    // queue before destroying any submitted owners, allocator or device.
+    for (auto& utils : hardwareUtils)
     {
-        if (utils)
+        const auto result = utils->deviceManager.waitIdle();
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
         {
-            utils->resourceManager.cleanUpResourceManager();
-            utils->deviceManager.cleanUpDeviceManager();
+            // Neither device nor queue waits established completion. At process
+            // exit keep all dependent native objects alive rather than free
+            // memory still in use by a device.
+            std::fprintf(stderr, "GPU shutdown wait failed (%d), abandoning live devices.\n", static_cast<int>(result));
+            for (auto& live : hardwareUtils) live->shutdownHold = live;
+            return;
         }
+    }
+    // Release outside list operations. A host dependency may itself own an
+    // executor, whose destructor can re-enter collection or hand off more work.
+    for (auto& utils : hardwareUtils)
+        while (!utils->orphanedSubmissions.empty())
+        {
+            auto batch = std::move(utils->orphanedSubmissions.front());
+            utils->orphanedSubmissions.pop_front();
+        }
+    for (auto& utils : hardwareUtils)
+    {
+        utils->resourceManager.cleanUpResourceManager();
+        utils->deviceManager.cleanUpDeviceManager();
     }
 
     hardwareUtils.clear();

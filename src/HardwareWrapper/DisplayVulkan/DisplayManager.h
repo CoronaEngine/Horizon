@@ -39,7 +39,6 @@ class DisplayManager
 
     // 交换链资源
     std::vector<VkImage> swapChainImages;
-    ResourceManager::ImageHardwareWrap displayImage{};
 
     // 同步对象
     std::vector<VkSemaphore> imageAvailableSemaphores;
@@ -51,14 +50,9 @@ class DisplayManager
     uint32_t blitQueueFamily{};
     std::shared_ptr<HardwareContext::HardwareUtils> displayDevice;
 
-    // 跨设备传输资源
-    size_t hostBufferAlignment = alignof(std::max_align_t);
-    void *hostBufferPtr = nullptr;
-    ResourceManager::BufferHardwareWrap srcStaging{};
-    ResourceManager::BufferHardwareWrap dstStaging{};
-
-    // 执行器
-    SubmissionPoint sourceCopy;
+    // Both submissions retain the imports, their shared host storage and the blit image.
+    struct CrossDeviceTransfer;
+    std::shared_ptr<CrossDeviceTransfer> transfer;
     std::unique_ptr<HardwareExecutorVulkan> displayDeviceExecutor;
 
     // 内部方法
@@ -71,6 +65,5 @@ class DisplayManager
     void recreateSwapChain();
 
     void cleanupSyncObjects();
-    void cleanupCrossDeviceTransfer();
     void setupCrossDeviceTransfer(const ResourceManager::ImageHardwareWrap &sourceImage);
 };

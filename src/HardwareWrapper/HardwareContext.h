@@ -1,16 +1,35 @@
 ﻿#pragma once
 
+#include <atomic>
+#include <list>
+#include <mutex>
+
 #include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
 
 class DisplayManager;
+struct DeferredRelease;
 
 struct HardwareContext
 {
   public:
     struct HardwareUtils
     {
+        HardwareUtils();
+        ~HardwareUtils();
         DeviceManager deviceManager;
         ResourceManager resourceManager;
+
+        // Only executors whose final host wait failed need to hand off batches.
+        void adoptSubmissions(std::list<DeferredRelease>& submissions) noexcept;
+        void collectCompletedSubmissions() noexcept;
+
+      private:
+        friend struct HardwareContext;
+        std::mutex submissionsMutex;
+        std::list<DeferredRelease> orphanedSubmissions;
+        std::atomic_bool hasOrphans{false};
+        // Reserved for an unrecoverable failure to quiesce devices at exit.
+        std::shared_ptr<HardwareUtils> shutdownHold;
     };
 
     HardwareContext();

@@ -79,6 +79,36 @@ void DeviceManager::initDeviceManager(const CreateCallback &createCallback, cons
     CFW_LOG_DEBUG("Transfer Queue Count: {}", transferQueues.size());
 }
 
+VkResult DeviceManager::waitIdle() noexcept
+{
+    if (!logicalDevice) return VK_SUCCESS;
+    // createQueueUtils places each physical queue in exactly one of these
+    // groups. Serialize device-wide waits with both submission and present.
+    const auto groups = {&graphicsQueues, &computeQueues, &transferQueues};
+    for (auto* queues : groups)
+        for (auto& queue : *queues)
+            queue.queueMutex->lock();
+
+    auto result = vkDeviceWaitIdle(logicalDevice);
+    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+    {
+        // A failed host wait does not establish completion. Try the individual
+        // queues before giving up, without allocating during teardown.
+        result = VK_SUCCESS;
+        for (auto* queues : groups)
+            for (auto& queue : *queues)
+                if (result == VK_SUCCESS) result = vkQueueWaitIdle(queue.vkQueue);
+    }
+    if (result == VK_ERROR_DEVICE_LOST) markDeviceLost();
+    for (auto* queues : groups)
+        for (auto& queue : *queues)
+        {
+            if (result == VK_SUCCESS) queue.observeCompletion(queue.timelineValue->load(std::memory_order_acquire));
+            queue.queueMutex->unlock();
+        }
+    return result;
+}
+
 void DeviceManager::cleanUpDeviceManager()
 {
     if (logicalDevice == VK_NULL_HANDLE)
@@ -93,7 +123,7 @@ void DeviceManager::cleanUpDeviceManager()
         return;
     }
 
-    vkDeviceWaitIdle(logicalDevice);
+    // HardwareContext drains all devices before releasing cross-device owners.
 
     // 清空已销毁资源追踪集合，准备新一轮清理
     destroyedPools.clear();

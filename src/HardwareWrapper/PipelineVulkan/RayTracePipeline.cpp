@@ -64,13 +64,12 @@ void buildBarrier(VkCommandBuffer cb, VkPipelineStageFlags2 srcStage, VkAccessFl
 
 // All allocations participate in the same access tracking. By default their
 // destruction is deferred until the recorded queue timelines have completed.
-template<ResourceManager::BufferRetirement retirement = ResourceManager::BufferRetirement::QueueTimelines>
 struct RayBuffer {
     Buffer value{};
     RayBuffer() = default;
     RayBuffer(const RayBuffer&) = delete;
     RayBuffer& operator=(const RayBuffer&) = delete;
-    ~RayBuffer() { if (value.bufferHandle) value.resourceManager->destroyBuffer(value, retirement); }
+    ~RayBuffer() { if (value.bufferHandle) value.resourceManager->destroyBuffer(value); }
 
     void allocate(VkDeviceSize bytes, VkBufferUsageFlags usage, bool mapped = false)
     {
@@ -91,7 +90,7 @@ struct RayTracePipeline<Stages...>::AccelerationStructure::Impl {
     bool updateAllowed{};
     bool preferFastBuild{};
     uint32_t instanceCount{};
-    RayBuffer<> storage;
+    RayBuffer storage;
     std::vector<AccelerationStructure> geometries;
 
     void allocate(VkAccelerationStructureTypeKHR kind, VkDeviceSize bytes)
@@ -148,7 +147,7 @@ struct HardwareExecutor::Command::Impl::BuildAS : HardwareExecutor::Command::Imp
     std::shared_ptr<Ray::AccelerationStructure::Impl> target = std::make_shared<Ray::AccelerationStructure::Impl>();
     HardwareBuffer vertices, indices;
     Ray::AccelerationStructure source;
-    RayBuffer<> input, scratch;
+    RayBuffer input, scratch;
     VkDeviceSize indexOffset{};
     uint32_t triangleStride{};
     bool compactCopy{};
@@ -416,10 +415,8 @@ struct RayTracePipelineVulkan {
     VkDescriptorSetLayout uniformLayout{};
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
-    // Each Trace command retains this backend through GPU completion. Release
-    // its private SBT alongside the pipeline, before DLL teardown can stop the
-    // retirement worker and leave the validation layer tracking a live buffer.
-    RayBuffer<ResourceManager::BufferRetirement::LastCommand> sbt;
+    // Each Trace command retains this backend, including the SBT, through completion.
+    RayBuffer sbt;
     std::array<VkStridedDeviceAddressRegionKHR, 4> regions{};
     uint32_t pushBytes{}, uniformBytes{};
     UniformSnapshotPool uniformPool;

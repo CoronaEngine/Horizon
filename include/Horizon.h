@@ -42,7 +42,7 @@ struct HardwareExecutor
 public:
     // Main device, device-local heaps only (including shared memory on UMA).
     // Block and allocation counters cover all Horizon resources, including
-    // cached and retiring allocations. Concurrent changes can skew a sample.
+    // cached and in-flight allocations. Concurrent changes can skew a sample.
     struct DeviceMemoryStats {
         uint64_t heapBytes{};
         uint64_t blockBytes{}, allocationBytes{};
@@ -131,6 +131,10 @@ public:
 
     HardwareExecutor& operator<<(Command command);
     HardwareExecutor& commit();
+
+    // Every batch submitted by this call retains owner through GPU completion,
+    // even if a later batch fails. Pass it again when retrying unsent work.
+    HardwareExecutor& commit(std::shared_ptr<const void> owner);
 
     // Null or self waits for this executor's submitted work. Queued commands stay queued.
     // Another executor's latest successful submission becomes a dependency of the next commit.
