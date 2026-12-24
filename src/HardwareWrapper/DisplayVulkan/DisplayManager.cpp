@@ -1,4 +1,5 @@
 #include "DisplayManager.h"
+#include "HardwareWrapper/SubmissionTrace.h"
 #include "PresentTiming.h"
 
 #include <algorithm>
@@ -696,18 +697,21 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
             if (extent != displaySize) recreateSwapChain();
         }
         VkDevice device = displayDevice->deviceManager.getLogicalDevice();
-        // Reuse an acquire semaphore only after the GPU has consumed the previous wait on it.
-        if (const auto previous = acquireConsumed[currentFrame]; previous && !previous.completed())
-            coronaHardwareCheck(previous.wait());
+        // Do not hold the entire scene scheduler behind a busy swapchain. Both
+        // early returns leave currentFrame and the binary semaphores untouched.
+        constexpr uint64_t retryNs = 1'000'000;
+        if (const auto previous = acquireConsumed[currentFrame]; previous && !previous.completed()) {
+            const auto status = previous.wait(retryNs);
+            if (status == VK_TIMEOUT || status == VK_NOT_READY) return;
+            coronaHardwareCheck(status);
+        }
 
         uint32_t imageIndex;
-        VkResult result = vkAcquireNextImageKHR(device,
-                                                swapChain,
-                                                UINT64_MAX,
-                                                imageAvailableSemaphores[currentFrame],
-                                                VK_NULL_HANDLE,
-                                                &imageIndex);
+        VkResult result = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Acquire, 0,
+            [&] { return vkAcquireNextImageKHR(device, swapChain, retryNs,
+                        imageAvailableSemaphores[currentFrame], VK_NULL_HANDLE, &imageIndex); });
 
+        if (result == VK_TIMEOUT || result == VK_NOT_READY) return;
         if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR)
         {
             cleanUpDisplayManager();
@@ -715,7 +719,8 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
         }
         else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
         {
-            throw std::runtime_error("Failed to acquire swap chain image");
+            coronaHardwareCheck(result);
+            return;
         }
 
         // Graphics work on this device can share the blit's command buffer.
@@ -804,7 +809,9 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
                 presentEntry = now.QuadPart;
             }
 #endif
-            presentResult = vkQueuePresentKHR(presentQueue->vkQueue, &presentInfo);
+            presentResult = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Present,
+                reinterpret_cast<std::uintptr_t>(presentQueue->vkQueue),
+                [&] { return vkQueuePresentKHR(presentQueue->vkQueue, &presentInfo); });
         }
         if (presentProfile && presentEntry != 0)
             presentProfile->record(displaySurface, presentEntry, presentResult, displaySize);

@@ -1,5 +1,6 @@
 ﻿#include "DeviceManager.h"
 
+#include "HardwareWrapper/SubmissionTrace.h"
 #include <algorithm>
 
 DeviceManager::DeviceManager() = default;
@@ -89,7 +90,8 @@ VkResult DeviceManager::waitIdle() noexcept
         for (auto& queue : *queues)
             queue.queueMutex->lock();
 
-    auto result = vkDeviceWaitIdle(logicalDevice);
+    auto result = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Wait, 0,
+        [&] { return vkDeviceWaitIdle(logicalDevice); });
     if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
     {
         // A failed host wait does not establish completion. Try the individual
@@ -97,7 +99,10 @@ VkResult DeviceManager::waitIdle() noexcept
         result = VK_SUCCESS;
         for (auto* queues : groups)
             for (auto& queue : *queues)
-                if (result == VK_SUCCESS) result = vkQueueWaitIdle(queue.vkQueue);
+                if (result == VK_SUCCESS)
+                    result = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Wait,
+                        reinterpret_cast<std::uintptr_t>(queue.vkQueue),
+                        [&] { return vkQueueWaitIdle(queue.vkQueue); });
     }
     if (result == VK_ERROR_DEVICE_LOST) markDeviceLost();
     for (auto* queues : groups)
