@@ -24,6 +24,8 @@ namespace ocarina {
 
 namespace {
 
+thread_local ShaderCompilationBatch *current_batch = nullptr;
+
 // Increment on changes to the generated code or resource binding convention.
 constexpr unsigned slang_source_cache_version = 17u;
 // Route any implicit Slang descriptor heap outside Ocarina's explicit sets.
@@ -491,22 +493,43 @@ vector<uint32_t> compile_entry(slang::ISession *session, slang::IModule *module,
 
 }// namespace
 
+ShaderCompilationBatch::ShaderCompilationBatch() noexcept
+    : previous_(std::exchange(current_batch, this)) {}
+
+ShaderCompilationBatch::~ShaderCompilationBatch() noexcept {
+    current_batch = previous_;
+    if (!mutex_) return;
+    std::lock_guard lock(*mutex_);
+    for (auto *session : sessions_) {
+        if (!session) continue;
+        OC_INFO_FORMAT("Slang batch releasing session with {} modules", session->getLoadedModuleCount());
+        session->release();
+    }
+    global_->release();
+}
+
 SlangShaderCompiler::SlangShaderCompiler(SlangCompilerConfig config) noexcept
     : config_(std::move(config)) {}
 
 SlangShaderCompiler::~SlangShaderCompiler() noexcept {
-    for (auto *session : sessions_) if (session) session->release();
     if (global_session_) global_session_->release();
     if (library_global_session_) library_global_session_->release();
 }
 
 slang::ISession *SlangShaderCompiler::acquire_session(ShaderExecutionMode mode,
                                                      const ShaderLibraries &libraries) const noexcept {
-    // Slang interns modules by name. A private session prevents stale IR when a
-    // library with the same logical name changes in a long-lived process.
-    if (!libraries.empty()) return create_session(mode, libraries);
-    auto &session = sessions_[static_cast<size_t>(mode)];
-    if (!session) session = create_session(mode);
+    auto *batch = current_batch;
+    // A replacement compiler may have different target capabilities. Never
+    // reuse its predecessor's modules or intern different versions of a library.
+    if (!batch || !libraries.empty() || (batch->mutex_ && batch->mutex_ != compile_mutex_))
+        return create_session(mode, libraries);
+    if (!batch->mutex_) {
+        batch->mutex_ = compile_mutex_;
+        batch->global_ = global_for(libraries);
+        batch->global_->addRef();
+    }
+    auto &session = batch->sessions_[static_cast<size_t>(mode)];
+    if (!session) session = create_session(mode, libraries);
     session->addRef();
     return session;
 }

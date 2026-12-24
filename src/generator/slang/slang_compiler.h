@@ -60,6 +60,22 @@ private:
     std::shared_ptr<State> state_;
 };
 
+// Synchronous cache misses on this thread may share modules until scope exit.
+// Imported libraries and stages that need deferred linking own private sessions.
+class OC_GENERATOR_API ShaderCompilationBatch {
+    friend class SlangShaderCompiler;
+    ShaderCompilationBatch *previous_;
+    std::shared_ptr<std::mutex> mutex_;
+    slang::IGlobalSession *global_{};
+    std::array<slang::ISession *, 4> sessions_{};
+
+public:
+    ShaderCompilationBatch() noexcept;
+    ~ShaderCompilationBatch() noexcept;
+    ShaderCompilationBatch(const ShaderCompilationBatch &) = delete;
+    ShaderCompilationBatch &operator=(const ShaderCompilationBatch &) = delete;
+};
+
 class OC_GENERATOR_API SlangShaderCompiler {
 private:
     const SlangCompilerConfig config_;
@@ -68,13 +84,12 @@ private:
     mutable std::shared_ptr<std::mutex> compile_mutex_{std::make_shared<std::mutex>()};
     mutable slang::IGlobalSession *global_session_{};
     mutable slang::IGlobalSession *library_global_session_{};
-    mutable std::array<slang::ISession *, 4> sessions_{};
     // Protected by compile_mutex_. No captured resources or native handles.
     mutable unordered_map<uint64_t, string> compute_files_;
 
-    slang::ISession *acquire_session(ShaderExecutionMode mode, const ShaderLibraries &libraries) const noexcept;
     slang::IGlobalSession *global_for(const ShaderLibraries &libraries) const noexcept;
-    slang::ISession *create_session(ShaderExecutionMode mode, const ShaderLibraries &libraries = {}) const noexcept;
+    slang::ISession *acquire_session(ShaderExecutionMode mode, const ShaderLibraries &libraries) const noexcept;
+    slang::ISession *create_session(ShaderExecutionMode mode, const ShaderLibraries &libraries) const noexcept;
     [[nodiscard]] std::shared_ptr<SlangPrunedStage> compile_pruned_impl(
         const Function &vertex, const Function &fragment, bool raster, bool vertex_stage,
         uint3 workgroup_size, const ShaderCompilationContext &context) const noexcept;
