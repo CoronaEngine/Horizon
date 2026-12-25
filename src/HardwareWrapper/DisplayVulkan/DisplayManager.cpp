@@ -1,5 +1,4 @@
 #include "DisplayManager.h"
-#include "HardwareWrapper/SubmissionTrace.h"
 #include "PresentTiming.h"
 
 #include <algorithm>
@@ -707,9 +706,8 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
         }
 
         uint32_t imageIndex;
-        VkResult result = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Acquire, 0,
-            [&] { return vkAcquireNextImageKHR(device, swapChain, retryNs,
-                        imageAvailableSemaphores[currentFrame], VK_NULL_HANDLE, &imageIndex); });
+        VkResult result = vkAcquireNextImageKHR(device, swapChain, retryNs,
+                                                imageAvailableSemaphores[currentFrame], VK_NULL_HANDLE, &imageIndex);
 
         if (result == VK_TIMEOUT || result == VK_NOT_READY) return;
         if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR)
@@ -809,9 +807,7 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
                 presentEntry = now.QuadPart;
             }
 #endif
-            presentResult = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Present,
-                reinterpret_cast<std::uintptr_t>(presentQueue->vkQueue),
-                [&] { return vkQueuePresentKHR(presentQueue->vkQueue, &presentInfo); });
+            presentResult = vkQueuePresentKHR(presentQueue->vkQueue, &presentInfo);
         }
         if (presentProfile && presentEntry != 0)
             presentProfile->record(displaySurface, presentEntry, presentResult, displaySize);

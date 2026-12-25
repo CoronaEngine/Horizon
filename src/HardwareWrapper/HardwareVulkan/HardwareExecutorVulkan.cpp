@@ -1,15 +1,9 @@
 #include "HardwareExecutorVulkan.h"
-#include "HardwareWrapper/SubmissionTrace.h"
 
 #include "horizon/core/logging.h"
 #include "ResourceAccess.h"
 #include <algorithm>
 #include <mutex>
-
-horizon::SubmissionObserver horizon::exchangeSubmissionObserver(SubmissionObserver observer) noexcept
-{
-    return detail::submissionObserver.exchange(observer, std::memory_order_acq_rel);
-}
 
 namespace {
 VkSemaphoreSubmitInfo timelineSubmitInfo(VkSemaphore semaphore, uint64_t value)
@@ -46,9 +40,7 @@ VkResult SubmissionPoint::wait(uint64_t timeout) const noexcept
     info.semaphoreCount = 1;
     info.pSemaphores = &queue->timelineSemaphore;
     info.pValues = &value;
-    const auto result = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Wait,
-        reinterpret_cast<std::uintptr_t>(queue->vkQueue),
-        [&] { return vkWaitSemaphores(device.getLogicalDevice(), &info, timeout); });
+    const auto result = vkWaitSemaphores(device.getLogicalDevice(), &info, timeout);
     if (result == VK_SUCCESS) queue->observeCompletion(value);
     if (result == VK_ERROR_DEVICE_LOST) device.markDeviceLost();
     return result;
@@ -249,9 +241,7 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit(bool submitPendingWaits)
     // On rejection commandList stays intact for commit() to restore and retry.
     auto& batch = deferredReleaseQueue.emplace_back();
     batch.submissionOwner = submissionOwner;
-    const auto result = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Submit,
-        reinterpret_cast<std::uintptr_t>(queue.vkQueue),
-        [&] { return vkQueueSubmit2(queue.vkQueue, 1, &submit, VK_NULL_HANDLE); });
+    const auto result = vkQueueSubmit2(queue.vkQueue, 1, &submit, VK_NULL_HANDLE);
     if (result != VK_SUCCESS)
     {
         deferredReleaseQueue.pop_back();
