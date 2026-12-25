@@ -2,7 +2,7 @@
 
 #include <atomic>
 #include <deque>
-#include <functional>
+#include <list>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -44,8 +44,11 @@ struct RecordedCommand
     CommandRecordVulkan::ExecutorType type{CommandRecordVulkan::ExecutorType::Invalid};
 
     RecordedCommand() = default;
-    explicit RecordedCommand(CommandRecordVulkan& record, std::shared_ptr<void> owner = {})
-        : command(&record), owner(std::move(owner)), type(record.getExecutorType()) {}
+    explicit RecordedCommand(CommandRecordVulkan& record, std::shared_ptr<void> owner)
+        : command(&record), owner(std::move(owner)), type(record.getExecutorType())
+    {
+        if (!this->owner) throw std::invalid_argument("A GPU command must retain its resources");
+    }
 };
 
 struct HardwareExecutor::Command::Impl
@@ -90,12 +93,15 @@ struct SubmissionPoint
     uint64_t value{0};
 
     explicit operator bool() const noexcept { return queue != nullptr && value != 0; }
+    [[nodiscard]] bool completed() const noexcept;
+    [[nodiscard]] VkResult wait(uint64_t timeout = UINT64_MAX) const noexcept;
 };
 
 // One submitted batch retains its commands and resources until GPU completion.
 struct DeferredRelease
 {
     SubmissionPoint point;
+    std::shared_ptr<const void> submissionOwner;
     std::vector<RecordedCommand> commands;
 };
 
@@ -126,10 +132,10 @@ struct HardwareExecutorVulkan
         return lastSubmission;
     }
 
-    // Borrowed commands must outlive recording; their GPU resources must outlive execution.
-    // Supply an owner when the queue should retain the command.
+    // A borrowed recorder only needs to survive recording. Its owner must
+    // cover every resource the recorded GPU commands can access.
     HardwareExecutorVulkan &record(CommandRecordVulkan *commandRecord,
-                                  std::shared_ptr<void> owner = {})
+                                  std::shared_ptr<void> owner)
     {
         if (commandRecord) {
             RecordedCommand entry(*commandRecord, std::move(owner));
@@ -178,19 +184,16 @@ struct HardwareExecutorVulkan
     };
     DeferredReleaseStats getDeferredReleaseStats() const;
 
-    // void waitUntilCommitIsComplete();
-    // void waitUntilAllCommitAreComplete();
-    // void disposeWhenCommitCompletes(std::shared_ptr<Buffer> buffer);
-    // void disposeWhenCommitCompletes(std::function<void()> &&deallocator);
-
     DeviceManager::QueueUtils *currentRecordQueue{nullptr};
     std::shared_ptr<HardwareContext::HardwareUtils> hardwareContext;
+    std::shared_ptr<const void> submissionOwner;
     std::vector<RecordedCommand> commandList; // GPU batch currently being submitted.
     std::vector<VkSemaphoreSubmitInfo> waitSemaphores;
     std::vector<VkSemaphoreSubmitInfo> signalSemaphores;
 
-    // ========== 延迟释放成员 ==========
-    std::vector<DeferredRelease> deferredReleaseQueue;
+    // Allocate before submit. A failed wait can transfer all owners to the
+    // device with a non-allocating splice, even on host memory exhaustion.
+    std::list<DeferredRelease> deferredReleaseQueue;
 
   private:
     void cleanupCompletedResources();

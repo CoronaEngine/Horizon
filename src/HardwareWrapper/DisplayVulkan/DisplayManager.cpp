@@ -1,4 +1,5 @@
 #include "DisplayManager.h"
+#include "HardwareWrapper/SubmissionTrace.h"
 #include "PresentTiming.h"
 
 #include <algorithm>
@@ -135,12 +136,55 @@ struct DisplayManager::PresentProfile
     }
 };
 
+struct DisplayManager::CrossDeviceTransfer
+{
+    CrossDeviceTransfer() = default;
+    CrossDeviceTransfer(const CrossDeviceTransfer&) = delete;
+    CrossDeviceTransfer& operator=(const CrossDeviceTransfer&) = delete;
+
+    ResourceManager::ImageHardwareWrap image{};
+    ResourceManager::BufferHardwareWrap srcStaging{}, dstStaging{};
+    size_t alignment{alignof(std::max_align_t)};
+    void* hostBuffer{};
+
+    ~CrossDeviceTransfer()
+    {
+        // Both imports must be released before their host allocation. A lost
+        // device abandons its import, so keep the backing memory in that case.
+        bool abandonedImport = false;
+        for (auto* staging : {&srcStaging, &dstStaging})
+        {
+            if (!staging->bufferHandle) continue;
+            if (staging->device->isDeviceLost())
+            {
+                abandonedImport = true;
+                continue;
+            }
+            vkDestroyBuffer(staging->device->getLogicalDevice(), staging->bufferHandle, nullptr);
+            vmaFreeMemory(staging->resourceManager->vmaAllocator, staging->bufferAlloc);
+        }
+        if (hostBuffer && !abandonedImport)
+            ::operator delete(hostBuffer, std::align_val_t(alignment));
+        if (image.resourceManager)
+            image.resourceManager->destroyImage(image);
+    }
+};
+
 DisplayManager::DisplayManager(uint32_t imageCount, bool vsync)
     : requestedImageCount(imageCount), vsync(vsync) {}
 
 DisplayManager::~DisplayManager()
 {
-    cleanUpDisplayManager();
+    try
+    {
+        cleanUpDisplayManager();
+    }
+    catch (const std::exception& error)
+    {
+        // There is no retry after destruction. Leave unconfirmed WSI handles
+        // untouched. Submitted batches still own all transfer resources.
+        CFW_LOG_ERROR("Cannot drain display during teardown: {}", error.what());
+    }
 }
 
 void DisplayManager::cleanUpDisplayManager()
@@ -149,13 +193,17 @@ void DisplayManager::cleanUpDisplayManager()
 
     if (device != VK_NULL_HANDLE)
     {
-        vkDeviceWaitIdle(device);
+        // WSI owns the swapchain and its binary semaphores beyond the blit.
+        // On a failed wait, retry cleanup before presenting another frame.
+        displaySurface = nullptr;
+        const auto status = displayDevice->deviceManager.waitIdle();
+        if (status != VK_ERROR_DEVICE_LOST) coronaHardwareCheck(status);
     }
     displayDeviceExecutor.reset();
 
     // 按照正确的顺序清理资源
     cleanupSyncObjects();
-    cleanupCrossDeviceTransfer();
+    transfer.reset();
     swapChainImages.clear();
 
     // 清理交换链
@@ -205,39 +253,6 @@ void DisplayManager::cleanupSyncObjects()
         }
     }
     renderFinishedSemaphores.clear();
-}
-
-void DisplayManager::cleanupCrossDeviceTransfer()
-{
-    // A source copy can already be in flight if submission on the display device failed.
-    if (sourceCopy)
-    {
-        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-        wait.semaphoreCount = 1;
-        wait.pSemaphores = &sourceCopy.queue->timelineSemaphore;
-        wait.pValues = &sourceCopy.value;
-        vkWaitSemaphores(sourceCopy.queue->deviceManager->getLogicalDevice(), &wait, UINT64_MAX);
-        sourceCopy = {};
-    }
-    // Both queues have finished using this pair. Release the Vulkan imports
-    // before deleting the host allocation, even if unrelated work is pending.
-    for (auto* staging : {&srcStaging, &dstStaging})
-    {
-        if (!staging->bufferHandle) continue;
-        vkDestroyBuffer(staging->device->getLogicalDevice(), staging->bufferHandle, nullptr);
-        vmaFreeMemory(staging->resourceManager->vmaAllocator, staging->bufferAlloc);
-        *staging = {};
-    }
-    if (hostBufferPtr)
-    {
-        ::operator delete(hostBufferPtr, std::align_val_t(hostBufferAlignment));
-        hostBufferPtr = nullptr;
-    }
-    if (displayImage.resourceManager)
-    {
-        displayImage.resourceManager->destroyImage(displayImage);
-        displayImage = {};
-    }
 }
 
 bool DisplayManager::initDisplayManager(void *surface)
@@ -526,8 +541,7 @@ void DisplayManager::createSwapChain()
 
 void DisplayManager::recreateSwapChain()
 {
-    VkDevice device = displayDevice->deviceManager.getLogicalDevice();
-    vkDeviceWaitIdle(device);
+    coronaHardwareCheck(displayDevice->deviceManager.waitIdle());
 
     cleanupSyncObjects();
     swapChainImages.clear();
@@ -590,9 +604,9 @@ static ResourceManager::BufferHardwareWrap importHostBuffer(
 
 void DisplayManager::setupCrossDeviceTransfer(const ResourceManager::ImageHardwareWrap &sourceImage)
 {
-    displayDeviceExecutor->waitForAllDeferredResources();
-    cleanupCrossDeviceTransfer();
-    displayImage = displayDevice->resourceManager.createImage(sourceImage.imageSize, sourceImage.imageFormat, sourceImage.pixelSize, sourceImage.imageUsage);
+    auto next = std::make_shared<CrossDeviceTransfer>();
+    next->image = displayDevice->resourceManager.createImage(
+        sourceImage.imageSize, sourceImage.imageFormat, sourceImage.pixelSize, sourceImage.imageUsage);
     VkDeviceSize imageSizeBytes = static_cast<VkDeviceSize>(sourceImage.imageSize.x) *
                                   sourceImage.imageSize.y * sourceImage.pixelSize;
 
@@ -618,8 +632,8 @@ void DisplayManager::setupCrossDeviceTransfer(const ResourceManager::ImageHardwa
     // 宿主内存区域大小必须是 minImportedHostPointerAlignment 的整数倍
     VkDeviceSize alignedSize = (imageSizeBytes + requiredAlign - 1) & ~(requiredAlign - 1);
 
-    hostBufferAlignment = requiredAlign;
-    hostBufferPtr = ::operator new(alignedSize, std::align_val_t(hostBufferAlignment));
+    next->alignment = requiredAlign;
+    next->hostBuffer = ::operator new(alignedSize, std::align_val_t(next->alignment));
 
     auto createStaging = [&](HardwareContext::HardwareUtils& gpu) {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -627,10 +641,11 @@ void DisplayManager::setupCrossDeviceTransfer(const ResourceManager::ImageHardwa
         info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         gpu.resourceManager.setQueueFamilies(info);
-        return importHostBuffer(gpu, gpu.resourceManager.vmaAllocator, info, hostBufferPtr);
+        return importHostBuffer(gpu, gpu.resourceManager.vmaAllocator, info, next->hostBuffer);
     };
-    srcStaging = createStaging(*getHardwareContext().getMainDevice());
-    dstStaging = createStaging(*displayDevice);
+    next->srcStaging = createStaging(*getHardwareContext().getMainDevice());
+    next->dstStaging = createStaging(*displayDevice);
+    transfer = std::move(next);
 }
 
 VkFormat DisplayManager::prepareSurface(void* surface)
@@ -658,9 +673,8 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
         auto* handle = ResourceManager::get(source);
         if (prepareSurface(surface) == VK_FORMAT_UNDEFINED) return;
         const bool crossDevice = producer.hardwareContext != displayDevice;
-        if (crossDevice &&
-            (!displayImage.imageHandle || displayImage.imageSize != handle->imageSize ||
-             displayImage.imageFormat != handle->imageFormat))
+        if (crossDevice && (!transfer || transfer->image.imageSize != handle->imageSize ||
+                            transfer->image.imageFormat != handle->imageFormat))
             setupCrossDeviceTransfer(*handle);
 
 #ifdef _WIN32
@@ -683,29 +697,21 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
             if (extent != displaySize) recreateSwapChain();
         }
         VkDevice device = displayDevice->deviceManager.getLogicalDevice();
-        // Reuse an acquire semaphore only after the GPU has consumed the previous wait on it.
-        if (const auto& previous = acquireConsumed[currentFrame]; previous)
-        {
-            uint64_t completed;
-            coronaHardwareCheck(vkGetSemaphoreCounterValue(device, previous.queue->timelineSemaphore, &completed));
-            if (completed < previous.value)
-            {
-                VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-                wait.semaphoreCount = 1;
-                wait.pSemaphores = &previous.queue->timelineSemaphore;
-                wait.pValues = &previous.value;
-                coronaHardwareCheck(vkWaitSemaphores(device, &wait, UINT64_MAX));
-            }
+        // Do not hold the entire scene scheduler behind a busy swapchain. Both
+        // early returns leave currentFrame and the binary semaphores untouched.
+        constexpr uint64_t retryNs = 1'000'000;
+        if (const auto previous = acquireConsumed[currentFrame]; previous && !previous.completed()) {
+            const auto status = previous.wait(retryNs);
+            if (status == VK_TIMEOUT || status == VK_NOT_READY) return;
+            coronaHardwareCheck(status);
         }
 
         uint32_t imageIndex;
-        VkResult result = vkAcquireNextImageKHR(device,
-                                                swapChain,
-                                                UINT64_MAX,
-                                                imageAvailableSemaphores[currentFrame],
-                                                VK_NULL_HANDLE,
-                                                &imageIndex);
+        VkResult result = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Acquire, 0,
+            [&] { return vkAcquireNextImageKHR(device, swapChain, retryNs,
+                        imageAvailableSemaphores[currentFrame], VK_NULL_HANDLE, &imageIndex); });
 
+        if (result == VK_TIMEOUT || result == VK_NOT_READY) return;
         if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR)
         {
             cleanUpDisplayManager();
@@ -713,7 +719,8 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
         }
         else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
         {
-            throw std::runtime_error("Failed to acquire swap chain image");
+            coronaHardwareCheck(result);
+            return;
         }
 
         // Graphics work on this device can share the blit's command buffer.
@@ -722,12 +729,20 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
             }))
             producer.commit();
 
-        auto sourceOwner = std::make_shared<HardwareImage>(source);
+        std::shared_ptr<void> blitOwner;
         if (crossDevice)
         {
+            // The source submission can outlive this display if the upload
+            // fails. Retain both sides of the copy in that submission.
+            struct CopyOwner
+            {
+                HardwareImage source;
+                std::shared_ptr<CrossDeviceTransfer> transfer;
+            };
+            auto owner = std::make_shared<CopyOwner>(CopyOwner{source, transfer});
             // Both devices import the same memory. Finish the last read before overwriting it.
-            CopyImageToBufferCommand copy(*handle, srcStaging, 0, 0, 0, 1);
-            producer.wait(*displayDeviceExecutor).record(&copy, std::move(sourceOwner));
+            CopyImageToBufferCommand copy(*handle, transfer->srcStaging, 0, 0, 0, 1);
+            producer.wait(*displayDeviceExecutor).record(&copy, std::move(owner));
             try
             {
                 producer.commit();
@@ -737,9 +752,11 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
                 producer.commandList.pop_back();
                 throw;
             }
-            sourceCopy = producer.getSubmissionPoint();
-            displayDeviceExecutor->wait(sourceCopy);
+            displayDeviceExecutor->wait(producer);
+            blitOwner = transfer;
         }
+        else
+            blitOwner = std::make_shared<HardwareImage>(source);
 
         VkSemaphoreSubmitInfo available{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         available.semaphore = imageAvailableSemaphores[currentFrame];
@@ -749,17 +766,17 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
         finished.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
         auto& blit = crossDevice ? *displayDeviceExecutor : producer;
-        PresentImageCommand presentImage(crossDevice ? displayImage : *handle, swapChainImages[imageIndex], displaySize);
+        PresentImageCommand presentImage(crossDevice ? transfer->image : *handle, swapChainImages[imageIndex], displaySize);
         std::optional<CopyBufferToImageCommand> upload;
         const auto commands = blit.commandList.size();
         const auto waits = blit.waitSemaphores.size(), signals = blit.signalSemaphores.size();
         try
         {
             if (crossDevice)
-                blit.record(&upload.emplace(dstStaging, displayImage, 0, 0, 0, 1));
+                blit.record(&upload.emplace(transfer->dstStaging, transfer->image, 0, 0, 0, 1), transfer);
             blit.waitSemaphores.push_back(available);
             blit.signalSemaphores.push_back(finished);
-            blit.record(&presentImage, std::move(sourceOwner));
+            blit.record(&presentImage, std::move(blitOwner));
             blit.commit();
         }
         catch (...)
@@ -772,10 +789,7 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
         }
         acquireConsumed[currentFrame] = blit.getSubmissionPoint();
         if (crossDevice)
-        {
-            sourceCopy = {}; // The display submission now covers the source copy as well.
             producer.wait(blit).commit(true);
-        }
 
         VkPresentInfoKHR presentInfo{};
         presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -795,7 +809,9 @@ void DisplayManager::displayFrame(void *surface, const HardwareImage& source, Ha
                 presentEntry = now.QuadPart;
             }
 #endif
-            presentResult = vkQueuePresentKHR(presentQueue->vkQueue, &presentInfo);
+            presentResult = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Present,
+                reinterpret_cast<std::uintptr_t>(presentQueue->vkQueue),
+                [&] { return vkQueuePresentKHR(presentQueue->vkQueue, &presentInfo); });
         }
         if (presentProfile && presentEntry != 0)
             presentProfile->record(displaySurface, presentEntry, presentResult, displaySize);

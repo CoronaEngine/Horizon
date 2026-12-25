@@ -1,9 +1,15 @@
 #include "HardwareExecutorVulkan.h"
+#include "HardwareWrapper/SubmissionTrace.h"
 
 #include "horizon/core/logging.h"
 #include "ResourceAccess.h"
 #include <algorithm>
 #include <mutex>
+
+horizon::SubmissionObserver horizon::exchangeSubmissionObserver(SubmissionObserver observer) noexcept
+{
+    return detail::submissionObserver.exchange(observer, std::memory_order_acq_rel);
+}
 
 namespace {
 VkSemaphoreSubmitInfo timelineSubmitInfo(VkSemaphore semaphore, uint64_t value)
@@ -30,59 +36,66 @@ void addSemaphore(std::vector<VkSemaphoreSubmitInfo>& infos, VkSemaphoreSubmitIn
     infos.push_back(info);
 }
 
-VkResult waitTimeline(VkDevice device, VkSemaphore semaphore, uint64_t value, uint64_t timeout = UINT64_MAX)
+}
+
+VkResult SubmissionPoint::wait(uint64_t timeout) const noexcept
 {
+    if (!*this || queue->hasCompleted(value)) return VK_SUCCESS;
+    auto& device = *queue->deviceManager;
     VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     info.semaphoreCount = 1;
-    info.pSemaphores = &semaphore;
+    info.pSemaphores = &queue->timelineSemaphore;
     info.pValues = &value;
-    return vkWaitSemaphores(device, &info, timeout);
+    const auto result = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Wait,
+        reinterpret_cast<std::uintptr_t>(queue->vkQueue),
+        [&] { return vkWaitSemaphores(device.getLogicalDevice(), &info, timeout); });
+    if (result == VK_SUCCESS) queue->observeCompletion(value);
+    if (result == VK_ERROR_DEVICE_LOST) device.markDeviceLost();
+    return result;
 }
+
+bool SubmissionPoint::completed() const noexcept
+{
+    if (!*this || queue->hasCompleted(value)) return true;
+    auto& device = *queue->deviceManager;
+    uint64_t observed{};
+    const auto result = vkGetSemaphoreCounterValue(device.getLogicalDevice(), queue->timelineSemaphore, &observed);
+    if (result == VK_ERROR_DEVICE_LOST) device.markDeviceLost();
+    if (result != VK_SUCCESS) return false;
+    queue->observeCompletion(observed);
+    return observed >= value;
 }
 
 HardwareExecutorVulkan::~HardwareExecutorVulkan()
 {
-    if (!deferredReleaseQueue.empty())
+    if (deferredReleaseQueue.empty()) return;
+    const auto result = lastSubmission.wait();
+    if (result != VK_SUCCESS)
     {
-        try {
-            waitForAllDeferredResources();
-        } catch (const std::exception& error) {
-            CFW_LOG_ERROR("Executor teardown failed: {}", error.what());
-        }
+        // Keep the full batches, including pools and pipelines. No allocation
+        // or exception construction is needed to transfer ownership.
+        hardwareContext->adoptSubmissions(deferredReleaseQueue);
+        std::fprintf(stderr, "Executor wait failed (%d), device retained pending submissions.\n",
+                     static_cast<int>(result));
+        return;
     }
+    deferredReleaseQueue.clear();
+    hardwareContext->collectCompletedSubmissions();
 }
 
 void HardwareExecutorVulkan::cleanupCompletedResources()
 {
-    const auto pending = std::find_if(deferredReleaseQueue.begin(), deferredReleaseQueue.end(), [&](const auto& entry) {
-        const auto& queue = *entry.point.queue;
-        if (!queue.hasCompleted(entry.point.value))
-        {
-            uint64_t completed{};
-            const auto result = vkGetSemaphoreCounterValue(hardwareContext->deviceManager.getLogicalDevice(),
-                                                           entry.point.queue->timelineSemaphore, &completed);
-            if (result != VK_SUCCESS)
-            {
-                CFW_LOG_ERROR("Failed to query executor timeline: {}", static_cast<int>(result));
-                return true;
-            }
-            queue.observeCompletion(completed);
-            return completed < entry.point.value;
-        }
-        return false;
-    });
-    deferredReleaseQueue.erase(deferredReleaseQueue.begin(), pending);
+    hardwareContext->collectCompletedSubmissions();
+    while (!deferredReleaseQueue.empty() && deferredReleaseQueue.front().point.completed())
+        deferredReleaseQueue.pop_front();
 }
 
 void HardwareExecutorVulkan::waitForAllDeferredResources()
 {
-    if (!lastSubmission) return;
     // Queue order and explicit cross-queue waits link this executor's submissions.
-    const auto device = hardwareContext->deviceManager.getLogicalDevice();
-    const auto timeline = lastSubmission.queue->timelineSemaphore;
-    coronaHardwareCheck(waitTimeline(device, timeline, lastSubmission.value));
-    lastSubmission.queue->observeCompletion(lastSubmission.value);
+    coronaHardwareCheck(lastSubmission.wait());
     deferredReleaseQueue.clear();
+    hardwareContext->collectCompletedSubmissions();
 }
 
 // ========== 获取延迟释放统计信息 ==========
@@ -120,9 +133,6 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit(bool submitPendingWaits)
     if (commandList.empty() && !(submitPendingWaits && !pendingWaits.empty())) return *this;
     auto& device = hardwareContext->deviceManager;
     cleanupCompletedResources();
-    // Reserve before submission so every submitted command retains its resources on success.
-    if (deferredReleaseQueue.size() == deferredReleaseQueue.capacity())
-        deferredReleaseQueue.reserve(std::max<size_t>(1, deferredReleaseQueue.size() * 2));
     std::vector<VkSemaphoreSubmitInfo> waits, signals;
     waits.reserve(waitSemaphores.size() + pendingWaits.size() + 2);
     signals.reserve(signalSemaphores.size() + 1);
@@ -136,7 +146,7 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit(bool submitPendingWaits)
         else
         {
             // A queue timeline belongs to its device. Wait there before the other GPU uses the shared host buffer.
-            coronaHardwareCheck(waitTimeline(producer, point.queue->timelineSemaphore, point.value, 5'000'000'000ULL));
+            coronaHardwareCheck(point.wait(5'000'000'000ULL));
         }
     }
     // Graphics submissions already form a single ordered chain. Keep it on one physical
@@ -183,11 +193,7 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit(bool submitPendingWaits)
     if (previous >= queue.commandBuffers.size())
     {
         const uint64_t recycleValue = signalValue - queue.commandBuffers.size();
-        if (!queue.hasCompleted(recycleValue))
-        {
-            coronaHardwareCheck(waitTimeline(device.logicalDevice, queue.timelineSemaphore, recycleValue));
-            queue.observeCompletion(recycleValue);
-        }
+        coronaHardwareCheck(SubmissionPoint{&queue, recycleValue}.wait());
     }
 
     currentRecordQueue = &queue;
@@ -239,17 +245,24 @@ HardwareExecutorVulkan &HardwareExecutorVulkan::commit(bool submitPendingWaits)
     submit.commandBufferInfoCount = 1;
     submit.pCommandBufferInfos = &command;
 
-    // Resource retirement samples this counter concurrently with queue submission.
-    queue.timelineValue->store(signalValue, std::memory_order_release);
-    const auto result = vkQueueSubmit2(queue.vkQueue, 1, &submit, VK_NULL_HANDLE);
+    // Reserve the ownership node before Vulkan can accept the submission.
+    // On rejection commandList stays intact for commit() to restore and retry.
+    auto& batch = deferredReleaseQueue.emplace_back();
+    batch.submissionOwner = submissionOwner;
+    const auto result = horizon::detail::observeSubmission(horizon::SubmissionEvent::Kind::Submit,
+        reinterpret_cast<std::uintptr_t>(queue.vkQueue),
+        [&] { return vkQueueSubmit2(queue.vkQueue, 1, &submit, VK_NULL_HANDLE); });
     if (result != VK_SUCCESS)
     {
-        queue.timelineValue->store(previous, std::memory_order_release);
+        deferredReleaseQueue.pop_back();
+        if (result == VK_ERROR_DEVICE_LOST) device.markDeviceLost();
         coronaHardwareCheck(result);
     }
     layouts.committed = true;
+    queue.timelineValue->store(signalValue, std::memory_order_release);
     lastSubmission = {&queue, signalValue};
-    deferredReleaseQueue.push_back({lastSubmission, std::move(commandList)});
+    batch.point = lastSubmission;
+    batch.commands.swap(commandList);
     pendingWaits.clear();
     waitSemaphores.clear();
     signalSemaphores.clear();

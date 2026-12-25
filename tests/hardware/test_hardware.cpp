@@ -308,7 +308,7 @@ void test_present_retry()
 
 void check_device_memory_stats(VmaAllocator allocator)
 {
-    // Compare the fast counters with a full VMA walk before any submissions can retire.
+    // Compare the fast counters with a full VMA walk before any submissions.
     const VkPhysicalDeviceMemoryProperties* properties{};
     vmaGetMemoryProperties(allocator, &properties);
     VmaTotalStatistics totals{};
@@ -374,6 +374,124 @@ void test_device_local_buffers()
     expect(output.copyToData(result), "read back all device-local buffers");
     for (size_t i = 0; i < result.size(); ++i)
         expect(result[i] == 0x01010101u * (1 + i / words), "device-local buffer writes must stay isolated");
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL reject_submit(VkQueue, uint32_t, const VkSubmitInfo2*, VkFence)
+{
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL fail_timeline_wait(VkDevice, const VkSemaphoreWaitInfo*, uint64_t)
+{
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+void test_submission_lifetime()
+{
+    const auto context = getHardwareContext().getMainDevice();
+    const auto device = context->deviceManager.getLogicalDevice();
+    HardwareImage layers(1, 1, HardwareImage::Format::RGBA8_UNORM, HardwareImage::Usage::SampledImage, 3);
+    const auto allocator = ResourceManager::get(layers)->allocationOwner->allocator;
+    const auto allocations = [&] {
+        VmaTotalStatistics stats{};
+        vmaCalculateStatistics(allocator, &stats);
+        return stats.total.statistics.allocationCount;
+    };
+    const auto slot = [&](const HardwareImage& view) {
+        return context->resourceManager.storeSampledDescriptor(*ResourceManager::get(view));
+    };
+
+    // Finish A before blocking B so this also runs on a single physical queue.
+    HardwareExecutor completed;
+    auto buffer = HardwareBuffer::deviceLocal(1, 4, HardwareBuffer::Usage::StorageBuffer);
+    auto view = layers[0];
+    const auto available = slot(view);
+    completed << buffer.fill(7) << buffer.copyTo(view);
+    {
+        std::cerr << "GPU: injecting a rejected submission before retry\n";
+        struct RejectSubmission {
+            PFN_vkQueueSubmit2 original = std::exchange(vkQueueSubmit2, reject_submit);
+            ~RejectSubmission() { vkQueueSubmit2 = original; }
+        } rejected;
+        auto& state = HardwareBackendAccess::state(completed);
+        std::weak_ptr<void> owner = std::get<RecordedCommand>(state.pending.front()).owner;
+        expect(throws<std::runtime_error>([&] { completed.commit(); }) &&
+               !state.backend.getSubmissionPoint() && state.backend.deferredReleaseQueue.empty() &&
+               state.pending.size() == 2 && !owner.expired(),
+               "a rejected submission restores commands without publishing a completion point");
+    }
+    completed.commit().wait();
+
+    HardwareBuffer source(std::array{42u}, HardwareBuffer::Usage::StorageBuffer);
+    std::array<std::unique_ptr<HardwareExecutor>, 2> blocked;
+    std::array<std::weak_ptr<void>, 2> owners, dependencies;
+    std::set<int32_t> heldSlots;
+    {
+        // Unblock all submissions before the executors unwind, even on a failed assertion.
+        struct Gate {
+            VkDevice device;
+            VkSemaphore semaphore{};
+            ~Gate() {
+                if (!semaphore) return;
+                VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+                signal.semaphore = semaphore;
+                signal.value = 1;
+                if (vkSignalSemaphore(device, &signal) != VK_SUCCESS || vkDeviceWaitIdle(device) != VK_SUCCESS)
+                    std::abort();
+                vkDestroySemaphore(device, semaphore, nullptr);
+            }
+        } gate{device};
+        VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        timeline.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        info.pNext = &timeline;
+        coronaHardwareCheck(vkCreateSemaphore(device, &info, nullptr, &gate.semaphore));
+        VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        wait.semaphore = gate.semaphore;
+        wait.value = 1;
+        wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        const auto before = allocations();
+        for (uint32_t i = 0; i < blocked.size(); ++i) {
+            auto target = layers[i + 1];
+            expect(heldSlots.insert(slot(target)).second, "a submitted view must keep its descriptor slot");
+            blocked[i] = std::make_unique<HardwareExecutor>();
+            auto& executor = *blocked[i];
+            auto& state = HardwareBackendAccess::state(executor);
+            state.backend.waitSemaphores.push_back(wait);
+            executor << source.copyTo(target);
+            owners[i] = std::get<RecordedCommand>(state.pending.front()).owner;
+            auto dependency = std::make_shared<int>(42);
+            dependencies[i] = dependency;
+            executor.commit(std::move(dependency));
+        }
+        buffer = {};
+        view = {};
+        expect(allocations() + 1 == before, "a completed buffer must not wait for unrelated submissions");
+        view = layers[0];
+        expect(slot(view) == available, "completed views can reuse their slot during unrelated work");
+
+        std::cerr << "GPU: injecting a failed wait and two executor teardown failures\n";
+        {
+            // Only this single-threaded test calls Volk during injection.
+            struct WaitFailure {
+                PFN_vkWaitSemaphores original = std::exchange(vkWaitSemaphores, fail_timeline_wait);
+                ~WaitFailure() { vkWaitSemaphores = original; }
+            } failure;
+            expect(throws<std::runtime_error>([&] { blocked.front()->wait(); }) && !owners.front().expired(),
+                   "an unsuccessful wait leaves the command alive");
+            for (auto& executor : blocked) executor.reset();
+        }
+        context->collectCompletedSubmissions();
+        for (size_t i = 0; i < owners.size(); ++i)
+            expect(!owners[i].expired() && !dependencies[i].expired(),
+                   "failed teardown must retain each in-flight command, view and host dependency");
+    }
+    completed.wait(); // Normal executor activity collects completed orphaned batches.
+    for (size_t i = 0; i < owners.size(); ++i)
+        expect(owners[i].expired() && dependencies[i].expired(),
+               "orphaned commands must release after their own submissions complete");
+    const auto first = layers[1], second = layers[2];
+    expect(std::set{slot(first), slot(second)} == heldSlots, "completion returns both submitted view slots");
 }
 
 void test_resource_capabilities()
@@ -620,15 +738,16 @@ void test_gpu()
         void commitCommand(HardwareExecutorVulkan&) override {
             if (fail) throw std::runtime_error("injected recording failure");
         }
-    } retry;
+    };
+    auto retry = std::make_shared<RetryCommand>();
     const auto previous = backend.getSubmissionPoint();
     const auto waitCount = backend.waitSemaphores.size();
-    backend.wait(previous).record(&retry);
+    backend.wait(previous).record(retry.get(), retry);
     try { backend.commit(); } catch (const std::runtime_error&) {}
     expect(backend.commandList.size() == 1 && backend.getSubmissionPoint().queue == previous.queue &&
            backend.getSubmissionPoint().value == previous.value && backend.waitSemaphores.size() == waitCount,
            "failed recording preserves the previous completion point and does not duplicate waits");
-    retry.fail = false;
+    retry->fail = false;
     backend.commit();
     executor.wait();
     expect(backend.commandList.empty(), "retry consumes the recorded command");
@@ -637,8 +756,8 @@ void test_gpu()
     HardwareBuffer suffix(zeros, HardwareBuffer::Usage::StorageBuffer);
     HardwareImage frame(4, 2, HardwareImage::Format::RGBA8_UNORM);
     executor << source.copyTo(prefix) << HardwareDisplayer{}(frame);
-    retry.fail = true;
-    pending.emplace_back(RecordedCommand{retry});
+    retry->fail = true;
+    pending.emplace_back(RecordedCommand{*retry, retry});
     executor << source.copyTo(suffix);
     bool failed = false;
     try { executor.commit(); } catch (const std::runtime_error&) { failed = true; }
@@ -646,7 +765,7 @@ void test_gpu()
     expect(failed && prefix.copyToData(output) && output == input && suffix.copyToData(output) && output == zeros,
            "a skipped frame submits its prefix even if recording the suffix fails");
     expect(prefix.copyFromData(zeros.data(), sizeof(zeros)), "reset the completed prefix before retry");
-    retry.fail = false;
+    retry->fail = false;
     executor.commit().wait();
     expect(prefix.copyToData(output) && output == zeros && suffix.copyToData(output) && output == input,
            "retry submits the suffix exactly once and leaves the completed prefix alone");
@@ -704,6 +823,7 @@ int main(int argc, char** argv)
                 return 77;
             }
             test_device_local_buffers();
+            test_submission_lifetime();
             test_resource_capabilities();
             test_padded_storage_buffer();
             test_compute_timestamps();

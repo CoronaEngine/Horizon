@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include <ktm/ktm.h>
@@ -14,7 +15,7 @@ struct ResourceManager
     // Subviews retain the allocation and every cached VkImageView.
     struct ImageAllocation
     {
-        VkDevice device{VK_NULL_HANDLE};
+        DeviceManager *device{nullptr};
         VmaAllocator allocator{VK_NULL_HANDLE};
         VkImage image{VK_NULL_HANDLE};
         VmaAllocation allocation{VK_NULL_HANDLE};
@@ -39,13 +40,13 @@ struct ResourceManager
         uint32_t capacity{0};
         uint32_t nextIndex{0};
         std::vector<uint32_t> freeIndices;
-        std::vector<uint32_t> retiredIndices;
     };
 
     ResourceManager();
     ~ResourceManager();
 
     void initResourceManager(DeviceManager &device, VkInstance instance);
+    // The context drains submitted commands before tearing down the allocator.
     void cleanUpResourceManager();
 
     // Image operations
@@ -70,10 +71,7 @@ struct ResourceManager
                                                   bool hostVisibleMapped,
                                                   AllocationPolicy policy = AllocationPolicy::Automatic,
                                                   bool preferWithinBudget = false);
-    // LastCommand is reserved for private allocations retained by every
-    // recorded command that uses them until its submission completes.
-    enum class BufferRetirement { QueueTimelines, LastCommand };
-    void destroyBuffer(BufferHardwareWrap &buffer, BufferRetirement retirement = BufferRetirement::QueueTimelines);
+    void destroyBuffer(BufferHardwareWrap &buffer);
 
     // Descriptor operations
     [[nodiscard]] int32_t storeDescriptor(ImageHardwareWrap &image);
@@ -117,43 +115,18 @@ struct ResourceManager
         info.pQueueFamilyIndices = queueFamilies.data();
     }
 
-    // Minimal deferred destruction: the GPU handles are captured here and freed
-    // once every queue passed the recorded timeline. destroyBuffer/destroyImage
-    // no longer block and never call vkDeviceWaitIdle.
-    struct RetireQueue;
-    std::unique_ptr<RetireQueue> retireQueue_;
-    void captureQueueTimelines(std::vector<VkSemaphore> &semaphores,
-                               std::vector<uint64_t> &values, bool skipCompleted = false);
-    void reclaimRetiredResources(bool force = false);
+    struct UploadCache;
+    std::unique_ptr<UploadCache> uploadCache_;
+
+    // A command retains the exact buffer or image view whose slot it can use.
+    // Serialize slot allocation, descriptor writes and the wrapper's cached index.
+    std::mutex descriptorMutex_;
     // Called with the descriptor lock held and a newly allocated index.
     [[nodiscard]] bool storeDescriptorAt(ImageHardwareWrap &image, uint32_t descriptorIndex,
                                          bool sampled = false, Sampler sampler = Sampler::ImageDefault);
     [[nodiscard]] bool storeDescriptorAt(BufferHardwareWrap &buffer, uint32_t descriptorIndex);
     uint32_t allocateDescriptorIndex(uint32_t binding);
-    void retireDescriptorIndex(uint32_t binding, int32_t &index);
-    void reclaimDescriptorIndices();
-    struct DescriptorWait
-    {
-        VkSemaphore semaphore{VK_NULL_HANDLE};
-        uint64_t value{0};
-    };
-    // Retired indices are reused only after all captured submissions complete.
-    // CPU command records/callers must retain the resource while storing its index.
-    std::vector<DescriptorWait> descriptorWaits;
-    //enum class DescriptorBindingType : uint8_t
-    //{
-    //   Texture = 0,
-    //   StorageBuffer = 1,
-    //   StorageImage = 2,
-    //   Uniform = 3
-    //};
-
-    //template <typename THandle>
-    //struct BindingEntry
-    //{
-    //    THandle handle = static_cast<THandle>(VK_NULL_HANDLE);
-    //    int bindingIndex = -1;
-    //};
+    void releaseDescriptorIndex(uint32_t binding, int32_t &index);
 
     void createVmaAllocator(VkInstance instance);
     void createTextureSampler();

@@ -34,7 +34,7 @@ class DeviceManager
         }
         VkSemaphore timelineSemaphore{VK_NULL_HANDLE};
         VkFence queueWaitFence{VK_NULL_HANDLE};
-        uint32_t queueFamilyIndex = -1;
+        uint32_t queueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         VkQueue vkQueue{VK_NULL_HANDLE};
         VkCommandPool commandPool{VK_NULL_HANDLE};
         std::array<VkCommandBuffer, 3> commandBuffers{};
@@ -80,6 +80,9 @@ class DeviceManager
 
     void initDeviceManager(const CreateCallback &createCallback, const VkInstance &vkInstance, const VkPhysicalDevice &physicalDevice);
     void cleanUpDeviceManager();
+    [[nodiscard]] VkResult waitIdle() noexcept;
+    void markDeviceLost() noexcept { deviceLost.store(true, std::memory_order_release); }
+    [[nodiscard]] bool isDeviceLost() const noexcept { return deviceLost.load(std::memory_order_acquire); }
 
     const QueueUtils* findPresentQueue(VkSurfaceKHR surface, uint32_t& graphicsFamily) const;
 
@@ -111,8 +114,7 @@ class DeviceManager
     }
 
   private:
-    friend class HardwareExecutorVulkan;
-    friend struct ResourceManager;  // 允许 ResourceManager 访问队列以进行延迟销毁同步
+    friend struct HardwareExecutorVulkan;
 
     void createDevices(const CreateCallback &createInfo, const VkInstance &vkInstance);
     void createQueueUtils();
@@ -122,6 +124,7 @@ class DeviceManager
 
     VkPhysicalDevice physicalDevice{VK_NULL_HANDLE};
     VkDevice logicalDevice{VK_NULL_HANDLE};
+    std::atomic_bool deviceLost{false};
     FeaturesUtils deviceFeaturesUtils;
 
     std::atomic_uint16_t currentComputeQueueIndex{0};
