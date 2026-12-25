@@ -1,5 +1,4 @@
 add_subdirectory(logging)
-add_subdirectory(hotfix/api)
 
 if(HORIZON_BUILD_ENGINE)
     file(GLOB_RECURSE SOURCE_FILES CONFIGURE_DEPENDS

@@ -6,7 +6,6 @@ if(WIN32 AND HORIZON_BUILD_OCARINA)
 endif()
 
 add_subdirectory(core)
-add_subdirectory(hotfix)
 
 # Keep the checks also used by CI available from CLion's All CTest runner.
 find_package(Python 3.11 COMPONENTS Interpreter REQUIRED)

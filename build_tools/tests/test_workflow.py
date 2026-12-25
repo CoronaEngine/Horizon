@@ -141,23 +141,10 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(feature_cmake_options(targets=[target]), ["-DHORIZON_BUILD_TRACE_MODE_TESTS=ON"])
         self.assertEqual(feature_cmake_options(targets=["ocarina-tests"]), [])
         self.assertEqual(target_family_for_target("test-core-parsetype"), "ocarina-tests")
-        self.assertEqual(target_family_for_target("horizon-hotfix-build-cmake"), "core")
         self.assertEqual(target_family_for_targets(["test-core-parsetype"]), "ocarina-tests")
         self.assertEqual(target_family_for_targets(["HorizonExamples", "ocarina-native"]), "examples")
         with self.assertRaises(ValueError):
             target_family_for_targets(["HorizonExamples", "test-core-parsetype"])
-
-    def test_hotfix_targets_infer_the_core_build_on_every_platform(self) -> None:
-        targets = ["horizon-hotfix", "horizon-hotfix-build-cmake", "horizon-hotfix-process-posix",
-                   "horizon-hotfix-process-windows", "horizon-hotfix-runtime-fixture",
-                   "horizon-test-hotfix-runtime"]
-        for platform in ("win32", "linux", "darwin"):
-            with self.subTest(platform=platform), patch.object(dev.sys, "platform", platform):
-                self.assertEqual(target_family_for_targets(targets), "core")
-
-    def test_retired_vision_hotfix_family_is_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            target_family_slug("vision-hotfix")
 
     def test_build_commands_keep_all_requested_targets(self):
         for command in ("build", "build-fast", "rebuild"):

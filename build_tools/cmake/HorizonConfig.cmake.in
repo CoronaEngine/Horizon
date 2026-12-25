@@ -8,8 +8,7 @@ set(_horizon_include_dir "@HORIZON_PACKAGE_INCLUDE_DIR@")
 set(_horizon_lib_dir "@HORIZON_PACKAGE_LIB_DIR@")
 set(_horizon_bin_dir "@HORIZON_PACKAGE_BIN_DIR@")
 set(_horizon_slang_dir "@HORIZON_PACKAGE_SLANG_DIR@")
-set(_horizon_share_dir "@HORIZON_PACKAGE_SHARE_DIR@")
-foreach(_var IN ITEMS _horizon_include_dir _horizon_lib_dir _horizon_bin_dir _horizon_slang_dir _horizon_share_dir)
+foreach(_var IN ITEMS _horizon_include_dir _horizon_lib_dir _horizon_bin_dir _horizon_slang_dir)
     if(NOT IS_ABSOLUTE "${${_var}}")
         set(${_var} "${_horizon_prefix}/${${_var}}")
     endif()
@@ -22,9 +21,6 @@ set(_horizon_static_suffix "${CMAKE_STATIC_LIBRARY_SUFFIX}")
 set(Horizon_PACKAGE_RUNTIME_DIR "${_horizon_bin_dir}")
 set(Horizon_BUILTIN_SLANG_DIR "${_horizon_bin_dir}/slang")
 set(Horizon_OCARINA_SOURCE_DIR "${_horizon_include_dir}/horizon/src")
-set(Horizon_HOTFIX_SOURCE_DIR "${_horizon_share_dir}/horizon/hotfix/src/hotfix")
-set(Horizon_HOTFIX_MANIFEST "${_horizon_share_dir}/horizon/hotfix/build_tools/cmake/horizon_hotfix_manifest.cmake")
-set(HORIZON_HOTFIX_RUNTIME_API_TARGET Horizon::hotfix-runtime-api)
 
 # Header-only / header-only-style dependencies exposed only through private
 # Horizon::vendor::* targets, never as upstream global target names.
@@ -144,35 +140,6 @@ if(@HORIZON_PACKAGE_HAS_OCARINA@)
     _horizon_import_ocarina_shared(Horizon::ocarina ocarina)
     set_target_properties(Horizon::ocarina PROPERTIES
         INTERFACE_LINK_LIBRARIES "Horizon::ocarina-native")
-endif()
-
-# ------------------------------------------------------------------------------
-# Hotfix helper targets and source/manifest locations
-# ------------------------------------------------------------------------------
-if(NOT TARGET Horizon::hotfix-api)
-    add_library(Horizon::hotfix-api INTERFACE IMPORTED GLOBAL)
-    set_target_properties(Horizon::hotfix-api PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_horizon_include_dir};${_horizon_include_dir}/horizon/src/hotfix;${_horizon_dsl_include_dir}"
-        INTERFACE_COMPILE_FEATURES "cxx_std_20")
-endif()
-_horizon_import_static(Horizon::hotfix-build-cmake "${CMAKE_STATIC_LIBRARY_PREFIX}horizon-hotfix-build-cmake")
-set_target_properties(Horizon::hotfix-build-cmake PROPERTIES
-    INTERFACE_LINK_LIBRARIES "Horizon::hotfix-api")
-if(WIN32)
-    _horizon_import_static(Horizon::hotfix-process-windows "${CMAKE_STATIC_LIBRARY_PREFIX}horizon-hotfix-process-windows")
-    set_target_properties(Horizon::hotfix-process-windows PROPERTIES
-        INTERFACE_LINK_LIBRARIES "Horizon::hotfix-api")
-elseif(UNIX)
-    _horizon_import_static(Horizon::hotfix-process-posix "${CMAKE_STATIC_LIBRARY_PREFIX}horizon-hotfix-process-posix")
-    set_target_properties(Horizon::hotfix-process-posix PROPERTIES
-        INTERFACE_LINK_LIBRARIES "Horizon::hotfix-api;Threads::Threads")
-endif()
-if(NOT TARGET Horizon::hotfix-runtime-api)
-    add_library(Horizon::hotfix-runtime-api INTERFACE IMPORTED GLOBAL)
-    set_target_properties(Horizon::hotfix-runtime-api PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES
-            "${_horizon_include_dir};${_horizon_include_dir}/horizon/src;${_horizon_dsl_include_dir};${_horizon_include_dir}/horizon/src/hotfix;${_horizon_vendor_include}"
-        INTERFACE_LINK_LIBRARIES "Horizon::hotfix-api;Horizon::vendor::fmt")
 endif()
 
 # ------------------------------------------------------------------------------

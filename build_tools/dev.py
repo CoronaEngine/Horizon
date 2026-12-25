@@ -47,8 +47,6 @@ def target_family_for_target(target: str) -> str:
         return "examples"
     if target == "ocarina-tests" or target in TRACE_TEST_TARGETS or target.startswith("test-"):
         return "ocarina-tests"
-    if target.startswith("horizon-hotfix"):
-        return "core"
     if target.startswith("ocarina"):
         return "ocarina"
     return "core"

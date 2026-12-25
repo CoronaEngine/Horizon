@@ -26,7 +26,6 @@ if(HORIZON_BUILD_OCARINA)
 endif()
 
 add_subdirectory(src)
-add_subdirectory(src/hotfix)
 
 if(HORIZON_BUILD_OCARINA_TESTS)
     enable_testing()

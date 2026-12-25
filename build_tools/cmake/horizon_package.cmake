@@ -34,18 +34,17 @@ set(HORIZON_PACKAGE_VENDOR_INCLUDE_DIR "${CMAKE_INSTALL_INCLUDEDIR}/horizon/vend
 set(HORIZON_PACKAGE_VENDOR_LIB_DIR "${CMAKE_INSTALL_LIBDIR}/horizon/vendor")
 set(HORIZON_PACKAGE_SLANG_DIR "${CMAKE_INSTALL_LIBDIR}/horizon/slang")
 set(HORIZON_PACKAGE_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/Horizon")
-set(HORIZON_PACKAGE_SHARE_DIR "${CMAKE_INSTALL_DATADIR}")
 set(HORIZON_PACKAGE_HAS_OCARINA FALSE)
 
 # ------------------------------------------------------------------------------
-# Horizon public headers and Ocarina / hotfix headers
+# Horizon public headers and Ocarina headers
 # ------------------------------------------------------------------------------
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/"
     DESTINATION "${HORIZON_PACKAGE_INCLUDE_DIR}"
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp")
 # Keep the installed source-style include paths limited to public modules.
 # In particular, hardware implementation headers must never enter this tree.
-foreach(_module IN ITEMS ast core dsl generator hotfix math)
+foreach(_module IN ITEMS ast core dsl generator math)
     install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/${_module}"
         DESTINATION "${HORIZON_PACKAGE_INCLUDE_DIR}/horizon/src"
         FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" PATTERN "*.inl")
@@ -65,7 +64,7 @@ foreach(_relative IN ITEMS ktm/ktm quill/include/quill fmt/include/fmt)
         DESTINATION "${HORIZON_PACKAGE_VENDOR_INCLUDE_DIR}")
 endforeach()
 
-# Horizon links volk. The standalone hotfix runtime also needs fmt.
+# Bundle the libraries used by exported targets.
 set(_horizon_vendor_libraries volk fmt)
 if(HORIZON_BUILD_OCARINA)
     set(HORIZON_PACKAGE_HAS_OCARINA TRUE)
@@ -136,31 +135,6 @@ if(WIN32 AND TARGET Vulkan::Loader)
 endif()
 
 # ------------------------------------------------------------------------------
-# Hotfix support: headers are already installed; ship the manifest and the
-# implementation sources needed by consumers that own their hotfix runtime.
-# ------------------------------------------------------------------------------
-install(FILES "${CMAKE_CURRENT_LIST_DIR}/horizon_hotfix_manifest.cmake"
-    DESTINATION "${CMAKE_INSTALL_DATADIR}/horizon/hotfix/build_tools/cmake")
-foreach(_source IN ITEMS build_system.cpp file_tool.cpp hotfix.cpp
-        module_interface.cpp staged_module.cpp)
-    install(FILES "${PROJECT_SOURCE_DIR}/src/hotfix/${_source}"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/horizon/hotfix/src/hotfix")
-endforeach()
-foreach(_target IN ITEMS horizon-hotfix-build-cmake)
-    if(TARGET ${_target})
-        install(TARGETS ${_target}
-            ARCHIVE DESTINATION "${HORIZON_PACKAGE_VENDOR_LIB_DIR}")
-    endif()
-endforeach()
-if(WIN32 AND TARGET horizon-hotfix-process-windows)
-    install(TARGETS horizon-hotfix-process-windows
-        ARCHIVE DESTINATION "${HORIZON_PACKAGE_VENDOR_LIB_DIR}")
-elseif(UNIX AND TARGET horizon-hotfix-process-posix)
-    install(TARGETS horizon-hotfix-process-posix
-        ARCHIVE DESTINATION "${HORIZON_PACKAGE_VENDOR_LIB_DIR}")
-endif()
-
-# ------------------------------------------------------------------------------
 # Public engine targets and package configuration
 # ------------------------------------------------------------------------------
 install(TARGETS Horizon horizon-logging
@@ -189,12 +163,6 @@ endif()
 if(WIN32 AND TARGET Vulkan::Loader)
     list(APPEND _horizon_package_artifacts Vulkan::Loader)
 endif()
-foreach(_hotfix_helper IN ITEMS horizon-hotfix-build-cmake
-        horizon-hotfix-process-windows horizon-hotfix-process-posix)
-    if(TARGET ${_hotfix_helper})
-        list(APPEND _horizon_package_artifacts ${_hotfix_helper})
-    endif()
-endforeach()
 add_custom_target(HorizonPackageArtifacts DEPENDS ${_horizon_package_artifacts})
 
 configure_package_config_file(

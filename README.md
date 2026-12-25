@@ -177,7 +177,7 @@ CMake Tools 会单独启动构建进程。项目已为 Ninja + MSVC 的 C/C++ �
 
 | 使用场景 | 选择的 Debug preset | 构建目录 |
 | --- | --- | --- |
-| 共享日志、存储、tuple 与 hotfix 基础测试 | `core-debug` | `build/core/debug` |
+| 共享日志、存储和 tuple 基础测试 | `core-debug` | `build/core/debug` |
 | Horizon 硬件接口 | `engine-debug` | `build/engine/debug` |
 | HorizonExamples | `examples-debug` | `build/examples/debug` |
 | Ocarina | `ocarina-debug` | `build/ocarina/debug` |
@@ -201,8 +201,6 @@ CMake Tools 会单独启动构建进程。项目已为 Ninja + MSVC 的 C/C++ �
 ```
 
 把 `examples` 换成 `core`、`engine`、`ocarina` 或 `ocarina-tests`，即可构建相应目标族。`Debug` 的大小写必须保持不变；还可使用 `Release`、`RelWithDebInfo` 和 `MinSizeRel`。
-
-热更新统一使用跨平台 CMake 后端，`horizon-hotfix` 及其基础测试属于 `core`，不依赖 Ocarina。
 
 #### 第一次阅读渲染示例
 
@@ -312,7 +310,7 @@ ctest --test-dir build/ocarina-tests/release -C Release -L trace-mode-local --no
 
 ### 在 CLion 运行 All CTest
 
-选择 `ocarina-tests-local-release` CMake preset，构建后运行 **All CTest**。这个配置会注册新版 Core、Hotfix、Python、Ocarina，以及本地光追和 warp32 测试。已有个人 profile 可以设置 `HORIZON_BUILD_TRACE_MODE_TESTS=ON` 和 `HORIZON_BUILD_WARP32_TESTS=ON`。命令行可以使用同一套配置：
+选择 `ocarina-tests-local-release` CMake preset，构建后运行 **All CTest**。这个配置会注册新版 Core、Python、Ocarina，以及本地光追和 warp32 测试。已有个人 profile 可以设置 `HORIZON_BUILD_TRACE_MODE_TESTS=ON` 和 `HORIZON_BUILD_WARP32_TESTS=ON`。命令行可以使用同一套配置：
 
 ```sh
 cmake --preset ocarina-tests-local-release
