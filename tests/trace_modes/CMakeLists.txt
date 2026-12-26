@@ -43,7 +43,8 @@ set_tests_properties(horizon.trace_mode.software.selection PROPERTIES
 # Exercise the default fallback without inheriting a per-mesh SDF override.
 # The aligned triangle fixtures use the 128-cell clipmap's voxel centers.
 set(software_env "OC_SOFTWARE_TRACE=1;OC_SOFTWARE_BACKEND=;OC_SDF_RESOLUTION=128")
-set_tests_properties(horizon.trace_mode.software PROPERTIES ENVIRONMENT "${software_env}")
+trace_mode_test(software.dynamic-grid $<TARGET_FILE:test-software-trace> --check-grid)
+set_tests_properties(horizon.trace_mode.software horizon.trace_mode.software.dynamic-grid PROPERTIES ENVIRONMENT "${software_env}")
 trace_mode_test(software.sdf-mesh $<TARGET_FILE:test-sdf-mesh>)
 trace_mode_test(software.sdf $<TARGET_FILE:test-software-trace>)
 trace_mode_test(software.clip-world $<TARGET_FILE:test-clip-world>)

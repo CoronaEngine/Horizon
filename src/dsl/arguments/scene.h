@@ -6,10 +6,12 @@
 
 namespace ocarina {
 struct SoftwareSceneData;
+namespace detail { struct GridBinding; }
 
 // A scene argument captures one immutable version. Rebind after a TLAS update.
 // A default argument represents an empty scene in either tracing mode.
 class Accel {
+    friend struct detail::GridBinding;
     MemoryBlock block_;
 public:
     Accel() : block_(detail::resource_block(uint64_t{}, [](auto &, auto, uint32_t, Usage) {})) {}

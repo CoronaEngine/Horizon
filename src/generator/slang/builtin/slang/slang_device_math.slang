@@ -1026,6 +1026,7 @@ TriangleHit oc_trace_miss() {
 #if OC_SOFTWARE_TRACE
 #ifdef OC_SOFTWARE_CLIPMAP
 #include "slang_global_sdf.slang"
+#include "slang_dynamic_grid.slang"
 #else
 #include "slang_software_sdf.slang"
 #endif

@@ -439,20 +439,32 @@ Ocarina 根据 Vulkan 驱动报告的能力自动选择追踪路径。支持加�
 
 未设置或清空 `OC_SOFTWARE_BACKEND` 即可使用默认值。只接受表中两个后端名称。切换后端或分辨率需要重启进程并重建网格。着色器缓存按后端区分。距离场会影响进程中全部软件射线，包括主射线和遮挡查询。薄片、镂空结构、贴近起点的遮挡可能丢失或扩大。命中距离来自近似表面，重心坐标来自体素中心最近点，两者重建的位置可能不同。
 
-两种距离场共用 Horizon 内部的包围盒层次索引。网格模式通过它筛选实例，Clipmap 通过它分配稀疏表面页、计算体素距离及补查覆盖范围外的射线。Clipmap 覆盖内的步进只需采样距离场和查询表面记录。
+两种软件后端都不构建或遍历 BVH。网格模式逐个筛选实例包围盒。Clipmap 模式把静态世界和动态几何分开，统一返回原始实例编号、三角形编号、重心坐标和射线参数。
 
 [网格距离场](src/generator/slang/builtin/slang/slang_software_sdf.slang)用有符号 R8，每格单位为体素边长的 1/16。4×4×4 砖块用 64 位掩码和起始索引定位窄带内的表面记录，每条 8 字节，含原始三角形编号和两个 UNORM16 顶点权重。
 
 ### 全局距离场 Clipmap
 
 - 三级环形 R8_UNORM 三维纹理边长分别为 16、32、64 个世界单位。各级按 4 个体素独立对齐相机中心，两端各留 2 个体素供跨级插值。[遍历](src/generator/slang/builtin/slang/slang_global_sdf.slang)在每段使用覆盖它的最细一级，每步调用一次带重复寻址的线性 `SampleLevel`。超过最外层覆盖的射线段用已有的世界空间三角形索引补查。
-- [世界索引](src/dsl/arguments/software_clip_world.inl)由实例变换后的三角形构建。CPU 只为新进入的砖调度任务，根据扩张包围盒保守分配表面页，回收离开窗口的页。每砖一个 32 位页号，空砖用无效页号。每个已分配页保留 64 个 12 字节槽，记录实例编号、局部三角形编号、两个 UNORM16 顶点权重。稀疏粒度为整砖，页内按体素直接寻址。
-- [GPU 更新](src/generator/slang/builtin/slang/slang_clip_update.slang)每个线程组写一砖。线程求体素中心到最近面的距离，按最近面绕序定符号，截断到约 8 个体素，以 1/16 体素量化并偏移 128。仅距表面不超过一个体素的记录有效。相机未跨砖时无 GPU 更新，跨轴移动的重叠区域只写一次，传送超过整级宽度时该级全量更新。页池扩容会复制旧页。
-- Vision 在渲染前把更新排到当前视图的追踪命令之前。共用场景的视图按顺序使用同一组纹理，切换相距很远的视图会增加更新开销。直接构造 `Accel` 且未指定视图时，首次编码在原点初始化。场景几何、实例或变形数据重建会生成新的世界索引并重新初始化距离场。相机滚动不重建索引。
+- [静态世界索引](src/dsl/arguments/software_clip_world.inl)使用有界规则网格。每格通过偏移量访问连续的三角形引用，跨格过多的大面单独存放，超出预算时增大格宽。最外层窗口之外用 DDA 逐格求交。CPU 为新进入的砖调度任务，按扩张包围盒保守分配表面页，回收离开窗口的页。每砖一个 32 位页号，空砖用无效页号。每页有 64 个 12 字节槽，记录实例编号、局部三角形编号和两个 UNORM16 顶点权重。
+- [GPU 更新](src/generator/slang/builtin/slang/slang_clip_update.slang)在 1.5 格窄带内计算最近点，按面绕序定符号。仅距表面不超过一格的记录有效。[三轴距离变换](src/generator/slang/builtin/slang/slang_clip_propagate.slang)从窄带传播近似距离，截断到约 8 格，以 1/16 格量化并偏移 128。每块更新区域独立读取外扩 8 格的样本，避免结果依赖相机移动历史。相机未跨砖时无静态场更新，跨轴移动的重叠区域只写一次，传送超过整级宽度时该级全量更新。页池扩容会复制旧页。
+- Vision 按顺序在每个视图追踪之前选择和更新窗口。各视图共享静态世界索引与动态网格，按渲染器分别保留纹理和页池。每个场景最多缓存最近使用的四个窗口，超出时淘汰最久未使用的窗口。直接构造 `Accel` 且未指定视图时，首次编码在原点初始化。静态成员变更或场景布局重建会重新生成世界索引。相机滚动与已分离的动态物体更新复用静态索引。
+
+### 动态几何
+
+默认 Clipmap 路径直接读取 GPU 上的变形顶点。[局部网格构建](src/generator/slang/builtin/slang/slang_build_grid.slang)为每个变化的网格保存物体空间三角形快照，计算包围盒、计数、前缀和并写入面索引。超出引用预算的面进入独立列表。共享同一变形网格的实例复用快照，单独改变实例矩阵无需重建局部网格。静态实例首次移出背景时需要重建一次静态场，之后保留为动态实例，直到场景布局重建。Vision 构建场景时也将面积光源放入精确网格，以免体素中心近似值影响发光轮廓和运动矢量。
+
+[动态求交](src/generator/slang/builtin/slang/slang_dynamic_grid.slang)在超过 8 个动态实例时按每组 32 个实例生成三轴分段掩码。射线经筛选后变换到局部空间，方向不再归一化，从而保留原射线参数。随后逐格测试真实三角形，与静态场取最近命中。骨骼姿态更新无需回读顶点，仍有 GPU 构建和跨流同步开销。可选的网格距离场后端保留 CPU 烘焙和变形顶点回读。
+
+在 Vision 中，整个场景不超过 8 个实例且合计不超过 32 个三角形时，直接复用精确局部网格，避免为少量表面分配三级 Clipmap。常规场景的静态 SDF 仍有体素定位误差，尤其是用近似表面点计算逐像素运动时。
+
+### 测试与测量
 
 打开 `HORIZON_BUILD_OCARINA_TESTS` 和 `HORIZON_BUILD_TRACE_MODE_TESTS` 后，构建 `test-trace-modes`、`test-sdf-mesh`、`test-clip-world` 和 `test-software-trace`。[光追模式测试](tests/trace_modes/CMakeLists.txt)中的 `software` 测试默认路径，`software.sdf-mesh` 和 `software.clip-world` 验证 CPU 数据，`software.sdf` 和 `software.clipmap` 验证 GPU 命中、遮挡、变换及推进射线下界后的再次查询。Clipmap 另测传送、回滚和范围外查询。
 
 可用 `test-software-trace scene.bin input.rays output.hits` 对照相同射线。场景文件布局见[测试程序](tests/trace_modes/test_software_trace.cpp)的 `benchmark`。输入是连续的 `Ray`，输出依次为等长的 `TriangleHit`、`float` 距离、`uint32_t` 遮挡数组。程序分别计时最近命中与遮挡内核，预热一次后取五次 GPU 时间戳测量的中位数。
+
+`software.dynamic-grid` 覆盖混合命中、姿态快照、分组边界和多视图驻留。用 `test-software-trace --grids N scene.bin input.rays output.hits` 对单网格场景重放 N 个独立网格，沿 X 轴间隔 1.5 单位，N 取 1 至 256。此模式的 `GRID build_gpu_ms` 为 GPU 建表时间，不包括蒙皮和 CPU 提交时间。
 
 在同一张 RTX 卡上对照时，软件路径设置 `OC_SOFTWARE_TRACE=1`。测试硬件路径时取消该变量，在场景文件名前加 `--query` 或 `--pipeline`，分别强制 Ray Query 和 Ray Tracing Pipeline。两者共用原生三角形 BLAS 和实例 TLAS 的构建逻辑，单独报告首次构建的 GPU 时间。测试会检查实际编译模式，缺少所选功能时返回 77。两种模式支持相同的静态射线文件和移动测试。
 

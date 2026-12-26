@@ -28,7 +28,7 @@ namespace {
 thread_local ShaderCompilationBatch *current_batch = nullptr;
 
 // Increment on changes to the generated code or resource binding convention.
-constexpr unsigned slang_source_cache_version = 18u;
+constexpr unsigned slang_source_cache_version = 19u;
 // Route any implicit Slang descriptor heap outside Ocarina's explicit sets.
 // Such heaps can be synthesized during lowering and escape module reflection.
 constexpr uint32_t library_heap_set = RuntimeShaderLayout::parameterSet + 1u;
@@ -41,7 +41,7 @@ string read_source(const fs::path &path) {
 uint64_t builtin_hash(const fs::path &directory) {
     uint64_t key = slang_source_cache_version;
     for (const auto *name : {"slang_device_math.slang", "slang_device_resource.slang",
-                             "slang_software_sdf.slang", "slang_global_sdf.slang"}) {
+                             "slang_software_sdf.slang", "slang_global_sdf.slang", "slang_dynamic_grid.slang"}) {
         const auto path = directory / name;
         auto source = read_source(path);
         OC_ERROR_IF(source.empty(), "Missing Slang builtin: ", path.string());

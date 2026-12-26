@@ -8,8 +8,8 @@
 
 namespace ocarina::detail {
 
-std::vector<uint32_t> compile_clip_update(const std::filesystem::path &builtin_directory) {
-    const auto path = builtin_directory / "slang_clip_update.slang";
+std::vector<uint32_t> compile_grid_kernel(const std::filesystem::path &builtin_directory, const char *file_name) {
+    const auto path = builtin_directory / file_name;
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("Cannot open " + path.string());
     auto source = spirv::resource_preamble();
@@ -26,7 +26,7 @@ std::vector<uint32_t> compile_clip_update(const std::filesystem::path &builtin_d
     desc.targetCount = 1;
     Slang::ComPtr<slang::ISession> session;
     if (SLANG_FAILED(global->createSession(desc, session.writeRef())))
-        throw std::runtime_error("Cannot create Slang clipmap session");
+        throw std::runtime_error("Cannot create Slang grid session");
 
     Slang::ComPtr<slang::IBlob> diagnostics, code;
     auto check = [&](bool ok) {
@@ -34,7 +34,7 @@ std::vector<uint32_t> compile_clip_update(const std::filesystem::path &builtin_d
         const auto *message = diagnostics ? static_cast<const char *>(diagnostics->getBufferPointer()) : nullptr;
         throw std::runtime_error("Cannot compile " + path.string() + "\n" + (message ? message : "No diagnostics"));
     };
-    auto *module = session->loadModuleFromSourceString("clip_update", path.string().c_str(), source.c_str(),
+    auto *module = session->loadModuleFromSourceString("grid_kernel", path.string().c_str(), source.c_str(),
                                                        diagnostics.writeRef());
     check(module != nullptr);
     Slang::ComPtr<slang::IEntryPoint> entry;

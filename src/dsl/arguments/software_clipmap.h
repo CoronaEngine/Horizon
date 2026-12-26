@@ -15,5 +15,7 @@ struct ClipUpdate {
 
 [[nodiscard]] MemoryBlock clipmap_block(const SoftwareSceneData &layout, const HardwareBuffer &scene);
 [[nodiscard]] ClipUpdate update_clipmap(const Accel &accel, float3 eye);
+// The owner selects its window before encoding that view's trace commands.
+[[nodiscard]] ClipUpdate update_clipmap_view(const Accel &accel, float3 eye, uintptr_t view);
 
 }// namespace ocarina::detail

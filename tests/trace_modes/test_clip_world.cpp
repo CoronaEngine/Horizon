@@ -55,38 +55,53 @@ SoftwareSceneData build_world() {
     return scene;
 }
 
-void check_tree(const SoftwareSceneData &scene) {
-    constexpr size_t triangles = copies * occupied.size(), nodes = 2 * triangles - 1;
-    require(scene.index_offset == 32 * nodes && scene.bytes.size() == 32 * nodes + 48 * triangles,
-            "unexpected clipmap tree layout");
+void check_grid(const SoftwareSceneData &scene) {
+    constexpr size_t triangles = copies * occupied.size();
+    require(scene.index_offset % 16 == 0 && scene.bytes.size() == scene.index_offset + 48 * triangles,
+            "unexpected world triangle layout");
     auto word = [&](size_t offset) {
         uint32_t value;
         std::memcpy(&value, scene.bytes.data() + offset, sizeof(value));
         return value;
     };
-    std::set<std::pair<uint32_t, uint32_t>> ids;
-    // Independently decode the update shader's layout. An inner node's
-    // escape must land immediately after its two complete child subtrees.
-    const auto walk = [&](auto &self, size_t i) -> size_t {
-        require(i < nodes, "node index out of bounds");
-        const auto next = word(32 * i + 12), triangle = word(32 * i + 28);
-        if (triangle == UINT32_MAX) {
-            require(next == self(self, self(self, i + 1)), "broken subtree escape");
-        } else {
-            require(next == i + 1 && triangle < triangles, "invalid leaf");
-            const size_t base = scene.index_offset + 48 * triangle;
-            const auto inst = word(base + 12), prim = word(base + 28);
-            require(inst < occupied.size() && prim >= 1 && prim <= copies && ids.emplace(inst, prim).second,
-                    "lost original instance or primitive ID");
-            const auto &p = occupied[inst];
-            require(std::bit_cast<float>(word(base)) == float(4 * p[0] + 2) &&
-                        std::bit_cast<float>(word(base + 16)) == float(4 * p[0] + 2) - .5f &&
-                        std::bit_cast<float>(word(base + 36)) == float(4 * p[1] + 2) + .5f,
-                    "wrong world-space triangle");
+
+    // Decode the DDA layout independently. Every bin is sorted by original
+    // source order and every packed triangle occurs in at least one bin.
+    const uint32_t cells = word(32) * word(36) * word(40);
+    const uint32_t references = word(52);
+    require(word(44) == 0 && word(48) == triangles && cells && word(64) == 0 &&
+                word(64 + 4 * cells) == references, "invalid static grid header");
+    const size_t start = 64 + 4 * (cells + 1);
+    require(start + 4 * references <= scene.index_offset, "truncated grid");
+    std::set<uint32_t> seen;
+    for (uint32_t bin = 0; bin < cells; ++bin) {
+        const auto begin = word(64 + 4 * bin), end = word(68 + 4 * bin);
+        require(begin <= end && end <= references, "invalid grid offsets");
+        for (uint32_t i = begin; i < end; ++i) {
+            const auto index = word(start + 4 * i);
+            require(index < triangles && (i == begin || index > word(start + 4 * (i - 1))),
+                    "invalid triangle reference");
+            seen.insert(index);
         }
-        return next;
-    };
-    require(walk(walk, 0) == nodes && ids.size() == triangles, "coincident triangles dropped");
+    }
+    require(seen.size() == triangles, "missing grid references");
+    std::set<std::pair<uint32_t, uint32_t>> ids;
+    for (auto index : seen) {
+        const size_t base = scene.index_offset + 48 * index;
+        const auto inst = word(base + 12), prim = word(base + 28);
+        require(inst < occupied.size() && prim >= 1 && prim <= copies && ids.emplace(inst, prim).second,
+                "lost original instance or primitive ID");
+        const auto &p = occupied[inst];
+        require(std::bit_cast<float>(word(base)) == float(4 * p[0] + 2) &&
+                    std::bit_cast<float>(word(base + 16)) == float(4 * p[0] + 2) - .5f &&
+                    std::bit_cast<float>(word(base + 36)) == float(4 * p[1] + 2) + .5f,
+                "wrong world-space triangle");
+    }
+    auto corrupt = scene.bytes;
+    const uint32_t invalid = UINT32_MAX;
+    std::memcpy(corrupt.data() + start, &invalid, sizeof(invalid));
+    expect_error<std::invalid_argument>([&] { (void)detail::ClipWorld(corrupt, scene.index_offset); });
+    expect_error<std::invalid_argument>([&] { (void)detail::ClipWorld(scene.bytes, 16); });
 }
 
 void check_spatial_index() {
@@ -114,63 +129,60 @@ void check_spatial_index() {
     const auto scene = build_software_scene(meshes, instances);
     require(scene.bytes == build_software_scene(meshes, instances).bytes, "non-deterministic spatial index");
     const auto count = indices.size() - 1;
-    std::vector<detail::ClipNode> nodes(2 * count - 1);
-    require(scene.index_offset == nodes.size() * sizeof(detail::ClipNode) &&
-                scene.bytes.size() == scene.index_offset + count * 48,
-            "degenerate triangle or collapsed instance survived");
-    std::memcpy(nodes.data(), scene.bytes.data(), scene.index_offset);
-
+    detail::ClipWorld world(scene.bytes, scene.index_offset);
+    const auto &grid = world.grid();
+    require(grid.triangles == count && grid.giants == 1 && grid.references >= count - 1 &&
+                grid.size() <= detail::ClipGrid::max_cells, "invalid giant split or collapsed instance survived");
+    require(world.minimum()[0] == -65536.f && world.maximum()[0] == 65536.f &&
+                grid.lo[0] > -61.f && grid.hi[0] < 61.f, "giant face changed regular bin extents");
     std::set<uint32_t> seen;
-    const auto verify = [&](auto &self, size_t i, unsigned depth) -> void {
-        require(i < nodes.size() && depth < 60, "invalid or unbounded subdivision");
-        const auto &node = nodes[i];
-        require(node.escape > i && node.escape <= nodes.size(), "invalid escape");
-        if (node.triangle == UINT32_MAX) {
-            const size_t left = i + 1;
-            self(self, left, depth + 1);
-            const size_t right = nodes[left].escape;
-            self(self, right, depth + 1);
-            require(node.escape == nodes[right].escape, "escape does not span both children");
-            for (int k = 0; k < 3; ++k)
-                require(node.lo[k] == std::min(nodes[left].lo[k], nodes[right].lo[k]) &&
-                            node.hi[k] == std::max(nodes[left].hi[k], nodes[right].hi[k]),
-                        "parent bounds differ from child union");
-            return;
-        }
-        require(node.escape == i + 1 && node.triangle < count, "invalid leaf");
-        const auto *data = scene.bytes.data() + scene.index_offset + 48 * node.triangle;
-        uint32_t instance, primitive;
-        std::memcpy(&instance, data + 12, 4);
-        std::memcpy(&primitive, data + 28, 4);
-        require(instance == 1 && primitive != 1 && primitive < indices.size() && seen.insert(primitive).second,
-                "original source identity lost");
-        const auto [a, b, c] = indices[primitive];
-        for (int k = 0; k < 3; ++k) {
-            const auto coordinates = {vertices[a][k], vertices[b][k], vertices[c][k]};
-            require(node.lo[k] == std::min(coordinates) && node.hi[k] == std::max(coordinates),
-                    "leaf bounds do not enclose the original primitive");
-        }
-    };
-    verify(verify, 0, 0);
-    require(nodes[0].escape == nodes.size() && seen.size() == count, "incomplete spatial index");
-
-    // Replay the shader's escape walk. A point in the empty gap between
-    // scattered clusters must prune the dense groups without walking them.
-    size_t visited = 0, overlap = 0;
-    constexpr float probe[3]{20.f, 0.f, 0.f};
-    for (size_t i = 0; i < nodes.size();) {
-        const auto &node = nodes[i];
-        ++visited;
-        bool inside = true;
+    world.for_each(world.minimum().data(), world.maximum().data(), [&](uint32_t id, const detail::ClipTriangle &tri) {
+        require(id < count && tri.instance == 1 && tri.primitive != 1 && tri.primitive < indices.size() &&
+                    seen.insert(tri.primitive).second, "source IDs lost or duplicated");
+        const auto [a, b, c] = indices[tri.primitive];
         for (int k = 0; k < 3; ++k)
-            inside &= node.lo[k] <= probe[k] && node.hi[k] >= probe[k];
-        if (inside && node.triangle != UINT32_MAX) ++overlap;
-        i = inside ? i + 1 : node.escape;
+            require(tri.a[k] == vertices[a][k] && tri.b[k] == vertices[b][k] && tri.c[k] == vertices[c][k],
+                    "triangle vertices differ from source");
+        return false;
+    });
+    require(seen.size() == count, "missing coincident or giant triangle");
+
+    // Check both the empty gap and a point completely outside the regular
+    // bins. Only the giant face spans these regions.
+    for (float x : {20.f, 30000.f}) {
+        uint32_t visits = 0;
+        const float probe[3]{x, 0.f, 0.f};
+        world.for_each(probe, probe, [&](uint32_t, const detail::ClipTriangle &tri) {
+            ++visits;
+            require(tri.primitive == 0, "unrelated triangle in gap");
+            return false;
+        });
+        require(visits == 1, "giant lost outside regular bins");
     }
-    require(overlap == 1 && visited < nodes.size() / 4, "spatial pruning failed in an empty gap");
+
+    // Compare arbitrary and cell-aligned query boxes against a direct scan.
+    for (int i = -64; i <= 64; ++i) {
+        float lo[3]{float(i), -.1f, 0.f}, hi[3]{float(i) + 3.f, 4.f, 3.f};
+        std::set<uint32_t> expected, actual;
+        for (uint32_t j = 0; j < indices.size(); ++j) {
+            if (j == 1) continue;
+            const auto [a, b, c] = indices[j];
+            bool inside = true;
+            for (int k = 0; k < 3; ++k) {
+                const auto coords = {vertices[a][k], vertices[b][k], vertices[c][k]};
+                inside &= std::min(coords) <= hi[k] && std::max(coords) >= lo[k];
+            }
+            if (inside) expected.insert(j);
+        }
+        world.for_each(lo, hi, [&](uint32_t, const detail::ClipTriangle &tri) {
+            require(actual.insert(tri.primitive).second, "duplicate bin candidate");
+            return false;
+        });
+        require(actual == expected, "static bin query differs from brute force");
+    }
 }
 
-void check_moves(std::span<const std::byte> nodes, int n) {
+void check_moves(const detail::ClipWorld &world, int n) {
     detail::ClipResidency level;
     std::map<Coord, uint32_t> resident;
     size_t peak = 0;
@@ -178,7 +190,21 @@ void check_moves(std::span<const std::byte> nodes, int n) {
                          Coord{-3, -6, -1}, Coord{-7, -7, -8}, Coord{70, -90, 50},
                          Coord{-5, -5, -5}, Coord{-2, -4, -4}}) {
         std::map<Coord, uint32_t> incoming;
-        for (const auto &job : level.move(nodes, n * 4, 1.f, origin)) {
+        std::vector<detail::ClipSlab> slabs;
+        const auto jobs = level.move(world, n * 4, 1.f, origin, &slabs);
+        size_t next = 0;
+        for (const auto &slab : slabs) {
+            require(slab.first == next, "noncontiguous slab");
+            for (uint32_t z = 0; z < slab.size[2]; ++z)
+                for (uint32_t y = 0; y < slab.size[1]; ++y)
+                    for (uint32_t x = 0; x < slab.size[0]; ++x) {
+                        const auto &job = jobs.at(next++);
+                        require(job.brick[0] == slab.lower[0] + int(x) && job.brick[1] == slab.lower[1] + int(y) &&
+                                    job.brick[2] == slab.lower[2] + int(z), "slab and jobs disagree");
+                    }
+        }
+        require(next == jobs.size(), "incomplete slab coverage");
+        for (const auto &job : jobs) {
             const Coord p{job.brick[0], job.brick[1], job.brick[2]};
             require(!resident.contains(p) && incoming.emplace(p, job.page).second,
                     "duplicate update or overwritten retained brick");
@@ -202,20 +228,20 @@ void check_moves(std::span<const std::byte> nodes, int n) {
         require(incoming.empty() && level.page_count() == peak, "invalid slab extent or failed page recycling");
         resident.swap(expected);
     }
-    expect_error<std::invalid_argument>([&] { (void)level.move(nodes, 33, 1.f, {}); });
-    expect_error<std::invalid_argument>([&] { (void)level.move(nodes, n * 4, 0.f, {}); });
-    expect_error<std::out_of_range>([&] { (void)level.move(nodes, n * 4, 1.f, {INT32_MAX, 0, 0}); });
+    expect_error<std::invalid_argument>([&] { (void)level.move(world, 33, 1.f, {}); });
+    expect_error<std::invalid_argument>([&] { (void)level.move(world, n * 4, 0.f, {}); });
+    expect_error<std::out_of_range>([&] { (void)level.move(world, n * 4, 1.f, {INT32_MAX, 0, 0}); });
 }
 
 }// namespace
 
 int main() try {
     const auto scene = build_world();
-    check_tree(scene);
+    check_grid(scene);
     check_spatial_index();
-    const auto nodes = std::span(scene.bytes).first(scene.index_offset);
-    check_moves(nodes, 8);
-    check_moves(nodes, 10); // ring wrap cannot assume a power of two
+    const detail::ClipWorld world(scene.bytes, scene.index_offset);
+    check_moves(world, 8);
+    check_moves(world, 10); // ring wrap cannot assume a power of two
     return 0;
 } catch (const std::exception &e) {
     std::cerr << "Clipmap world test failed: " << e.what() << '\n';

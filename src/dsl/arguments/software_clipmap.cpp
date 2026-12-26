@@ -1,8 +1,10 @@
 #include "software_clipmap.h"
+#include "software_dynamic.h"
 #include "software_clip_world.h"
 #include "dsl/compiler/shader_files.h"
 #include "generator/slang/clip_update.h"
 #include "generator/slang/software_trace_config.h"
+#include <list>
 #include <mutex>
 
 namespace ocarina::detail {
@@ -16,14 +18,14 @@ constexpr uint32_t level_count = 3;
 // The encoder snapshots this table for each dispatch, just like the TLAS.
 struct LevelHeader {
     float lower[3], cell;
-    uint32_t cells, texture, exterior_nodes, reserved;
+    uint32_t cells, texture, exterior_enabled, reserved;
     uint32_t ring[3], pad;
     uint64_t pages, surfaces;
 };
 static_assert(sizeof(LevelHeader) == 64 && offsetof(LevelHeader, texture) == 20 &&
               offsetof(LevelHeader, pages) == 48);
 struct Exterior {
-    uint64_t nodes, triangles;
+    uint64_t grid, triangles;
 };
 
 struct Level {
@@ -34,46 +36,56 @@ struct Level {
     uint32_t capacity{};
 };
 
-Compute::RuntimeShader update_shader() {
-    static const auto code = compile_clip_update(ShaderFiles::instance().runtime_directory() / "slang");
-    return {code, "main", sizeof(ClipPush)};
+Compute::RuntimeShader update_shader(bool propagate) {
+    const auto directory = ShaderFiles::instance().runtime_directory() / "slang";
+    static const auto seed = compile_grid_kernel(directory, "slang_clip_update.slang");
+    static const auto edt = compile_grid_kernel(directory, "slang_clip_propagate.slang");
+    return {propagate ? edt : seed, "main", sizeof(ClipPush)};
 }
 
 struct Clipmap {
     std::mutex mutex;
     const uint32_t cells = software_sdf_resolution();
-    Bytes nodes;
+    ClipWorld grid;
+    uint32_t triangles_offset;
     HardwareBuffer source, world;
-    Compute pipeline{update_shader()};
-    std::array<Level, level_count> levels{};
+    Compute seed{update_shader(false)}, propagate{update_shader(true)};
+    struct Window {
+        uintptr_t view;
+        std::array<Level, level_count> levels{};
+    };
+    // A scene can outlive a pipeline. Bound the number of retained windows,
+    // while keeping the immutable world buffers and kernels shared.
+    std::list<Window> windows;
 
-    Clipmap(const SoftwareSceneData &layout, const HardwareBuffer &scene) {
-        if (!layout.index_offset || layout.index_offset >= layout.bytes.size() ||
-            layout.index_offset % sizeof(ClipNode) || (layout.bytes.size() - layout.index_offset) % 48)
-            throw std::invalid_argument("Invalid clipmap world data");
-        const auto count = layout.index_offset / sizeof(ClipNode);
-        const auto triangles = (layout.bytes.size() - layout.index_offset) / 48;
-        if (count != 2 * triangles - 1)
-            throw std::invalid_argument("Invalid clipmap tree size");
-        nodes.assign(layout.bytes.begin(), layout.bytes.begin() + layout.index_offset);
-        for (uint32_t i = 0; i < count; ++i) {
-            ClipNode node;
-            std::memcpy(&node, nodes.data() + i * sizeof(node), sizeof(node));
-            if (node.escape <= i || node.escape > count ||
-                (node.triangle != UINT32_MAX && node.triangle >= triangles))
-                throw std::invalid_argument("Invalid clipmap tree link");
+    Window &select_window(uintptr_t view) {
+        for (auto it = windows.begin(); it != windows.end(); ++it) {
+            if (it->view != view) continue;
+            windows.splice(windows.begin(), windows, it);
+            return windows.front();
         }
+        constexpr size_t max_windows = 4;
+        if (windows.size() == max_windows) windows.pop_back();
+        auto &window = windows.emplace_front();
+        window.view = view;
+        return window;
+    }
+
+    Clipmap(const SoftwareSceneData &layout, const HardwareBuffer &scene)
+        : grid(layout.bytes, layout.index_offset), triangles_offset(layout.index_offset) {
         // A caller can enqueue a device-local scene upload and its first trace
         // in the same batch. Lazy initialization during encode happens before
         // that batch runs, so stage from the immutable CPU layout in this case.
         source = scene.getMappedData() ? scene :
                  HardwareBuffer::upload(checked_dimension(layout.bytes.size()), layout.bytes.data());
-        pipeline.prepare();
+        seed.prepare();
+        propagate.prepare();
     }
 
-    ClipUpdate move(float3 eye) {
+    ClipUpdate move(float3 eye, uintptr_t view = 0) {
         ClipUpdate result;
         auto &commands = result.commands;
+        HardwareBuffer scratch;
         const uint32_t n = cells / 4;
         const uint32_t volume = cells * cells * cells;
         // Beyond this range float32 cannot preserve a half-cell offset.
@@ -92,6 +104,7 @@ struct Clipmap {
             commands.emplace_back(source.copyTo(world));
             source = {};
         }
+        auto &levels = select_window(view).levels;
         for (uint32_t i = 0; i < level_count; ++i) {
             auto &level = levels[i];
             const float cell = float(16u << i) / float(cells);
@@ -100,7 +113,8 @@ struct Clipmap {
                 const float center = std::floor(eye[axis] / (4.f * cell) + .5f);
                 origin[axis] = int32_t(center) - int32_t(n / 2);
             }
-            const auto jobs = level.resident.move(nodes, cells, cell, origin);
+            std::vector<ClipSlab> slabs;
+            const auto jobs = level.resident.move(grid, cells, cell, origin, &slabs);
             result.bricks[i] = checked_dimension(jobs.size());
             if (!jobs.empty()) {
                 auto &header = level.header;
@@ -112,13 +126,11 @@ struct Clipmap {
                 }
                 if (i == level_count - 1) {
                     // Scenes contained in the outer box need no exterior walk.
-                    ClipNode root;
-                    std::memcpy(&root, nodes.data(), sizeof(root));
-                    header.exterior_nodes = 0;
+                    header.exterior_enabled = 0;
                     for (int axis = 0; axis < 3; ++axis)
-                        if (root.lo[axis] < header.lower[axis] + 2.f * cell ||
-                            root.hi[axis] > header.lower[axis] + float(cells - 2) * cell)
-                            header.exterior_nodes = checked_dimension(nodes.size() / sizeof(ClipNode));
+                        if (grid.minimum()[axis] < header.lower[axis] + 2.f * cell ||
+                            grid.maximum()[axis] > header.lower[axis] + float(cells - 2) * cell)
+                            header.exterior_enabled = 1;
                 }
                 if (!level.field) {
                     level.field = HardwareImage(HardwareImage::CreateInfo{
@@ -137,24 +149,45 @@ struct Clipmap {
                 }
                 HardwareBuffer tasks;
                 commands.emplace_back(tasks.createDeviceLocal(storage, jobs.data(), jobs.size(), sizeof(ClipJob)));
-                const Compute::Binding bindings[] = {
-                    {world.storeReadDescriptor(), Target::Push, offsetof(ClipPush, nodes)},
-                    {world.storeReadDescriptor(), Target::Push, offsetof(ClipPush, triangles), nodes.size()},
-                    {tasks.storeReadDescriptor(), Target::Push, offsetof(ClipPush, jobs)},
-                    {level.pages.storeWriteDescriptor(), Target::Push, offsetof(ClipPush, pages)},
-                    {level.surfaces.storeWriteDescriptor(), Target::Push, offsetof(ClipPush, surfaces)},
-                    {level.field.storeWriteDescriptor(), Target::Push, offsetof(ClipPush, texture), 0, true}};
                 ClipPush push{};
-                push.count = checked_dimension(nodes.size() / sizeof(ClipNode));
                 push.cells = cells;
                 push.cell_size = cell;
-                // Bound even a cold build to modest individual dispatches.
-                for (uint32_t first = 0; first < result.bricks[i];) {
-                    const auto count = std::min(4096u, result.bricks[i] - first);
-                    push.first = first;
-                    commands.emplace_back(pipeline.dispatch(ktm::uvec3(count, 1u, 1u),
-                        std::as_bytes(std::span{&push, 1}), bindings));
-                    first += count;
+                // Each disjoint incoming slab needs eight seed samples of
+                // context on both sides, even outside the active window.
+                // Scratch lives only until this batch retires and can be
+                // reused across levels. Retained texels are never rewritten.
+                for (const auto &slab : slabs) {
+                    push.first = slab.first;
+                    std::array<uint32_t, 3> extent{};
+                    for (int axis = 0; axis < 3; ++axis) {
+                        push.lower[axis] = slab.lower[axis];
+                        push.bricks[axis] = slab.size[axis];
+                        extent[axis] = 4 * slab.size[axis] + 16;
+                    }
+                    const auto size = extent[0] * extent[1] * extent[2];
+                    if (!scratch || scratch.getElementCount() < size)
+                        scratch = HardwareBuffer::deviceLocal(size, sizeof(uint32_t), storage);
+                    const Compute::Binding seeds[] = {
+                        {world.storeReadDescriptor(), Target::Push, offsetof(ClipPush, grid)},
+                        {world.storeReadDescriptor(), Target::Push, offsetof(ClipPush, triangles), triangles_offset},
+                        {tasks.storeReadDescriptor(), Target::Push, offsetof(ClipPush, jobs)},
+                        {level.pages.storeWriteDescriptor(), Target::Push, offsetof(ClipPush, pages)},
+                        {level.surfaces.storeWriteDescriptor(), Target::Push, offsetof(ClipPush, surfaces)},
+                        {scratch.storeWriteDescriptor(), Target::Push, offsetof(ClipPush, scratch)}};
+                    const auto data = std::as_bytes(std::span{&push, 1});
+                    commands.emplace_back(seed.dispatch(ktm::uvec3(extent[0] / 4, extent[1] / 4, extent[2] / 4),
+                                                        data, seeds));
+                    const Compute::Binding lines[] = {
+                        {scratch.storeReadWriteDescriptor(), Target::Push, offsetof(ClipPush, scratch)},
+                        {level.field.storeWriteDescriptor(), Target::Push, offsetof(ClipPush, texture), 0, true}};
+                    for (uint32_t axis = 0; axis < 3; ++axis) {
+                        push.axis = axis;
+                        // X then Y then Z. Shrink each completed dimension
+                        // by the halo that is no longer needed.
+                        const auto width = axis == 0 ? extent[1] : extent[0] - 16;
+                        const auto height = axis == 2 ? extent[1] - 16 : extent[2];
+                        commands.emplace_back(propagate.dispatch(ktm::uvec3(width, height, 1u), data, lines));
+                    }
                 }
             }
             result.field_bytes += volume;
@@ -183,14 +216,15 @@ struct ClipBinding {
         constexpr uint32_t levels_size = level_count * sizeof(LevelHeader);
         const auto address = params.allocate(1, levels_size + sizeof(Exterior));
         params.pointers.push_back({target, offset, address});
-        if (state->levels.back().header.exterior_nodes) {
+        const auto &levels = state->windows.front().levels;
+        if (levels.back().header.exterior_enabled) {
             const auto exterior = address + levels_size;
             params.bindings.push_back({state->world.storeReadDescriptor(), Target::Arguments, exterior});
             params.bindings.push_back({state->world.storeReadDescriptor(), Target::Arguments,
-                                       exterior + 8u, state->nodes.size()});
+                                       exterior + 8u, state->triangles_offset});
         }
         for (uint32_t i = 0; i < level_count; ++i) {
-            const auto &level = state->levels[i];
+            const auto &level = levels[i];
             const uint32_t base = address + i * uint32_t(sizeof(LevelHeader));
             std::memcpy(params.arguments.data() + base, &level.header, sizeof(LevelHeader));
             params.bindings.push_back({level.field.storeSampledDescriptor(), Target::Arguments,
@@ -210,11 +244,15 @@ MemoryBlock clipmap_block(const SoftwareSceneData &layout, const HardwareBuffer 
 }
 
 ClipUpdate update_clipmap(const Accel &accel, float3 eye) {
-    const auto *slot = accel.memory_block().resource;
+    return update_clipmap_view(accel, eye, 0);
+}
+
+ClipUpdate update_clipmap_view(const Accel &accel, float3 eye, uintptr_t view) {
+    const auto *slot = grid_background(accel).resource;
     const auto *binding = slot ? slot->bind.target<ClipBinding>() : nullptr;
     if (!binding) return {};
     std::lock_guard lock(binding->state->mutex);
-    return binding->state->move(eye);
+    return binding->state->move(eye, view);
 }
 
 }// namespace ocarina::detail

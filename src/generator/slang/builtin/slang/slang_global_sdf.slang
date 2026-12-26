@@ -2,7 +2,7 @@
 // logical volume's lower face. Physical texel zero moves around the ring.
 struct OCClipLevel {
     float4 grid; // world minimum, cell size
-    uint4 field; // resolution, R8_UNORM image, exterior node count, reserved
+    uint4 field; // resolution, R8_UNORM image, exterior enabled, reserved
     uint4 ring;  // physical location of logical cell (0,0,0), reserved
     uint64_t pages;
     uint64_t surfaces;
@@ -100,11 +100,13 @@ TriangleHit oc_clip_march(OCClipLevel level, Ray ray, float invSpeed, float2 int
     return oc_trace_miss();
 }
 
-// The update BVH doubles as a fallback *outside* the outermost level. A
-// camera-relative grid alone cannot cover arbitrary world-space query rays.
-struct OCClipNode {
-    float3 lo; uint escape;
-    float3 hi; uint primitive;
+// The static world's uniform bins also cover rays entering the view from
+// outside the outermost clip level. Giant faces are stored once, separately.
+struct OCClipGrid {
+    float3 lo; float cell;
+    float3 hi; float invCell;
+    uint3 dims; uint giants;
+    uint triangles, references, pad0, pad1;
 };
 struct OCClipTriangle {
     float3 a; uint instance;
@@ -112,50 +114,78 @@ struct OCClipTriangle {
     float3 c; uint pad;
 };
 
-TriangleHit oc_clip_exterior(uint64_t handle, uint count, Ray ray, float3 invDir, bool3 parallel,
+void oc_clip_intersect(OCClipTriangle tri, Ray ray, float2 covered, float start, inout float stop,
+                       inout TriangleHit best, inout float distance) {
+    float3 e1 = tri.b - tri.a, e2 = tri.c - tri.a;
+    float3 p = cross(ray.dir_max.xyz, e2), r = ray.org_min.xyz - tri.a;
+    float det = dot(e1, p);
+    if (det == 0.f) return;
+    float3 q = cross(r, e1);
+    float u = dot(r, p) / det, v = dot(ray.dir_max.xyz, q) / det;
+    float t = dot(e2, q) / det;
+    if (u >= 0.f && v >= 0.f && u + v <= 1.f && t >= start && t <= stop &&
+        (t < covered.x || t > covered.y)) {
+        best.inst_id = tri.instance;
+        best.prim_id = tri.primitive;
+        best.bary = float2(1.f - u - v, u);
+        distance = stop = t;
+    }
+}
+
+TriangleHit oc_clip_exterior(uint64_t handle, Ray ray, float3 invDir, bool3 parallel,
                              float2 covered, TriangleHit best, inout float distance) {
     uint64_t* exterior = (uint64_t*)(handle + 192u);
-    OCClipNode* nodes = (OCClipNode*)exterior[0];
+    OCClipGrid grid = *((OCClipGrid*)exterior[0]);
     OCClipTriangle* triangles = (OCClipTriangle*)exterior[1];
-    float3 origin = ray.org_min.xyz, direction = ray.dir_max.xyz;
+    uint* offsets = (uint*)(exterior[0] + 64u);
+    uint* ids = offsets + (grid.dims.x * grid.dims.y * grid.dims.z + 1u);
     float start = ray.org_min.w, stop = ray.dir_max.w;
     if (best.inst_id != 0xffffffffu) stop = min(stop, covered.x);
     if (start >= covered.x) start = max(start, covered.y);
-    uint i = 0u;
-    [loop] while (i < count) {
-        OCClipNode node = nodes[i];
-        float3 a = (node.lo - origin) * invDir, b = (node.hi - origin) * invDir;
-        float3 lo = select(parallel, start.xxx, min(a, b));
-        float3 hi = select(parallel, stop.xxx, max(a, b));
-        float nearT = max(start, max(lo.x, max(lo.y, lo.z)));
-        float farT = min(stop, min(hi.x, min(hi.y, hi.z)));
-        if (nearT > farT || (nearT >= covered.x && farT <= covered.y) ||
-            any(parallel & ((origin < node.lo) | (origin > node.hi)))) {
-            i = node.escape;
-            continue;
-        }
-        ++i;
-        if (node.primitive == 0xffffffffu) continue;
-        OCClipTriangle tri = triangles[node.primitive];
-        float3 e1 = tri.b - tri.a, e2 = tri.c - tri.a;
-        float3 p = cross(direction, e2), r = origin - tri.a;
-        float det = dot(e1, p);
-        if (det == 0.f) continue;
-        float3 q = cross(r, e1);
-        float u = dot(r, p) / det, v = dot(direction, q) / det;
-        float t = dot(e2, q) / det;
-        if (u >= 0.f && v >= 0.f && u + v <= 1.f && t >= start && t <= stop &&
-            (t < covered.x || t > covered.y)) {
-            best.inst_id = tri.instance;
-            best.prim_id = tri.primitive;
-            best.bary = float2(1.f - u - v, u);
-            distance = stop = t;
-        }
+    [loop] for (uint i = 0; i < grid.giants; ++i)
+        oc_clip_intersect(triangles[ids[grid.references + i]], ray, covered, start, stop, best, distance);
+    if (grid.references == 0u) return best;
+
+    // Clip before DDA. Parallel axes stay in their initial cell. The tiny
+    // padding handles planar bounds and edge rays on the outermost faces.
+    float3 origin = ray.org_min.xyz, direction = ray.dir_max.xyz;
+    float3 lower = grid.lo - .00025f * grid.cell, upper = grid.hi + .00025f * grid.cell;
+    if (any(parallel & ((origin < lower) | (origin > upper)))) return best;
+    float3 a = (lower - origin) * invDir, b = (upper - origin) * invDir;
+    float3 lo = select(parallel, start.xxx, min(a, b));
+    float3 hi = select(parallel, stop.xxx, max(a, b));
+    float enter = max(start, max(lo.x, max(lo.y, lo.z)));
+    float leave = min(stop, min(hi.x, min(hi.y, hi.z)));
+    if (enter > leave || (enter >= covered.x && leave <= covered.y)) return best;
+
+    float3 at = ((origin - grid.lo) + direction * enter) * grid.invCell;
+    int3 cell = int3(clamp(at, 0.f, float3(grid.dims - 1u)));
+    int3 stride = select(direction > 0.f, int3(1), int3(-1));
+    float3 face = float3(cell + max(stride, int3(0)));
+    float3 nextT = select(parallel, float3(3.402823466e38f),
+                          ((grid.lo - origin) + face * grid.cell) * invDir);
+    float3 deltaT = abs(invDir) * grid.cell;
+    uint limit = grid.dims.x + grid.dims.y + grid.dims.z;
+    [loop] for (uint k = 0; k < limit; ++k) {
+        uint3 c = uint3(cell);
+        uint binIndex = c.x + grid.dims.x * (c.y + grid.dims.y * c.z);
+        uint end = offsets[binIndex + 1u];
+        [loop] for (uint i = offsets[binIndex]; i < end; ++i)
+            oc_clip_intersect(triangles[ids[i]], ray, covered, start, stop, best, distance);
+
+        // A triangle in this bin can intersect beyond the next boundary.
+        // Stop only after all potentially closer bins have been visited.
+        uint axis = nextT.x <= nextT.y ? 0u : 1u;
+        if (nextT.z < nextT[axis]) axis = 2u;
+        if (min(leave, stop) < nextT[axis]) break;
+        cell[axis] += stride[axis];
+        if (uint(cell[axis]) >= grid.dims[axis]) break;
+        nextT[axis] += deltaT[axis];
     }
     return best;
 }
 
-TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float distance) {
+TriangleHit oc_static_trace(uint64_t handle, Ray ray, out float distance) {
     distance = 0.f;
     float3 origin = ray.org_min.xyz, direction = ray.dir_max.xyz;
     float speed2 = dot(direction, direction);
@@ -167,9 +197,9 @@ TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float d
     bool3 parallel = direction == 0.f;
     float3 invDir = 1.f / select(parallel, float3(1.f), direction);
     float2 c = oc_clip_interval(levels[2], origin, invDir, parallel, bounds);
-    uint exteriorCount = levels[2].field.z;
+    bool exterior = levels[2].field.z != 0u;
     TriangleHit hit = oc_trace_miss();
-    if (c.x >= c.y && exteriorCount == 0u) return hit;
+    if (c.x >= c.y && !exterior) return hit;
     float2 m = oc_clip_interval(levels[1], origin, invDir, parallel, c);
     float2 f = oc_clip_interval(levels[0], origin, invDir, parallel, m);
     float start = c.x;
@@ -183,17 +213,8 @@ TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float d
                             interval.y == c.y, distance);
         if (hit.inst_id != 0xffffffffu) break;
     }
-    if (exteriorCount != 0u && (ray.org_min.w < c.x ||
+    if (exterior && (ray.org_min.w < c.x ||
         (hit.inst_id == 0xffffffffu && ray.dir_max.w > c.y)))
-        hit = oc_clip_exterior(handle, exteriorCount, ray, invDir, parallel, c, hit, distance);
+        hit = oc_clip_exterior(handle, ray, invDir, parallel, c, hit, distance);
     return hit;
-}
-
-TriangleHit oc_trace_closest(uint64_t handle, Ray ray) {
-    float distance;
-    return oc_trace_closest_with_distance(handle, ray, distance);
-}
-
-bool oc_trace_occlusion(uint64_t handle, Ray ray) {
-    return oc_trace_closest(handle, ray).inst_id != 0xffffffffu;
 }

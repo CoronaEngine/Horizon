@@ -125,16 +125,16 @@ bool oc_sdf_trace(uint64_t handle, float3 O, float3 D, float tmin, float tmax,
     return false;
 }
 
-// The same preorder index as the clipmap builder, with an instance ID in
-// each leaf. Meshes only store a distance field and sparse surface records.
-struct OCSdfScene { uint64_t nodes, instances, meshes; };
-struct OCSdfInstance {
-    uint64_t mesh, padding;
-    float4 row0, row1, row2;
+// The optional per-mesh backend uses one flat array of instance bounds.
+// The post-filter slot and the source instance number may differ.
+struct OCSdfScene {
+    uint64_t instances, meshes;
+    uint count, padding;
 };
-struct OCSdfNode {
-    float3 lo; uint escape;
-    float3 hi; uint instance;
+struct OCSdfInstance {
+    float3 lo; uint instance;
+    float3 hi; uint mesh;
+    float4 row0, row1, row2;
 };
 
 TriangleHit oc_sdf_scene(uint64_t handle, Ray ray, bool anyHit, out float distance) {
@@ -142,28 +142,20 @@ TriangleHit oc_sdf_scene(uint64_t handle, Ray ray, bool anyHit, out float distan
     distance = 0.f;
     if (handle == 0 || ray.org_min.w > ray.dir_max.w) return result;
     OCSdfScene scene = *((OCSdfScene*)handle);
-    OCSdfNode* nodes = (OCSdfNode*)scene.nodes;
     OCSdfInstance* instances = (OCSdfInstance*)scene.instances;
     uint64_t* meshes = (uint64_t*)scene.meshes;
     float3 origin = ray.org_min.xyz, direction = ray.dir_max.xyz;
     bool3 parallel = direction == 0.f;
     float3 invDir = 1.f / select(parallel, float3(1.f), direction);
     float closest = ray.dir_max.w;
-    uint index = 0u, count = nodes[0].escape;
-    [loop] while (index < count) {
-        OCSdfNode node = nodes[index];
-        float3 a = (node.lo - origin) * invDir, b = (node.hi - origin) * invDir;
+    [loop] for (uint index = 0; index < scene.count; ++index) {
+        OCSdfInstance inst = instances[index];
+        float3 a = (inst.lo - origin) * invDir, b = (inst.hi - origin) * invDir;
         float3 lo = select(parallel, ray.org_min.www, min(a, b));
         float3 hi = select(parallel, closest.xxx, max(a, b));
         float nearT = max(ray.org_min.w, max(lo.x, max(lo.y, lo.z)));
         float farT = min(closest, min(hi.x, min(hi.y, hi.z)));
-        if (nearT > farT || any(parallel & ((origin < node.lo) | (origin > node.hi)))) {
-            index = node.escape;
-            continue;
-        }
-        ++index;
-        if (node.instance == 0xffffffffu) continue;
-        OCSdfInstance inst = instances[node.instance];
+        if (nearT > farT || any(parallel & ((origin < inst.lo) | (origin > inst.hi)))) continue;
         float4 p = float4(origin, 1.f);
         float3 O = float3(dot(inst.row0, p), dot(inst.row1, p), dot(inst.row2, p));
         // Preserve t across the affine transform, including nonuniform scale.
@@ -172,10 +164,10 @@ TriangleHit oc_sdf_scene(uint64_t handle, Ray ray, bool anyHit, out float distan
         float t;
         uint primitive;
         float2 bary;
-        if (!oc_sdf_trace(meshes[uint(inst.mesh)], O, D, ray.org_min.w, closest, t, primitive, bary))
+        if (!oc_sdf_trace(meshes[inst.mesh], O, D, ray.org_min.w, closest, t, primitive, bary))
             continue;
         distance = closest = t;
-        result.inst_id = node.instance;
+        result.inst_id = inst.instance;
         result.prim_id = primitive;
         result.bary = bary;
         if (anyHit) break;

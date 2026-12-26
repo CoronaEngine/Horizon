@@ -1,5 +1,6 @@
 #include "tests/runtime/trace_scene_oracle.h"
 #include "dsl/arguments/software_clipmap.h"
+#include "dsl/arguments/software_dynamic.h"
 #include "generator/slang/software_trace_config.h"
 
 #include <algorithm>
@@ -132,9 +133,9 @@ double elapsed(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
 
-void roll(const Accel &scene, float3 eye, int frame) {
+void roll(const Accel &scene, float3 eye, int frame, uintptr_t view = 0) {
     auto begin = Clock::now();
-    auto update = detail::update_clipmap(scene, eye);
+    auto update = view ? detail::update_clipmap_view(scene, eye, view) : detail::update_clipmap(scene, eye);
     const auto cpu = elapsed(begin);
     double gpu_ms = 0;
     if (!update.commands.empty()) {
@@ -158,6 +159,81 @@ void roll(const Accel &scene, float3 eye, int frame) {
 }
 
 #include "clip_flight.inl"
+
+void check_dynamic() {
+    test::Scene fixture;
+    const auto identity = make_float4x4(1.f);
+    std::vector<SoftwareMeshData> meshes{build_software_mesh(fixture.vertices, fixture.triangles)};
+    const auto background = upload(test::software_scene(meshes[0], std::array{identity}), meshes);
+    roll(background, make_float3(0.f), -1);
+    const HardwareBuffer indices(fixture.triangles, test::storage);
+    HardwareBuffer vertices(fixture.vertices, test::storage);
+    auto build = [&] {
+        std::vector<HardwareExecutor::Command> cmd;
+        auto grid = detail::build_dynamic_grid(cmd, vertices, indices, 6, 2, sizeof(float3), 0, sizeof(Triangle));
+        auto mirror = identity;
+        mirror[0].x = -2.f;
+        mirror[2].z = .5f;
+        mirror[3].z = 2.f;
+        auto front = identity;
+        front[3].z = 1.f;
+        std::vector<detail::DynamicInstance> items{{grid, 17, mirror}, {grid, 9, front}};
+        // Exercise bit 31 and a partial second group. Its two members
+        // span widely separated scales, with the smaller at the high end.
+        for (uint i = 2; i <= 32; ++i) {
+            auto distant = front;
+            distant[3].x = i == 32 ? -100000.f : -500.f + 10.f * float(i);
+            items.push_back({grid, 100 + i, distant});
+        }
+        auto narrow = front;
+        narrow[0].x = .0006f;
+        narrow[3].x = 1.024f;
+        items.push_back({grid, 133, narrow});
+        auto hybrid = detail::combine_dynamic(background, items, cmd);
+        HardwareExecutor gpu;
+        for (auto &command : cmd) gpu << std::move(command);
+        gpu.commit().wait();
+        const auto work = detail::update_clipmap(hybrid, make_float3(0.f));
+        require(work.commands.empty() && work.field_bytes == 3u * 128u * 128u * 128u &&
+                    work.bricks == std::array<uint32_t, 3>{}, "pose update discarded static residency");
+        return hybrid;
+    };
+    auto original = build();
+    for (auto &v : fixture.vertices) v.x += 4.f;
+    require(vertices.copyFromData(fixture.vertices.data(), sizeof(fixture.vertices)), "pose write failed");
+    auto moved = build();
+    // Changing poses and alternating far-apart view streams must not
+    // evict the other camera's static residency.
+    roll(original, make_float3(100.f), -1, 1);
+    roll(moved, make_float3(0.f), 0);
+    roll(moved, make_float3(100.f), 0, 1);
+    roll(original, make_float3(0.f), 0);
+    const auto down = make_float3(0.f, 0.f, -2.f);
+    std::vector<Ray> rays{
+        make_ray(make_float3(.25f, .25f, 3.f), down),
+        make_ray(make_float3(-4.5f, .375f, 3.f), down),
+        make_ray(make_float3(4.25f, .25f, 3.f), down),
+        make_ray(make_float3(.25f, .25f, 3.f), down, .9f),
+        make_ray(make_float3(.25f, .25f, 3.f), down)};
+    rays.back().org_min.w = std::nextafter(1.f, 2.f);
+    const auto a = trace(original, rays, false);
+    const auto b = trace(moved, rays, false);
+    require(a.hits[0].inst_id == 9 && a.hits[0].prim_id == 0 && a.distances[0] == 1.f &&
+            std::abs(a.hits[0].bary.x - .55f) < 1e-5f && std::abs(a.hits[0].bary.y - .2f) < 1e-5f,
+            "lost dynamic pose or barycentrics");
+    require(a.hits[1].inst_id == 17 && a.hits[1].prim_id == 1 && a.distances[1] == .5f,
+            "mirrored grid instance changed ray parameter");
+    require(a.hits[2].is_miss() && a.hits[3].is_miss() && a.hits[4].inst_id == 0,
+            "dynamic grid failed clipping or alpha retry");
+    require(b.hits[0].inst_id == 0 && b.hits[1].is_miss() && b.hits[2].inst_id == 9,
+            "moving the grid did not uncover the static scene");
+    const std::vector<Ray> probes{
+        make_ray(make_float3(-189.75f, .25f, 3.f), down),
+        make_ray(make_float3(1.02415f, .25f, 3.f), down)};
+    const auto c = trace(original, probes, false);
+    require(c.hits[0].inst_id == 131 && c.hits[1].inst_id == 133,
+            "coarse dynamic masks lost a boundary instance");
+}
 
 void check_transforms() {
     test::Scene fixture;
@@ -240,7 +316,7 @@ void check_transforms() {
 // Optional local benchmark. The fixture stores a mesh count, image dimensions,
 // four camera float3s, then vertex/triangle counts, packed xyz, uint3 indices
 // and two float3 colors per triangle. Rays are supplied independently.
-void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode) {
+void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode, uint grids = 0) {
     static_assert(sizeof(Triangle) == 12 && sizeof(Ray) == 32 && sizeof(TriangleHit) == 16);
     std::ifstream file(geometry, std::ios::binary);
     file.exceptions(std::ios::failbit | std::ios::badbit);
@@ -260,6 +336,8 @@ void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode) 
     std::vector<SoftwareInstance> instances;
     const bool native = mode != TraceMode::Auto;
     std::vector<test::NativeTrace::Instance> hardware;
+    std::vector<detail::DynamicInstance> dynamic;
+    Accel accel;
     HardwareExecutor builder;
     HardwareExecutor::TimestampPool build_pool(2);
     if (native) builder << build_pool.write(0);
@@ -271,6 +349,29 @@ void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode) 
         for (auto &v : vertices) file.read(reinterpret_cast<char *>(&v), 12);
         file.read(reinterpret_cast<char *>(faces.data()), faces.size() * 12);
         file.ignore(faces.size() * 24);
+        if (grids) {
+            require(count == 1 && detail::software_clipmap_enabled(), "grid replay requires one clipmap mesh");
+            const HardwareBuffer verts(vertices, test::storage), idx(faces, test::storage);
+            std::vector<HardwareExecutor::Command> commands;
+            for (uint j = 0; j < grids; ++j) {
+                auto transform = make_float4x4(1.f);
+                transform[3].x = 1.5f * float(j);
+                auto grid = detail::build_dynamic_grid(commands, verts, idx, uint(vertices.size()), uint(faces.size()),
+                                                       sizeof(float3), 0, sizeof(Triangle));
+                bytes += grid.data.getElementCount() * grid.data.getElementSize();
+                dynamic.push_back({std::move(grid), j, transform});
+            }
+            accel = detail::combine_dynamic(Accel{}, dynamic, commands);
+            builder << build_pool.write(0);
+            for (auto &cmd : commands) builder << std::move(cmd);
+            builder << build_pool.write(1);
+            builder.commit().wait();
+            std::array<uint64_t, 2> ticks;
+            require(build_pool.read(ticks), "missing dynamic grid timestamps");
+            build_ms = double((ticks[1] - ticks[0]) & build_pool.validMask()) * build_pool.periodNs() * 1e-6;
+            std::cout << "GRID instances=" << grids << " grid_bytes=" << bytes << " build_gpu_ms=" << build_ms << std::endl;
+            continue;
+        }
         if (native) {
             test::NativeAS blas;
             builder << blas.build(HardwareBuffer(vertices, test::storage), HardwareBuffer(faces, test::storage),
@@ -284,7 +385,6 @@ void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode) 
         bytes += meshes.back().bytes.size();
         instances.push_back({i, make_float4x4(1.f)});
     }
-    Accel accel;
     SoftwareSceneData layout;
     if (native) {
         test::NativeAS tlas;
@@ -295,7 +395,7 @@ void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode) 
         const auto ms = double((ticks[1] - ticks[0]) & build_pool.validMask()) * build_pool.periodNs() * 1e-6;
         std::cout << "NATIVE instances=" << count << " build_gpu_ms=" << ms << std::endl;
         accel = Accel{tlas};
-    } else {
+    } else if (!grids) {
         auto start = Clock::now();
         layout = build_software_scene(meshes, instances);
         build_ms += elapsed(start);
@@ -305,7 +405,7 @@ void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode) 
         flight(accel, batches[1], batches[2], mode);
         return;
     }
-    const auto clip = !native && detail::software_clipmap_enabled();
+    const auto clip = !native && !grids && detail::software_clipmap_enabled();
     const auto endpoint = eye + 2.f * forward;
     const bool cold_end = !batches.empty() && std::string_view(batches.front()) == "--cold-end";
     if (cold_end) batches = batches.subspan(1);
@@ -371,7 +471,12 @@ int main(int argc, char **argv) try {
     std::cout << "TRACE mode=" << (mode == TraceMode::Auto ? "software" : option.substr(2))
               << " query=" << caps.ray_query << " pipeline=" << caps.ray_tracing_pipeline
               << " software=" << caps.software << std::endl;
-    if (argc == 1) check_transforms();
+    if (option == "--check-grid") check_dynamic();
+    else if (option == "--grids" && argc >= 6) {
+        const int count = std::stoi(argv[2]);
+        require(count > 0 && count <= 256, "invalid replay grid count");
+        benchmark(argv[3], {argv + 4, size_t(argc - 4)}, mode, uint(count));
+    } else if (argc == 1) check_transforms();
     else if (argc >= 4) benchmark(argv[1], {argv + 2, size_t(argc - 2)}, mode);
     else throw std::invalid_argument("expected scene.bin input.rays output.hits");
     return 0;
