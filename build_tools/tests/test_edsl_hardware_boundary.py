@@ -19,9 +19,20 @@ from build_tools.workflow import _cache_value
 SOURCE = ROOT / "src"
 MODULES = ("ast", "core", "dsl", "generator", "math")
 EDSL_DIRS = tuple(SOURCE / name for name in MODULES)
-CLIENT_DIRS = (SOURCE / "tests", ROOT / "examples")
+TESTS = ROOT / "tests"
+CLIENT_DIRS = (
+    ROOT / "examples", TESTS / "codegen", TESTS / "debug", TESTS / "io", TESTS / "math",
+    TESTS / "resources", TESTS / "runtime", TESTS / "trace_modes",
+)
+# The shared core directory also contains white-box hardware tests.
 CLIENT_FILES = (
-    ROOT / "tests/package/edsl.cpp", ROOT / "tests/core/test_shader_compile_options_api.cpp",
+    TESTS / "package/edsl.cpp", TESTS / "core/test_shader_compile_options_api.cpp",
+    TESTS / "backend_test.h", TESTS / "cornell_box.h", TESTS / "tiny_obj_loader.h",
+    TESTS / "core/function_corrector_calls.cpp", TESTS / "core/function_corrector_parameters.cpp",
+    TESTS / "core/function_corrector_visitors.cpp", TESTS / "core/platform_fixture.cpp",
+    TESTS / "core/test_allocator.cpp", TESTS / "core/test_function_corrector.cpp",
+    TESTS / "core/test_half.cpp", TESTS / "core/test_logging.cpp", TESTS / "core/test_parse_type.cpp",
+    TESTS / "core/test_platform.cpp", TESTS / "core/test_precision_caps.cpp", TESTS / "core/test_trait.cpp",
 )
 SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".inl"}
 # Slang source strings use vk:: attributes. Inspect C++ tokens, not quoted
@@ -227,12 +238,12 @@ class EdslHardwareBoundary(unittest.TestCase):
             self.assertIn("stale", compiled_violations(build, "Release")[0])
             client = "Release/test.obj"
             (build / client).touch()
-            records.append(dict(directory=str(build), file=str(SOURCE / "tests/test.cpp"), output=client))
+            records.append(dict(directory=str(build), file=str(ROOT / "tests/runtime/test.cpp"), output=client))
             (build / "compile_commands.json").write_text(json.dumps(records), encoding="utf-8")
             run.return_value = (f"{obj}: #deps 1, deps mtime 2 (VALID)\n    public.h\n"
                                 f"{client}: #deps 1, deps mtime 2 (VALID)\n    {SOURCE / 'HardwareWrapper/inner.h'}\n")
             self.assertEqual(len(errors := compiled_violations(build, "Release")), 1)
-            self.assertIn("src/tests/test.cpp: forbidden compiled dependency", errors[0])
+            self.assertIn("tests/runtime/test.cpp: forbidden compiled dependency", errors[0])
             run.return_value = (f"{obj}: #deps 1, deps mtime 2 (VALID)\n    public.h\n"
                                 f"{client}: #deps 0, deps mtime 2 (VALID)\n")
             self.assertEqual(compiled_violations(build, "Release"), [])

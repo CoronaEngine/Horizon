@@ -158,7 +158,7 @@ jobs:
 
       - name: Execute and verify the Ocarina CI cases
         run: >-
-          python src/tests/run_ci_suite.py
+          python tests/run_ci_suite.py
           --build-dir build/ocarina-tests/relwithdebinfo
           --configuration RelWithDebInfo
           --output build/verification/ocarina-ci
@@ -186,7 +186,7 @@ jobs:
           name: ocarina-execution-${{ matrix.os }}
           path: |
             build/verification/ocarina-ci
-            build/ocarina-tests/relwithdebinfo/src/tests/ci/RelWithDebInfo/targets.json
+            build/ocarina-tests/relwithdebinfo/tests/ci/RelWithDebInfo/targets.json
             build/ocarina-tests/relwithdebinfo/Testing/Temporary/LastTest.log
             build/ocarina-tests/relwithdebinfo/Testing/Temporary/LastTestsFailed.log
           if-no-files-found: warn

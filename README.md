@@ -72,7 +72,7 @@ Kernel scale = [](BufferVar<uint> input, BufferVar<uint> output) {
 - 入口和绑定由 Ocarina 生成。库函数应适用于 SPIR-V 1.5 基线，避免依赖特定阶段或额外的子组能力。由 Kernel 读写资源并传入数值。库中不能定义 `main` 或阶段入口，不能声明全局资源或通过 `DescriptorHandle` 引入隐式描述符堆。
 - 库内应提供函数定义，结构体只包含非静态数据字段。当前不支持 `out`、`inout`、嵌套结构体、`extern` 和依赖其他用户模块的 Slang `import`。
 
-[三语言光栅示例](examples/OcarinaRasterization/README.md#calling-glsl-hlsl-and-slang-functions) 展示了结构体返回、常量读取和调用组合。[GPU 测试](src/tests/runtime/test_shader_library.cpp) 覆盖计算、光栅、Callable 和主机分支裁剪。
+[三语言光栅示例](examples/OcarinaRasterization/README.md#calling-glsl-hlsl-and-slang-functions) 展示了结构体返回、常量读取和调用组合。[GPU 测试](tests/runtime/test_shader_library.cpp) 覆盖计算、光栅、Callable 和主机分支裁剪。
 
 ### 编译完整的着色器入口
 
@@ -256,7 +256,7 @@ Horizon 也可以安装为独立的 CMake 包，供其他工程通过 `find_pack
 ```powershell
 python -B -m unittest discover -s build_tools/tests -p "test_*.py"
 python src/core/generate_tuple.py --check
-python -B -m unittest discover -s src/tests -p "test_*.py"
+python -B -m unittest discover -s tests -p "test_*.py"
 ```
 
 ### 4. 新增 target 和依赖
@@ -268,7 +268,7 @@ python -B -m unittest discover -s src/tests -p "test_*.py"
 - **希望用脚本直接构建新 target**：若它不符合现有名称规则，还要在 `build_tools/dev.py` 的 target 到目标族映射中登记；否则脚本可能选择错误的 preset。
 - **新增一个完整的目标族**：除 CMake 外，还要新增 CMake preset、bootstrap 中的功能默认值、脚本的目标族选项和 target 映射，确保它使用独立的构建目录。
 
-例如，新增一个不引入第三方库的 Ocarina 测试，只需在 `src/tests/CMakeLists.txt` 增加：
+例如，新增一个不引入第三方库的 Ocarina 测试，只需在 `tests/ocarina.cmake` 增加：
 
 ```cmake
 ocarina_add_test(test-my-check CATEGORY core SOURCES core/test_my_check.cpp)
@@ -328,7 +328,7 @@ CI 的 Ocarina 配置默认关闭这两个开关。普通计算、编译检查�
 
 ```sh
 python build_tools/dev.py build ocarina-tests horizon-tests --configuration RelWithDebInfo --target-family ocarina-tests --with-tests
-python src/tests/run_ci_suite.py --build-dir build/ocarina-tests/relwithdebinfo --configuration RelWithDebInfo --output build/verification/ocarina-ci
+python tests/run_ci_suite.py --build-dir build/ocarina-tests/relwithdebinfo --configuration RelWithDebInfo --output build/verification/ocarina-ci
 ```
 
 复现 macOS CI 时，给第二条命令加上 `--without-int64-atomics`。
@@ -380,7 +380,7 @@ gpu << pipeline.drawIndexed(draw, args.push, args.bindings, args.uniform,
 gpu.commit().wait();
 ```
 
-`draw.colors[i]` 包含图像和独立清除色，不能重复绑定同一个图像子资源。`draw.clear` 决定整组附件是清除还是加载已有内容。所有颜色附件共用混合状态，深度附件通过 `draw.depth` 单独绑定。单目标绘制仍可只设置 `draw.color` 和 `draw.clearColor`，此时将 `draw.colors` 留空。[GPU 回读测试](src/tests/runtime/test_raster_mrt.cpp) 覆盖索引绘制和两种间接绘制。
+`draw.colors[i]` 包含图像和独立清除色，不能重复绑定同一个图像子资源。`draw.clear` 决定整组附件是清除还是加载已有内容。所有颜色附件共用混合状态，深度附件通过 `draw.depth` 单独绑定。单目标绘制仍可只设置 `draw.color` 和 `draw.clearColor`，此时将 `draw.colors` 留空。[GPU 回读测试](tests/runtime/test_raster_mrt.cpp) 覆盖索引绘制和两种间接绘制。
 
 ### 间接绘制
 
@@ -410,7 +410,7 @@ gpu.commit().wait();
 
 `IndirectDrawInfo::offset` 和 `stride` 以字节计，均需 4 字节对齐。步长为零表示紧密排列，显式步长需覆盖完整命令。数量为零时不提交绘制。HardwareWrapper 检查命令缓冲区用途和范围，并按设备支持的数量分批绘制。调用方负责确保每条命令引用的顶点、索引和实例范围有效。
 
-`RasterIndirect` 同时支持存储写入。可以在一个 `HardwareExecutor` 中先提交计算命令，再读取它生成的绘制命令。执行器会在计算写入与间接读取之间安排同步。完整的 GPU 生成、绘制和像素回读见[间接绘制测试](src/tests/runtime/test_indirect_draw.cpp)。
+`RasterIndirect` 同时支持存储写入。可以在一个 `HardwareExecutor` 中先提交计算命令，再读取它生成的绘制命令。执行器会在计算写入与间接读取之间安排同步。完整的 GPU 生成、绘制和像素回读见[间接绘制测试](tests/runtime/test_indirect_draw.cpp)。
 
 ### 命令和资源
 
@@ -449,9 +449,9 @@ Ocarina 默认用 TinyBVH 构建[实例层级和网格层级](src/dsl/arguments/
 - [GPU 更新](src/generator/slang/builtin/slang/slang_clip_update.slang)每个线程组写一砖。线程求体素中心到最近面的距离，按最近面绕序定符号，截断到约 8 个体素，以 1/16 体素量化并偏移 128。仅距表面不超过一个体素的记录有效。相机未跨砖时无 GPU 更新，跨轴移动的重叠区域只写一次，传送超过整级宽度时该级全量更新。页池扩容会复制旧页。
 - Vision 在渲染前把更新排到当前视图的追踪命令之前。共用场景的视图按顺序使用同一组纹理，切换相距很远的视图会增加更新开销。直接构造 `Accel` 且未指定视图时，首次编码在原点初始化。场景几何、实例或变形数据重建会生成新的世界索引并重新初始化距离场。相机滚动不重建索引。
 
-打开 `HORIZON_BUILD_OCARINA_TESTS` 和 `HORIZON_BUILD_TRACE_MODE_TESTS` 后，构建 `test-trace-modes`、`test-sdf-mesh`、`test-clip-world` 和 `test-software-trace`。[光追模式测试](src/tests/trace_modes/CMakeLists.txt)中的 `software` 测试默认路径，`software.sdf-mesh` 和 `software.clip-world` 验证 CPU 数据，`software.sdf` 和 `software.clipmap` 验证 GPU 命中、遮挡、变换及推进射线下界后的再次查询。Clipmap 另测传送、回滚和范围外查询。
+打开 `HORIZON_BUILD_OCARINA_TESTS` 和 `HORIZON_BUILD_TRACE_MODE_TESTS` 后，构建 `test-trace-modes`、`test-sdf-mesh`、`test-clip-world` 和 `test-software-trace`。[光追模式测试](tests/trace_modes/CMakeLists.txt)中的 `software` 测试默认路径，`software.sdf-mesh` 和 `software.clip-world` 验证 CPU 数据，`software.sdf` 和 `software.clipmap` 验证 GPU 命中、遮挡、变换及推进射线下界后的再次查询。Clipmap 另测传送、回滚和范围外查询。
 
-可用 `test-software-trace scene.bin input.rays output.hits` 对照相同射线。场景文件布局见[测试程序](src/tests/trace_modes/test_software_trace.cpp)的 `benchmark`。输入是连续的 `Ray`，输出依次为等长的 `TriangleHit`、`float` 距离、`uint32_t` 遮挡数组。程序分别计时最近命中与遮挡内核，预热一次后取五次 GPU 时间戳测量的中位数。
+可用 `test-software-trace scene.bin input.rays output.hits` 对照相同射线。场景文件布局见[测试程序](tests/trace_modes/test_software_trace.cpp)的 `benchmark`。输入是连续的 `Ray`，输出依次为等长的 `TriangleHit`、`float` 距离、`uint32_t` 遮挡数组。程序分别计时最近命中与遮挡内核，预热一次后取五次 GPU 时间戳测量的中位数。
 
 在同一张 RTX 卡上对照时，软件路径设置 `OC_SOFTWARE_TRACE=1`。测试硬件路径时取消该变量，在场景文件名前加 `--query` 或 `--pipeline`，分别强制 Ray Query 和 Ray Tracing Pipeline。两者共用原生三角形 BLAS 和实例 TLAS 的构建逻辑，单独报告首次构建的 GPU 时间。测试会检查实际编译模式，缺少所选功能时返回 77。两种模式支持相同的静态射线文件和移动测试。
 
