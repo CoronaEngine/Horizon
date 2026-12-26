@@ -1,9 +1,14 @@
 #include "software_scene.h"
+#include "software_clipmap.h"
+#include "software_clip_world.h"
+#include "generator/slang/software_trace_config.h"
 
 #define NO_DOUBLE_PRECISION_SUPPORT
 #define TINYBVH_IMPLEMENTATION
 #include <tiny_bvh.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -30,7 +35,13 @@ constexpr size_t aligned16(size_t size) { return (size + 15u) & ~size_t(15u); }
 
 }// namespace
 
+#include "software_sdf.inl"
+#include "software_clip_world.inl"
+
 SoftwareMeshData build_software_mesh(std::span<const float3> vertices, std::span<const Triangle> triangles) {
+    if (detail::software_clipmap_enabled()) return detail::build_clip_mesh(vertices, triangles);
+    if (auto resolution = detail::software_sdf_resolution())
+        return build_sdf_mesh(vertices, triangles, resolution);
     SoftwareMeshData result;
     if (triangles.empty()) return result;
     std::vector<tinybvh::bvhvec4> geometry(detail::checked_dimension(triangles.size() * 3u));
@@ -59,6 +70,7 @@ SoftwareMeshData build_software_mesh(std::span<const float3> vertices, std::span
 
 SoftwareSceneData build_software_scene(std::span<const SoftwareMeshData> meshes,
                                        std::span<const SoftwareInstance> instances) {
+    if (detail::software_clipmap_enabled()) return detail::build_clip_scene(meshes, instances);
     SoftwareSceneData result;
     if (instances.empty()) return result;
     const auto instance_count = detail::checked_dimension(instances.size());
@@ -106,6 +118,10 @@ Accel::Accel(const SoftwareSceneData &layout, const HardwareBuffer &scene, std::
     if (!scene || scene.getElementCount() * scene.getElementSize() < layout.bytes.size() ||
         meshes.size() != layout.meshes.size())
         throw std::invalid_argument("Software scene does not match its buffer layout");
+    if (detail::software_clipmap_enabled()) {
+        block_ = detail::clipmap_block(layout, scene);
+        return;
+    }
 
     using Target = detail::Target;
     std::vector<detail::Compute::Binding> fields;
@@ -118,12 +134,16 @@ Accel::Accel(const SoftwareSceneData &layout, const HardwareBuffer &scene, std::
     for (size_t i = 0; i < meshes.size(); ++i) {
         const auto &mesh = layout.meshes[i];
         if (!mesh.bytes) continue;
+        // Only SDF stores its complete grid at a single address.
+        if ((mesh.triangle_offset == 0) != (detail::software_sdf_resolution() != 0))
+            throw std::invalid_argument("Software mesh does not match OC_SOFTWARE_BACKEND");
         const auto &buffer = meshes[i];
         if (!buffer || buffer.getElementCount() * buffer.getElementSize() < mesh.bytes)
             throw std::invalid_argument("Missing or undersized software mesh buffer");
         const auto record = sizeof(SceneHeader) + i * sizeof(MeshHeader);
         bind(buffer, record + offsetof(MeshHeader, nodes));
-        bind(buffer, record + offsetof(MeshHeader, triangles), mesh.triangle_offset);
+        if (mesh.triangle_offset)
+            bind(buffer, record + offsetof(MeshHeader, triangles), mesh.triangle_offset);
     }
     // Only the address table is materialized per call. All transformed
     // instances can share the same uploaded mesh data.

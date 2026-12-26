@@ -1,7 +1,11 @@
-// TinyBVH's binary TLAS / CWBVH BLAS layouts behind Horizon's existing Accel ABI.
+// TinyBVH's binary TLAS with a CWBVH or SDF mesh behind the same Accel ABI.
 // The TLAS near-first walk follows TinyBVH's traverse_tlas.cl; instance IDs and
 // primitive IDs are separate uint32 values, with no demo-specific bit packing.
+#ifdef OC_SOFTWARE_SDF
+#include "slang_software_sdf.slang"
+#else
 #include "tinybvh_cwbvh.slang"
+#endif
 
 struct OCSoftwareMesh { uint64_t nodes; uint64_t triangles; };
 struct OCSoftwareAccel { uint64_t nodes; uint64_t indices; uint64_t instances; uint64_t meshes; };
@@ -60,20 +64,29 @@ TriangleHit oc_software_trace(uint64_t handle, Ray ray, bool anyHit, out float d
                 // Do not normalize: affine transforms must preserve the ray's t.
                 float3 D = float3(dot(instance.row0.xyz, ray.dir_max.xyz),
                                  dot(instance.row1.xyz, ray.dir_max.xyz), dot(instance.row2.xyz, ray.dir_max.xyz));
+                float t;
+                uint primitive;
+                float2 bary;
+#ifdef OC_SOFTWARE_SDF
+                if (!oc_sdf_trace(mesh.nodes, O, D, ray.org_min.w, closest, t, primitive, bary)) continue;
+#else
                 // Parallel axes are tested by containment in the CWBVH walk.
                 float3 rD = float3(D.x == 0.f ? 0.f : 1.f / D.x,
                                    D.y == 0.f ? 0.f : 1.f / D.y,
                                    D.z == 0.f ? 0.f : 1.f / D.z);
                 float4 hit = cwbvh_traverse((float4*)mesh.nodes, (float4*)mesh.triangles,
                                             O, D, rD, ray.org_min.w, closest, anyHit);
-                if (asuint(hit.w) != 0xffffffffu) {
-                    closest = hit.x;
-                    distance = hit.x;
-                    result.inst_id = instanceID;
-                    result.prim_id = asuint(hit.w);
-                    result.bary = float2(1.f - hit.y - hit.z, hit.y);
-                    if (anyHit) return result;
-                }
+                primitive = asuint(hit.w);
+                if (primitive == 0xffffffffu) continue;
+                t = hit.x;
+                bary = float2(1.f - hit.y - hit.z, hit.y);
+#endif
+                closest = t;
+                distance = t;
+                result.inst_id = instanceID;
+                result.prim_id = primitive;
+                result.bary = bary;
+                if (anyHit) return result;
             }
         } else {
             uint left = node.leftFirst, right = left + 1;

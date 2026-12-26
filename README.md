@@ -426,9 +426,36 @@ Linux 窗口 surface 创建尚未实现。
 
 ## 软件求交
 
-Ocarina 通过 [TinyBVH 构建软件场景](src/dsl/arguments/software_scene.cpp)。应用将场景和网格的字节数组上传到原生存储缓冲区，绑定 `Accel` 后由计算着色器执行求交。
-要在支持硬件光追的设备上验证回退路径，可在测试进程中设置 `OC_SOFTWARE_TRACE=1`。
-[光追模式测试](src/tests/trace_modes/CMakeLists.txt) 覆盖自动选择、显式模式和软件回退。
+Ocarina 默认用 TinyBVH 构建[实例层级和网格层级](src/dsl/arguments/software_scene.cpp)。近似 GI 可选用[网格距离场](src/dsl/arguments/software_sdf.inl)或[全局距离场 Clipmap](src/dsl/arguments/software_clipmap.cpp)。三条路径共用 `build_software_mesh`、`build_software_scene`、`Accel` 和 `TriangleHit`。
+
+在启动进程前设置环境变量。硬件光追的自动选择规则保持不变。
+
+| 变量 | 作用 |
+| --- | --- |
+| `OC_SOFTWARE_TRACE=1` | 强制使用软件路径，在支持原生光追的设备上进行对照时也应设置 |
+| `OC_SOFTWARE_BACKEND=tinybvh` | 默认值，使用三角形求交 |
+| `OC_SOFTWARE_BACKEND=sdf` | 网格距离场，刚体实例共享网格烘焙数据 |
+| `OC_SOFTWARE_BACKEND=clipmap` | 三级全局距离场，硬件三线性采样和 GPU 脏砖更新 |
+| `OC_SDF_RESOLUTION` | 网格模式为最长轴体素数，默认 64，范围 16 到 256。Clipmap 模式为每级各轴体素数，默认 128，取 32 到 192 之间的 8 的倍数 |
+
+切换后端或分辨率需要重启进程并重建网格。着色器缓存按后端区分。选择距离场会影响进程中全部软件射线，包括主射线和遮挡查询。薄片、镂空结构、贴近起点的遮挡可能丢失或扩大。命中距离来自近似表面，重心坐标来自体素中心最近点，两者重建的位置可能不同。要求精确可见性或频繁变形时建议保留默认后端。
+
+[网格距离场](src/generator/slang/builtin/slang/slang_software_sdf.slang)用有符号 R8，每格单位为体素边长的 1/16。4×4×4 砖块用 64 位掩码和起始索引定位窄带内的表面记录，每条 8 字节，含原始三角形编号和两个 UNORM16 顶点权重。
+
+### 全局距离场 Clipmap
+
+- 三级环形 R8_UNORM 三维纹理边长分别为 16、32、64 个世界单位。各级按 4 个体素独立对齐相机中心，两端各留 2 个体素供跨级插值。[遍历](src/generator/slang/builtin/slang/slang_global_sdf.slang)在每段使用覆盖它的最细一级，每步调用一次带重复寻址的线性 `SampleLevel`。超过最外层覆盖的射线段用已有的世界空间三角形索引补查。
+- [世界索引](src/dsl/arguments/software_clip_world.inl)由实例变换后的三角形构建。CPU 只为新进入的砖调度任务，根据扩张包围盒保守分配表面页，回收离开窗口的页。每砖一个 32 位页号，空砖用无效页号。每个已分配页保留 64 个 12 字节槽，记录实例编号、局部三角形编号、两个 UNORM16 顶点权重。稀疏粒度为整砖，页内按体素直接寻址。
+- [GPU 更新](src/generator/slang/builtin/slang/slang_clip_update.slang)每个线程组写一砖。线程求体素中心到最近面的距离，按最近面绕序定符号，截断到约 8 个体素，以 1/16 体素量化并偏移 128。仅距表面不超过一个体素的记录有效。相机未跨砖时无 GPU 更新，跨轴移动的重叠区域只写一次，传送超过整级宽度时该级全量更新。页池扩容会复制旧页。
+- Vision 在渲染前把更新排到当前视图的追踪命令之前。共用场景的视图按顺序使用同一组纹理，切换相距很远的视图会增加更新开销。直接构造 `Accel` 且未指定视图时，首次编码在原点初始化。场景几何、实例或变形数据重建会生成新的世界索引并重新初始化距离场。相机滚动不重建索引。
+
+打开 `HORIZON_BUILD_OCARINA_TESTS` 和 `HORIZON_BUILD_TRACE_MODE_TESTS` 后，构建 `test-trace-modes`、`test-sdf-mesh`、`test-clip-world` 和 `test-software-trace`。[光追模式测试](src/tests/trace_modes/CMakeLists.txt)中的 `software` 测试默认路径，`software.sdf-mesh` 和 `software.clip-world` 验证 CPU 数据，`software.sdf` 和 `software.clipmap` 验证 GPU 命中、遮挡、变换及推进射线下界后的再次查询。Clipmap 另测传送、回滚和范围外查询。
+
+可用 `test-software-trace scene.bin input.rays output.hits` 对照相同射线。场景文件布局见[测试程序](src/tests/trace_modes/test_software_trace.cpp)的 `benchmark`。输入是连续的 `Ray`，输出依次为等长的 `TriangleHit`、`float` 距离、`uint32_t` 遮挡数组。程序分别计时最近命中与遮挡内核，预热一次后取五次 GPU 时间戳测量的中位数。
+
+在同一张 RTX 卡上对照时，软件路径设置 `OC_SOFTWARE_TRACE=1`。测试硬件路径时取消该变量，在场景文件名前加 `--query` 或 `--pipeline`，分别强制 Ray Query 和 Ray Tracing Pipeline。两者共用原生三角形 BLAS 和实例 TLAS 的构建逻辑，单独报告首次构建的 GPU 时间。测试会检查实际编译模式，缺少所选功能时返回 77。两种模式支持相同的静态射线文件和移动测试。
+
+用 `test-software-trace scene.bin --flight input.bin output.bin` 测量连续移动。每帧输入为三个 float 眼位分量、一个 uint32 射线数和对应数量的 Ray。每帧输出 TriangleHit 数组和 float 距离数组。首帧含初始化，统计移动时排除。后续逐帧在一次提交中分别计时更新与最近命中。静态对照也可在两组输入输出文件间加 `--move`，按场景相机前向移动 40 步，每步 0.05 单位。加 `--cold-end` 可直接从终点初始化并对照结果。
 
 ## tracy用法
 

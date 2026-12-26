@@ -3,6 +3,7 @@
 #include "generator/slang/trace_requirements.h"
 #include "generator/slang/ast_to_slang_source.h"
 #include "generator/slang/shader_parameters.h"
+#include "generator/slang/software_trace_config.h"
 
 #include <map>
 
@@ -27,7 +28,11 @@ static ShaderExecutionMode select_mode(const FunctionRequirements &requirements,
     using Error = TraceModeSelectionError;
     const std::string shader = "shader '" + std::string(name.c_str()) + "'";
     switch (selected.error) {
-        case Error::None: return selected.execution_mode;
+        case Error::None:
+            // Report invalid environment settings before entering the noexcept Slang compiler.
+            if (selected.execution_mode == ShaderExecutionMode::ComputeSoftwareTrace)
+                (void)detail::software_sdf_resolution();
+            return selected.execution_mode;
         case Error::InvalidMode: throw std::invalid_argument("Invalid trace mode for " + shader);
         case Error::RayQueryUnavailable: throw std::runtime_error("RayQuery unavailable for " + shader);
         case Error::PipelineUnavailable: throw std::runtime_error("RayTracingPipeline unavailable for " + shader);
