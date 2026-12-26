@@ -55,11 +55,10 @@ add_subdirectory("${HORIZON_THIRD_PARTY_DIR}/quill"
     "${CMAKE_BINARY_DIR}/third_party/quill" EXCLUDE_FROM_ALL)
 
 if(HORIZON_BUILD_OCARINA)
-    foreach(_dependency IN ITEMS xxhash stb tinyexr tinybvh)
+    foreach(_dependency IN ITEMS xxhash stb tinyexr)
         horizon_third_party_require("${_dependency}")
     endforeach()
     horizon_third_party_require("tinyexr/deps/miniz/miniz.c")
-    horizon_third_party_require("tinybvh/tiny_bvh.h")
 
     set(XXHASH_BUILD_XXHSUM OFF CACHE BOOL "" FORCE)
     set(XXHASH_BUNDLED_MODE ON CACHE BOOL "" FORCE)
@@ -67,7 +66,6 @@ if(HORIZON_BUILD_OCARINA)
         "${CMAKE_BINARY_DIR}/third_party/xxhash" EXCLUDE_FROM_ALL)
 
     horizon_third_party_include_target(stb::stb "${HORIZON_THIRD_PARTY_DIR}/stb")
-    horizon_third_party_include_target(tinybvh::tinybvh "${HORIZON_THIRD_PARTY_DIR}/tinybvh")
     add_library(horizon_miniz STATIC "${HORIZON_THIRD_PARTY_DIR}/tinyexr/deps/miniz/miniz.c")
     target_include_directories(horizon_miniz PUBLIC "${HORIZON_THIRD_PARTY_DIR}/tinyexr/deps/miniz")
     add_library(tinyexr::tinyexr INTERFACE IMPORTED GLOBAL)

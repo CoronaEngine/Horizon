@@ -426,19 +426,20 @@ Linux 窗口 surface 创建尚未实现。
 
 ## 软件求交
 
-Ocarina 默认用 TinyBVH 构建[实例层级和网格层级](src/dsl/arguments/software_scene.cpp)。近似 GI 可选用[网格距离场](src/dsl/arguments/software_sdf.inl)或[全局距离场 Clipmap](src/dsl/arguments/software_clipmap.cpp)。三条路径共用 `build_software_mesh`、`build_software_scene`、`Accel` 和 `TriangleHit`。
+Ocarina 根据 Vulkan 驱动报告的能力自动选择追踪路径。支持加速结构时优先使用 Ray Query，其次是兼容的 Ray Tracing Pipeline。两种原生追踪能力都不可用时，具备缓冲区设备地址和 64 位整数能力的设备默认使用[全局距离场 Clipmap](src/dsl/arguments/software_clipmap.cpp)。可选的[网格距离场](src/dsl/arguments/software_sdf.inl)与 Clipmap 共用 `build_software_mesh`、`build_software_scene`、`Accel` 和 `TriangleHit`。
 
 在启动进程前设置环境变量。硬件光追的自动选择规则保持不变。
 
 | 变量 | 作用 |
 | --- | --- |
 | `OC_SOFTWARE_TRACE=1` | 强制使用软件路径，在支持原生光追的设备上进行对照时也应设置 |
-| `OC_SOFTWARE_BACKEND=tinybvh` | 默认值，使用三角形求交 |
+| `OC_SOFTWARE_BACKEND=clipmap` | 默认值，三级全局距离场，硬件三线性采样和 GPU 脏砖更新 |
 | `OC_SOFTWARE_BACKEND=sdf` | 网格距离场，刚体实例共享网格烘焙数据 |
-| `OC_SOFTWARE_BACKEND=clipmap` | 三级全局距离场，硬件三线性采样和 GPU 脏砖更新 |
 | `OC_SDF_RESOLUTION` | 网格模式为最长轴体素数，默认 64，范围 16 到 256。Clipmap 模式为每级各轴体素数，默认 128，取 32 到 192 之间的 8 的倍数 |
 
-切换后端或分辨率需要重启进程并重建网格。着色器缓存按后端区分。选择距离场会影响进程中全部软件射线，包括主射线和遮挡查询。薄片、镂空结构、贴近起点的遮挡可能丢失或扩大。命中距离来自近似表面，重心坐标来自体素中心最近点，两者重建的位置可能不同。要求精确可见性或频繁变形时建议保留默认后端。
+未设置或清空 `OC_SOFTWARE_BACKEND` 即可使用默认值。只接受表中两个后端名称。切换后端或分辨率需要重启进程并重建网格。着色器缓存按后端区分。距离场会影响进程中全部软件射线，包括主射线和遮挡查询。薄片、镂空结构、贴近起点的遮挡可能丢失或扩大。命中距离来自近似表面，重心坐标来自体素中心最近点，两者重建的位置可能不同。
+
+两种距离场共用 Horizon 内部的包围盒层次索引。网格模式通过它筛选实例，Clipmap 通过它分配稀疏表面页、计算体素距离及补查覆盖范围外的射线。Clipmap 覆盖内的步进只需采样距离场和查询表面记录。
 
 [网格距离场](src/generator/slang/builtin/slang/slang_software_sdf.slang)用有符号 R8，每格单位为体素边长的 1/16。4×4×4 砖块用 64 位掩码和起始索引定位窄带内的表面记录，每条 8 字节，含原始三角形编号和两个 UNORM16 顶点权重。
 

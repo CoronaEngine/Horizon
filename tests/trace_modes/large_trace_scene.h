@@ -8,7 +8,7 @@
 
 namespace ocarina::test {
 
-// A layered grid gives an analytic oracle independent of either BVH traversal.
+// A layered grid gives an analytic oracle independent of the traversal.
 // Exercise padded source records, nonzero buffer offsets and four instances.
 inline int large_trace_scene(bool shuffled) {
     constexpr uint side = 64, cells = side * side, layers = 3, variants = 8;
@@ -32,6 +32,15 @@ inline int large_trace_scene(bool shuffled) {
         float4x4(make_float4(.75f, 0, 0, 0), make_float4(0, 1.5f, 0, 0), make_float4(0, 0, 2, 0), make_float4(200, 0, 1, 1)),
         float4x4(make_float4(-1, 0, 0, 0), make_float4(0, 1, 0, 0), make_float4(0, 0, .5f, 0), make_float4(400, 0, -1, 1)),
         float4x4(make_float4(1, .25f, 0, 0), make_float4(.5f, 1, 0, 0), make_float4(.125f, 0, 1, 0), make_float4(600, 0, 0, 1))};
+    const auto caps = trace_capabilities(::ComputePipeline<>::capabilities());
+    if (!has_tracing(caps)) return 77;
+    if (caps.software) {
+        // This 600-unit scene exercises exact exterior tracing, including
+        // edge hits and narrow t intervals. Keep all layers outside the
+        // default clipmap and apply the same translation to the ray origins.
+        for (auto &transform : transforms) transform[3].z += 64.f;
+        std::cout << "large scene oracle=clipmap-exterior" << std::endl;
+    }
     vector<Ray> rays(cells * variants * transforms.size());
     for (uint instance = 0; instance < transforms.size(); ++instance)
         for (uint variant = 0; variant < variants; ++variant) for (uint cell = 0; cell < cells; ++cell) {
@@ -58,8 +67,6 @@ inline int large_trace_scene(bool shuffled) {
         const auto coherent = rays;
         for (uint i = 0; i < rays.size(); ++i) rays[i] = coherent[order[i]];
     }
-    const auto caps = trace_capabilities(::ComputePipeline<>::capabilities());
-    if (!has_tracing(caps)) return 77;
     // Horizon's triangle range consumes tightly packed scalar indices.
     vector<Triangle> packed;
     for (auto t : indices) packed.emplace_back(t.x, t.y, t.z);
@@ -186,8 +193,8 @@ inline int large_trace_scene(bool shuffled) {
         const double update_ms = elapsed(start);
         transforms[0][3].x = 0.f;
         refit();
-        // GPU deformation and native rebuild share a submission. CPU TinyBVH
-        // instead consumes the completed readback of the deformed vertices.
+        // GPU deformation and native rebuild share a submission. The host
+        // scene builder consumes a completed readback of the deformed vertices.
         Kernel deform = [](BufferVar<float4> out) {
             Uint i = dispatch_id();
             auto v = out.read(i);

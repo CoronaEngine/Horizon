@@ -8,23 +8,20 @@
 
 namespace ocarina::detail {
 
+// The mesh format and the compiled traversal must agree for the process lifetime.
 inline bool software_clipmap_enabled() {
     static const bool enabled = [] {
         const auto *backend = std::getenv("OC_SOFTWARE_BACKEND");
-        return backend && std::string_view(backend) == "clipmap";
+        if (!backend || !*backend || std::string_view(backend) == "clipmap") return true;
+        if (std::string_view(backend) == "sdf") return false;
+        throw std::invalid_argument("OC_SOFTWARE_BACKEND must be clipmap or sdf");
     }();
     return enabled;
 }
 
-// The mesh format and the compiled traversal must agree for the lifetime of
-// the process. Zero selects the original TinyBVH format and traversal.
 inline uint32_t software_sdf_resolution() {
     static const uint32_t resolution = []() -> uint32_t {
-        const auto *backend = std::getenv("OC_SOFTWARE_BACKEND");
-        if (!backend || !*backend || std::string_view(backend) == "tinybvh") return 0;
         const bool clip = software_clipmap_enabled();
-        if (!clip && std::string_view(backend) != "sdf")
-            throw std::invalid_argument("OC_SOFTWARE_BACKEND must be tinybvh, sdf or clipmap");
         const auto *value = std::getenv("OC_SDF_RESOLUTION");
         if (!value || !*value) return clip ? 128 : 64;
         const auto *end = value + std::string_view(value).size();

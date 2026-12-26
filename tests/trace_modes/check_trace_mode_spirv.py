@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 # Core SPIR-V and KHR ray tracing/query opcodes.
-EXTENSION, ENTRY, CAPABILITY, TRACE = 10, 15, 17, 4445
+EXTENSION, ENTRY, CAPABILITY, SAMPLE_EXPLICIT_LOD, TRACE = 10, 15, 17, 88, 4445
 QUERY_OPS = {*range(4472, 4480), 5340, *range(6016, 6033)}
 MODELS = {"compute": 5, "raygen": 5313, "closesthit": 5316, "miss": 5317}
 
@@ -54,6 +54,9 @@ def check(mode, cache):
                 if (stage != "compute" or caps & {4472, 4479} or ops & (QUERY_OPS | {TRACE}) or
                         extensions & {"SPV_KHR_ray_query", "SPV_KHR_ray_tracing"}):
                     raise ValueError(f"software module requires native tracing: {path.name}")
+                # This fixture has no sampled resources besides the clipmap.
+                if SAMPLE_EXPLICIT_LOD not in ops:
+                    raise ValueError(f"default software module never samples the clipmap: {path.name}")
             elif ("SPV_KHR_ray_query" in extensions or 4472 in caps or ops & QUERY_OPS or 4479 not in caps or
                   (TRACE in ops) != (stage == "raygen")):
                 raise ValueError(f"invalid native module {path.name}")

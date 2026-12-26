@@ -47,7 +47,7 @@ struct Clipmap {
     Compute pipeline{update_shader()};
     std::array<Level, level_count> levels{};
 
-    Clipmap(const SoftwareSceneData &layout, const HardwareBuffer &scene) : source(scene) {
+    Clipmap(const SoftwareSceneData &layout, const HardwareBuffer &scene) {
         if (!layout.index_offset || layout.index_offset >= layout.bytes.size() ||
             layout.index_offset % sizeof(ClipNode) || (layout.bytes.size() - layout.index_offset) % 48)
             throw std::invalid_argument("Invalid clipmap world data");
@@ -63,6 +63,11 @@ struct Clipmap {
                 (node.triangle != UINT32_MAX && node.triangle >= triangles))
                 throw std::invalid_argument("Invalid clipmap tree link");
         }
+        // A caller can enqueue a device-local scene upload and its first trace
+        // in the same batch. Lazy initialization during encode happens before
+        // that batch runs, so stage from the immutable CPU layout in this case.
+        source = scene.getMappedData() ? scene :
+                 HardwareBuffer::upload(checked_dimension(layout.bytes.size()), layout.bytes.data());
         pipeline.prepare();
     }
 

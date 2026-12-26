@@ -5,7 +5,7 @@
 
 namespace ocarina {
 
-// Host data for the corresponding records in slang_software_bvh.slang.
+// Host data for the global clipmap or per-mesh distance fields.
 // Upload each byte array to a storage buffer before constructing the Accel argument.
 struct SoftwareMeshData {
     std::vector<std::byte> bytes;

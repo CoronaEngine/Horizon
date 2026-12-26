@@ -15,7 +15,7 @@ using namespace ocarina::test;
 void test_ray_scene_and_clear(bool software) {
     Scene scene;
     const auto dim = make_uint3(16u, 11u, 2u);
-    const auto rays = make_test_rays(dim);
+    const auto rays = software ? make_clipmap_rays(scene, dim) : make_test_rays(dim);
     HardwareBuffer ray_buffer(rays, storage);
     HardwareBuffer hit_buffer(static_cast<uint>(rays.size()), sizeof(TriangleHit), storage);
     HardwareBuffer metadata_buffer(static_cast<uint>(rays.size() * 2u), sizeof(uint4), storage);
@@ -52,9 +52,7 @@ void test_ray_scene_and_clear(bool software) {
     auto run = [&](const auto &pipeline) {
         for (uint pass = 0; pass < 4; ++pass) {
             if (pass == 1) {
-                scene.transforms[1][3].x -= 1.4f;
-                scene.transforms[1][3].z += .6f;
-                scene.transforms[2][0].x = -.6f;
+                move_test_instances(scene, software);
                 if (software) {
                     const auto geometry = build_software_mesh(scene.vertices, scene.triangles);
                     const auto layout = software_scene(geometry, scene.transforms);
@@ -108,6 +106,8 @@ void test_accept_all_triangle_queries(bool software) {
     }
     vector<Ray> rays;
     auto append = [&](float3 origin, float3 direction, float minimum, float maximum) {
+        // Sample the centers of the surface voxels on all six depth layers.
+        if (software) origin += make_float3(.0625f, .0625f, 0.f);
         Ray ray = make_ray(origin, direction, maximum);
         ray.org_min.w = minimum;
         rays.push_back(ray);

@@ -78,6 +78,43 @@ inline vector<Ray> make_test_rays(uint3 dim) {
     return rays;
 }
 
+inline void move_test_instances(Scene &scene, bool software) {
+    scene.transforms[1][3].x -= software ? 4.f : 1.4f;
+    scene.transforms[1][3].z += software ? .5f : .6f;
+    scene.transforms[2][0].x = software ? -2.f : -.6f;
+}
+
+// Use the same exact CPU oracle on the default 128-cell field. The two
+// in-plane coordinates must be voxel centers because surface records store
+// the nearest point to a voxel center, not the exact continuous ray hit.
+inline vector<Ray> make_clipmap_rays(Scene &scene, uint3 dim) {
+    for (uint i = 0; i < scene.transforms.size(); ++i) {
+        scene.transforms[i] = make_float4x4(1.f);
+        scene.transforms[i][3] = make_float4(0.f, 3.f * (float(i) - 1.f), float(i) - 1.f, 1.f);
+    }
+    scene.transforms[1][1] = make_float4(.125f, .75f, 0.f, 0.f);
+    scene.transforms[2][0].x = -1.f;
+    auto moved = scene;
+    move_test_instances(moved, true);
+    vector<Ray> rays(dim.x * dim.y * dim.z);
+    for (uint i = 0; i < rays.size(); ++i) {
+        // Cover both old and new positions with a single immutable ray buffer.
+        const auto &pose = (i / 6u) % 2u ? moved : scene;
+        const auto &m = pose.transforms[(i / 2u) % 3u];
+        const uint v = 3u * (i % 2u);
+        const auto p = (pose.vertices[v] + pose.vertices[v + 1] + pose.vertices[v + 2]) / 3.f;
+        float3 o = (m * make_float4(p, 1.f)).xyz();
+        o.x = (std::floor(o.x * 8.f) + .5f) / 8.f;
+        o.y = (std::floor(o.y * 8.f) + .5f) / 8.f;
+        const bool reverse = i >= dim.x * dim.y;
+        o.z = reverse ? -5.f : 5.f;
+        const auto d = make_float3(0.f, 0.f, reverse ? 2.f : -1.f);
+        rays[i] = make_ray(o, d, i % 11u == 0u ? 1.f : 20.f);
+        rays[i].org_min.w = i % 7u == 0u && i % 11u != 0u ? 7.f : .001f;
+    }
+    return rays;
+}
+
 inline bool has_miss_payload(const TriangleHit &hit) {
     return hit.inst_id == ~0u && hit.prim_id == ~0u && hit.bary.x == 0.f && hit.bary.y == 0.f;
 }

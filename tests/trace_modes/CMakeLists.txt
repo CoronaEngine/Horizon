@@ -37,8 +37,13 @@ foreach(case compute auto query pipeline concurrent query-images pipeline-images
     trace_mode_test("${case}" $<TARGET_FILE:test-trace-modes> "${case}")
 endforeach()
 trace_mode_test(software $<TARGET_FILE:test-trace-modes> software)
-set(tinybvh_env "OC_SOFTWARE_TRACE=1;OC_SOFTWARE_BACKEND=tinybvh")
-set_tests_properties(horizon.trace_mode.software PROPERTIES ENVIRONMENT "${tinybvh_env}")
+trace_mode_test(software.selection $<TARGET_FILE:test-software-trace> --check-selection)
+set_tests_properties(horizon.trace_mode.software.selection PROPERTIES
+    ENVIRONMENT "OC_SOFTWARE_TRACE=;OC_SOFTWARE_BACKEND=;OC_SDF_RESOLUTION=")
+# Exercise the default fallback without inheriting a per-mesh SDF override.
+# The aligned triangle fixtures use the 128-cell clipmap's voxel centers.
+set(software_env "OC_SOFTWARE_TRACE=1;OC_SOFTWARE_BACKEND=;OC_SDF_RESOLUTION=128")
+set_tests_properties(horizon.trace_mode.software PROPERTIES ENVIRONMENT "${software_env}")
 trace_mode_test(software.sdf-mesh $<TARGET_FILE:test-sdf-mesh>)
 trace_mode_test(software.sdf $<TARGET_FILE:test-software-trace>)
 trace_mode_test(software.clip-world $<TARGET_FILE:test-clip-world>)
@@ -54,15 +59,15 @@ trace_mode_test(software.cache
     "-DROOT=${CMAKE_CURRENT_BINARY_DIR}/cache-$<CONFIG>" "-DPYTHON=${Python_EXECUTABLE}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/check_trace_mode_cache.cmake")
 set_tests_properties(horizon.trace_mode.software.large horizon.trace_mode.software.cache
-    PROPERTIES ENVIRONMENT "${tinybvh_env}")
+    PROPERTIES ENVIRONMENT "${software_env}")
 foreach(case empty-accel fast-build mesh-rebuild same-batch-accel multistream-ray-params)
     trace_mode_test("software.${case}" $<TARGET_FILE:test-runtime-backend-capability-probe> --case "${case}")
-    set_tests_properties("horizon.trace_mode.software.${case}" PROPERTIES ENVIRONMENT "${tinybvh_env}")
+    set_tests_properties("horizon.trace_mode.software.${case}" PROPERTIES ENVIRONMENT "${software_env}")
 endforeach()
 trace_mode_test(software.accel-update $<TARGET_FILE:test-runtime-accel-update>)
 trace_mode_test(software.render-parity $<TARGET_FILE:test-runtime-render-parity>)
 set_tests_properties(horizon.trace_mode.software.accel-update horizon.trace_mode.software.render-parity
-    PROPERTIES ENVIRONMENT "${tinybvh_env}")
+    PROPERTIES ENVIRONMENT "${software_env}")
 foreach(mode query pipeline)
     foreach(case empty-accel fast-build mesh-rebuild same-batch-accel multistream-ray-params)
         trace_mode_test("${mode}.${case}" $<TARGET_FILE:test-runtime-backend-capability-probe> --case "${case}" "${mode}")

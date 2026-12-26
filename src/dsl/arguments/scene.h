@@ -16,7 +16,7 @@ public:
     explicit Accel(const ::RayTracePipeline<>::AccelerationStructure &tlas)
         : block_(detail::resource_block(uint64_t{}, [scene = tlas.storeReadDescriptor()](
               detail::Parameters &params, detail::Target target, uint32_t offset, Usage) {
-              if (params.software_trace) throw std::invalid_argument("Software tracing requires a TinyBVH scene");
+              if (params.software_trace) throw std::invalid_argument("Software tracing requires an SDF scene");
               params.bindings.push_back({scene, target, offset});
           })) {}
     Accel(const SoftwareSceneData &layout, const HardwareBuffer &scene, std::span<const HardwareBuffer> meshes);

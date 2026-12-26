@@ -68,9 +68,13 @@ void check_ray(HardwareExecutor &gpu, const Accel &accel,
     require(hit.is_miss() != expected_hit, "trace_closest disagrees with the analytic triangle oracle");
     if (expected_hit) {
         require(hit.inst_id == 0u && hit.prim_id == 0u, "hit instance or primitive index differs");
-        // Native (u, v) is (.25, .5); Ocarina stores (b0, b1) = (1-u-v, u).
+        // The native ray projects to (0,0). The surface record projects
+        // from the center of the fine cell containing that point instead.
+        const float xy = shader.execution_mode() == ShaderExecutionMode::ComputeSoftwareTrace ? .0625f : 0.f;
+        const float v = .5f * (1.f + xy);
+        const float u = .5f * (1.f + xy - v);
         require(std::isfinite(hit.bary.x) && std::isfinite(hit.bary.y) &&
-                    std::abs(hit.bary.x - .25f) <= 1e-5f && std::abs(hit.bary.y - .25f) <= 1e-5f,
+                    std::abs(hit.bary.x - (1.f - u - v)) <= 1e-5f && std::abs(hit.bary.y - u) <= 1e-5f,
                 "hit barycentrics differ from the analytic triangle oracle");
     }
 }

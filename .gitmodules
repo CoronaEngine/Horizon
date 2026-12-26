@@ -14,10 +14,6 @@
 	path = third_party/xxhash
 	url = https://github.com/Cyan4973/xxHash.git
 	shallow = true
-[submodule "third_party/tinybvh"]
-	path = third_party/tinybvh
-	url = https://github.com/jbikker/tinybvh.git
-	shallow = true
 [submodule "third_party/tinyexr"]
 	path = third_party/tinyexr
 	url = https://github.com/syoyo/tinyexr.git

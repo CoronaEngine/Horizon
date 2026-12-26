@@ -67,7 +67,7 @@ int transformed_scene(std::string_view which) {
         (!caps.ray_query && !caps.ray_tracing_pipeline && !caps.software)) return 77;
     test::Scene scene;
     const uint3 dim = make_uint3(16u, 11u, 2u);
-    const auto rays = test::make_test_rays(dim);
+    const auto rays = caps.software ? test::make_clipmap_rays(scene, dim) : test::make_test_rays(dim);
     HardwareBuffer input;
     HardwareBuffer produced(static_cast<uint>(rays.size()), sizeof(Ray), test::storage);
     HardwareBuffer hits(static_cast<uint>(rays.size()), sizeof(TriangleHit), test::storage);
@@ -181,9 +181,7 @@ int transformed_scene(std::string_view which) {
             }
         }
         if (which == "query" || which == "pipeline" || which == "software") {
-            scene.transforms[1][3].x -= 1.4f;
-            scene.transforms[1][3].z += .6f;
-            scene.transforms[2][0].x = -.6f;
+            test::move_test_instances(scene, caps.software);
             build(true);
             verify();
             accel = {};

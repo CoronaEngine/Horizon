@@ -15,6 +15,23 @@ using test::require;
 namespace {
 using Clock = std::chrono::steady_clock;
 
+// Exercise Auto without a process override or a particular installed driver.
+void check_selection() {
+    TargetCapabilities caps{};
+    auto select = [&] { return select_trace_mode(TraceMode::Auto, trace_capabilities(caps), true, true); };
+    require(select().error == TraceModeSelectionError::NoSupportedPath, "missing software features accepted");
+    caps.bufferDeviceAddress = caps.shaderInt64 = true;
+    require(select().execution_mode == ShaderExecutionMode::ComputeSoftwareTrace &&
+                detail::software_clipmap_enabled() && detail::software_sdf_resolution() == 128,
+            "a device without ray tracing must default to the global SDF");
+    caps.accelerationStructure = caps.rayTracingPipeline = true;
+    require(select().execution_mode == ShaderExecutionMode::RayTracingPipeline,
+            "driver ray tracing pipeline should precede software");
+    caps.rayQuery = true;
+    require(select().execution_mode == ShaderExecutionMode::ComputeRayQuery,
+            "ray query should precede pipeline and software");
+}
+
 struct Results {
     std::vector<TriangleHit> hits;
     std::vector<float> distances;
@@ -335,6 +352,10 @@ void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode) 
 }// namespace
 
 int main(int argc, char **argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--check-selection") {
+        check_selection();
+        return 0;
+    }
     const auto caps = trace_capabilities(ComputePipeline<>::capabilities());
     const std::string_view option = argc > 1 ? argv[1] : "";
     const auto mode = option == "--query" ? TraceMode::RayQuery :

@@ -162,21 +162,46 @@ void render(HardwareExecutor &gpu, const Accel &accel,
     require(output.copyToData(pixels), "failed to read output");
     require(hit_buffer.copyToData(hits), "failed to read hit_buffer");
     save_image(name, pixels);
+    const bool software = shader.execution_mode() == ShaderExecutionMode::ComputeSoftwareTrace;
     uint hit_count = 0, mismatches = 0;
     float max_error = 0.f;
+    uint foreground = 0, common = 0, same_instance = 0;
+    double foreground_error = 0.;
+    vector<bool> seen(transforms.size(), false);
     for (uint i = 0; i < pixel_count; ++i) {
         const auto expected_hit = intersect(world, rays[i].origin(), rays[i].direction());
         const bool expected_miss = expected_hit.triangle == ~0u;
-        require(hits[i].is_miss() == expected_miss, "render primary hit/miss differs from CPU reference");
-        if (!expected_miss) {
-            ++hit_count;
-            require(hits[i].inst_id == expected_hit.triangle / 12, "render instance ID differs from CPU reference");
+        if (!expected_miss) ++hit_count;
+        const auto &hit = hits[i];
+        const bool compare_field = software && (!expected_miss || !hit.is_miss());
+        if (compare_field) {
+            ++foreground;
+            if (!hit.is_miss()) {
+                require(hit.inst_id < transforms.size() && hit.prim_id < triangles.size(),
+                        "clipmap returned an invalid source index");
+                require(hit.bary.x >= 0.f && hit.bary.y >= 0.f && hit.bary.x + hit.bary.y <= 1.00001f,
+                        "clipmap returned invalid barycentrics");
+                if (!expected_miss) {
+                    ++common;
+                    if (hit.inst_id == expected_hit.triangle / 12) {
+                        ++same_instance;
+                        seen[hit.inst_id] = true;
+                    }
+                }
+            }
+        } else {
+            require(hit.is_miss() == expected_miss, "render primary hit/miss differs from CPU reference");
+            if (!expected_miss)
+                require(hit.inst_id == expected_hit.triangle / 12, "render instance ID differs from CPU reference");
         }
         const auto expected = shade_cpu(world, colors, rays[i], expected_hit);
         for (uint c = 0; c < 3; ++c) {
             const float error = std::abs(pixels[i][c] - expected[c]);
             max_error = std::max(max_error, error);
-            if (!std::isfinite(pixels[i][c]) || error > 1e-4f) {
+            if (compare_field) {
+                require(std::isfinite(error), "clipmap produced non-finite radiance");
+                foreground_error += error;
+            } else if (!std::isfinite(pixels[i][c]) || error > 1e-4f) {
                 if (mismatches < 5) std::cerr << name << " pixel=" << i << " channel=" << c
                     << " actual=" << pixels[i][c] << " expected=" << expected[c] << '\n';
                 ++mismatches;
@@ -185,9 +210,27 @@ void render(HardwareExecutor &gpu, const Accel &accel,
         require(pixels[i].w == 1.f, "render alpha differs");
     }
     std::cout << "RENDER_PARITY " << name << " pixels=" << pixel_count << " hits=" << hit_count
-              << " mismatched_channels=" << mismatches << " max_abs_error=" << max_error << '\n';
+              << (software ? " sky_mismatched_channels=" : " mismatched_channels=") << mismatches
+              << " max_abs_error=" << max_error << '\n';
     require(hit_count > 100 && hit_count < pixel_count, "render scene must contain foreground and background");
     require(mismatches == 0, "render RGB differs from independent CPU reference");
+    if (software) {
+        // Evaluate silhouettes, source selection and shading separately.
+        // Include false positives and negatives in the RGB error, excluding
+        // common sky pixels (checked above with the native tolerance).
+        const double iou = double(common) / foreground;
+        const double agreement = common ? double(same_instance) / common : 0.;
+        const double mae = foreground_error / (3. * foreground);
+        std::cout << "CLIPMAP_PARITY " << name << " foreground_iou=" << iou
+                  << " instance_agreement=" << agreement << " foreground_mae=" << mae << std::endl;
+        for (bool visible : seen) require(visible, "clipmap lost a visible instance");
+        require(iou >= .91, "clipmap foreground coverage differs from the CPU reference");
+        require(agreement >= .96, "clipmap selects the wrong source instances");
+        // The isolated cube covers only about 170 pixels. A few silhouette
+        // pixels contribute a larger fraction of its average error.
+        require(mae <= (transforms.size() == 1 ? .065 : .055),
+                "clipmap foreground shading differs from the CPU reference");
+    }
 }
 
 void scene(bool software, vector<float4x4> transforms, bool update) {

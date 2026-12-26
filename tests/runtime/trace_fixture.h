@@ -27,7 +27,7 @@ inline std::vector<NativeTrace::Instance> instances(const NativeAS &mesh, std::s
     return result;
 }
 
-// CPU-side layout for multiple transformed instances of the same TinyBVH mesh.
+// CPU-side layout for multiple transformed instances of one software mesh.
 inline SoftwareSceneData software_scene(const SoftwareMeshData &mesh, std::span<const float4x4> transforms) {
     std::vector<SoftwareInstance> items;
     items.reserve(transforms.size());

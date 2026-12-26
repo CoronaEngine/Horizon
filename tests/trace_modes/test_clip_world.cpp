@@ -89,6 +89,87 @@ void check_tree(const SoftwareSceneData &scene) {
     require(walk(walk, 0) == nodes && ids.size() == triangles, "coincident triangles dropped");
 }
 
+void check_spatial_index() {
+    // Scatter input order across distant groups. A very large ground plane
+    // overlaps all groups, and a collapsed instance contributes no triangles.
+    std::vector<float3> vertices;
+    std::vector<Triangle> indices;
+    auto append = [&](float x, float y, float z, float radius) {
+        const auto start = static_cast<uint32_t>(vertices.size());
+        vertices.push_back(make_float3(x - radius, y, z - radius));
+        vertices.push_back(make_float3(x + radius, y, z - radius));
+        vertices.push_back(make_float3(x, y, z + radius));
+        indices.emplace_back(start, start + 1, start + 2);
+    };
+    append(0, 0, 0, 65536.f);
+    append(0, 0, 0, 0.f);
+    for (int i = 0; i < 129; ++i) {
+        append(i % 2 ? -60.f : 60.f, float(i % 11), float(i % 7), .5f);
+        append(0, 0, 0, .25f);
+    }
+    const std::array meshes{build_software_mesh(vertices, indices)};
+    auto collapsed = make_float4x4(1.f);
+    collapsed[0].x = 0;
+    const std::array instances{SoftwareInstance{0, collapsed}, SoftwareInstance{0, make_float4x4(1.f)}};
+    const auto scene = build_software_scene(meshes, instances);
+    require(scene.bytes == build_software_scene(meshes, instances).bytes, "non-deterministic spatial index");
+    const auto count = indices.size() - 1;
+    std::vector<detail::ClipNode> nodes(2 * count - 1);
+    require(scene.index_offset == nodes.size() * sizeof(detail::ClipNode) &&
+                scene.bytes.size() == scene.index_offset + count * 48,
+            "degenerate triangle or collapsed instance survived");
+    std::memcpy(nodes.data(), scene.bytes.data(), scene.index_offset);
+
+    std::set<uint32_t> seen;
+    const auto verify = [&](auto &self, size_t i, unsigned depth) -> void {
+        require(i < nodes.size() && depth < 60, "invalid or unbounded subdivision");
+        const auto &node = nodes[i];
+        require(node.escape > i && node.escape <= nodes.size(), "invalid escape");
+        if (node.triangle == UINT32_MAX) {
+            const size_t left = i + 1;
+            self(self, left, depth + 1);
+            const size_t right = nodes[left].escape;
+            self(self, right, depth + 1);
+            require(node.escape == nodes[right].escape, "escape does not span both children");
+            for (int k = 0; k < 3; ++k)
+                require(node.lo[k] == std::min(nodes[left].lo[k], nodes[right].lo[k]) &&
+                            node.hi[k] == std::max(nodes[left].hi[k], nodes[right].hi[k]),
+                        "parent bounds differ from child union");
+            return;
+        }
+        require(node.escape == i + 1 && node.triangle < count, "invalid leaf");
+        const auto *data = scene.bytes.data() + scene.index_offset + 48 * node.triangle;
+        uint32_t instance, primitive;
+        std::memcpy(&instance, data + 12, 4);
+        std::memcpy(&primitive, data + 28, 4);
+        require(instance == 1 && primitive != 1 && primitive < indices.size() && seen.insert(primitive).second,
+                "original source identity lost");
+        const auto [a, b, c] = indices[primitive];
+        for (int k = 0; k < 3; ++k) {
+            const auto coordinates = {vertices[a][k], vertices[b][k], vertices[c][k]};
+            require(node.lo[k] == std::min(coordinates) && node.hi[k] == std::max(coordinates),
+                    "leaf bounds do not enclose the original primitive");
+        }
+    };
+    verify(verify, 0, 0);
+    require(nodes[0].escape == nodes.size() && seen.size() == count, "incomplete spatial index");
+
+    // Replay the shader's escape walk. A point in the empty gap between
+    // scattered clusters must prune the dense groups without walking them.
+    size_t visited = 0, overlap = 0;
+    constexpr float probe[3]{20.f, 0.f, 0.f};
+    for (size_t i = 0; i < nodes.size();) {
+        const auto &node = nodes[i];
+        ++visited;
+        bool inside = true;
+        for (int k = 0; k < 3; ++k)
+            inside &= node.lo[k] <= probe[k] && node.hi[k] >= probe[k];
+        if (inside && node.triangle != UINT32_MAX) ++overlap;
+        i = inside ? i + 1 : node.escape;
+    }
+    require(overlap == 1 && visited < nodes.size() / 4, "spatial pruning failed in an empty gap");
+}
+
 void check_moves(std::span<const std::byte> nodes, int n) {
     detail::ClipResidency level;
     std::map<Coord, uint32_t> resident;
@@ -131,6 +212,7 @@ void check_moves(std::span<const std::byte> nodes, int n) {
 int main() try {
     const auto scene = build_world();
     check_tree(scene);
+    check_spatial_index();
     const auto nodes = std::span(scene.bytes).first(scene.index_offset);
     check_moves(nodes, 8);
     check_moves(nodes, 10); // ring wrap cannot assume a power of two

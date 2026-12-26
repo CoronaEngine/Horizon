@@ -5,4 +5,3 @@ target_include_directories(ocarina-dsl PUBLIC
     "${PROJECT_SOURCE_DIR}/src"
     "${PROJECT_SOURCE_DIR}/src/dsl")
 target_link_libraries(ocarina-dsl PUBLIC ocarina-generator Horizon)
-target_link_libraries(ocarina-dsl PRIVATE tinybvh::tinybvh)

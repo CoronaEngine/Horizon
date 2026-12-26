@@ -81,6 +81,14 @@ void expect_miss(const TriangleHit &hit, const char *message) {
     expect(hit.is_miss(), message);
 }
 
+// The two test faces have local vertices at +/- .5. Translations are
+// multiples of the cell width at each level of the default clipmap.
+float2 face_weights(uint prim, float x, float y, float cell) {
+    x = (std::floor(x / cell) + .5f) * cell;
+    y = (std::floor(y / cell) + .5f) * cell;
+    return prim == 0 ? make_float2(.5f - x, x - y) : make_float2(.5f - y, .5f + x);
+}
+
 void test_transforms(bool software, bool allow_update) {
     auto [vertices, triangles] = get_cube();
     HardwareExecutor gpu;
@@ -124,7 +132,9 @@ void test_transforms(bool software, bool allow_update) {
             gpu.commit().wait();
             return read_hit();
         };
-        expect_hit(trace(0.f), 0u, 0u, make_float2(.3f), "initial cube transform");
+        const auto near_face = software ? face_weights(0, .2f, -.1f, .125f) : make_float2(.3f);
+        const auto middle_face = software ? face_weights(0, .2f, -.1f, .25f) : make_float2(.3f);
+        expect_hit(trace(0.f), 0u, 0u, near_face, "initial cube transform");
         HardwareExecutor delayed;
         if (!software && allow_update) record(delayed, 0.f);
 
@@ -142,10 +152,10 @@ void test_transforms(bool software, bool allow_update) {
         };
         change_transform(0, 10.f);
         expect_miss(trace(0.f), "previous position remained visible");
-        expect_hit(trace(10.f), 0u, 0u, make_float2(.3f), "moved cube transform");
+        expect_hit(trace(10.f), 0u, 0u, middle_face, "moved cube transform");
         change_transform(0, 0.f);
         expect_miss(trace(10.f), "stale translated cube");
-        expect_hit(trace(0.f), 0u, 0u, make_float2(.3f), "restored cube transform");
+        expect_hit(trace(0.f), 0u, 0u, near_face, "restored cube transform");
 
         if (!software && allow_update) {
             // Queue two distinct updates before submission, then replay the
@@ -190,11 +200,11 @@ void test_transforms(bool software, bool allow_update) {
             gpu << tlas.build(items, allow_update);
             scene = Accel{tlas};
         }
-        expect_hit(trace(3.f), 1u, 0u, make_float2(.3f), "shared geometry instance");
+        expect_hit(trace(3.f), 1u, 0u, near_face, "shared geometry instance");
         change_transform(1, 4.f);
-        expect_hit(trace(0.f), 0u, 0u, make_float2(.3f), "original instance changed");
+        expect_hit(trace(0.f), 0u, 0u, near_face, "original instance changed");
         expect_miss(trace(3.f), "stale shared instance");
-        expect_hit(trace(4.f), 1u, 0u, make_float2(.3f), "shared BLAS instance ID or transform");
+        expect_hit(trace(4.f), 1u, 0u, near_face, "shared BLAS instance ID or transform");
     };
     const auto &variant = program.variant();
     if (program.execution_mode() == ShaderExecutionMode::RayTracingPipeline) run(RayTracePipeline<>(variant.rays));
@@ -276,8 +286,11 @@ void test_padded_indices_and_instance_growth(bool software) {
     array<TriangleHit, 3> hits{};
     gpu.commit().wait();
     expect(output.copyToData(hits), "failed to read output");
-    for (uint i = 0; i < hits.size(); ++i)
-        expect_hit(hits[i], !software && i == 2 ? 0u : i, 1u, make_float2(.3f, .4f), "padded vertex/index range or instance ID");
+    for (uint i = 0; i < hits.size(); ++i) {
+        // The instances at x=0, 10, 20 occupy three different cascades.
+        const auto weights = software ? face_weights(1, -.1f, .2f, .125f * float(1u << i)) : make_float2(.3f, .4f);
+        expect_hit(hits[i], !software && i == 2 ? 0u : i, 1u, weights, "padded vertex/index range or instance ID");
+    }
 }
 
 }// namespace
