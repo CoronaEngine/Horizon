@@ -1,4 +1,11 @@
 add_custom_target(ocarina-tests)
+include_directories("${PROJECT_SOURCE_DIR}" "${PROJECT_SOURCE_DIR}/src")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if(MSVC)
+    add_compile_options(/Zi)
+    add_link_options(/INCREMENTAL:NO)
+endif()
 
 function(ocarina_add_test name)
     cmake_parse_arguments(_ocarina_test "GPU;BENCHMARK;LOCAL_TRACE" "CATEGORY" "SOURCES;CASES;ARGS" ${ARGN})

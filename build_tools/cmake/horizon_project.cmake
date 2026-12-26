@@ -27,11 +27,7 @@ endif()
 
 add_subdirectory(src)
 
-if(HORIZON_BUILD_OCARINA_TESTS)
-    enable_testing()
-endif()
-
-if(HORIZON_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+if(HORIZON_BUILD_TESTS OR (HORIZON_BUILD_OCARINA AND HORIZON_BUILD_OCARINA_TESTS))
     enable_testing()
     add_subdirectory(tests)
 endif()

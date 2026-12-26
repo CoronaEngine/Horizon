@@ -47,11 +47,6 @@ add_dependencies(ocarina-dsl ocarina-shader-assets)
 add_library(ocarina SHARED src/main.cpp)
 target_link_libraries(ocarina ocarina-native)
 
-# ocarina tests are opt-in from the root Horizon project.
-if(HORIZON_BUILD_OCARINA_TESTS)
-    add_subdirectory(src/tests)
-endif()
-
 set_target_properties(ocarina PROPERTIES
         PUBLIC_HEADER "${HEADER_FILES}"
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}

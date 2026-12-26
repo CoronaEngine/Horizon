@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("ocarina_ci_suite", REPO_ROOT / "src/tests/run_ci_suite.py")
+spec = importlib.util.spec_from_file_location("ocarina_ci_suite", REPO_ROOT / "tests/run_ci_suite.py")
 suite = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(suite)
 

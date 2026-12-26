@@ -23,7 +23,7 @@ EXPECTED_CASES = 79
 OUTPUT_LIMIT = 16 * 1024 * 1024
 HIDDEN_SKIP = re.compile(r"\bSKIPPED\b|\bSKIP:", re.IGNORECASE)
 TRUNCATED_OUTPUT = "This part of the test output was removed since it exceeds the threshold"
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def canonical_path(path):
@@ -264,7 +264,7 @@ def main():
     parser.add_argument("--without-int64-atomics", action="store_true",
                         help="Exclude the int64 buffer atomics case on runners lacking that capability")
     args = parser.parse_args()
-    manifest = args.manifest or args.build_dir / "src/tests/ci" / args.configuration / "targets.json"
+    manifest = args.manifest or args.build_dir / "tests/ci" / args.configuration / "targets.json"
     report = run_suite(args.build_dir, args.configuration, args.output, manifest,
                        without_int64_atomics=args.without_int64_atomics)
     return 0 if report["status"] == "passed" else 1

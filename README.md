@@ -72,7 +72,7 @@ Kernel scale = [](BufferVar<uint> input, BufferVar<uint> output) {
 - 入口和绑定由 Ocarina 生成。库函数应适用于 SPIR-V 1.5 基线，避免依赖特定阶段或额外的子组能力。由 Kernel 读写资源并传入数值。库中不能定义 `main` 或阶段入口，不能声明全局资源或通过 `DescriptorHandle` 引入隐式描述符堆。
 - 库内应提供函数定义，结构体只包含非静态数据字段。当前不支持 `out`、`inout`、嵌套结构体、`extern` 和依赖其他用户模块的 Slang `import`。
 
-[三语言光栅示例](examples/OcarinaRasterization/README.md#calling-glsl-hlsl-and-slang-functions) 展示了结构体返回、常量读取和调用组合。[GPU 测试](src/tests/runtime/test_shader_library.cpp) 覆盖计算、光栅、Callable 和主机分支裁剪。
+[三语言光栅示例](examples/OcarinaRasterization/README.md#calling-glsl-hlsl-and-slang-functions) 展示了结构体返回、常量读取和调用组合。[GPU 测试](tests/runtime/test_shader_library.cpp) 覆盖计算、光栅、Callable 和主机分支裁剪。
 
 ### 编译完整的着色器入口
 
@@ -256,7 +256,7 @@ Horizon 也可以安装为独立的 CMake 包，供其他工程通过 `find_pack
 ```powershell
 python -B -m unittest discover -s build_tools/tests -p "test_*.py"
 python src/core/generate_tuple.py --check
-python -B -m unittest discover -s src/tests -p "test_*.py"
+python -B -m unittest discover -s tests -p "test_*.py"
 ```
 
 ### 4. 新增 target 和依赖
@@ -268,7 +268,7 @@ python -B -m unittest discover -s src/tests -p "test_*.py"
 - **希望用脚本直接构建新 target**：若它不符合现有名称规则，还要在 `build_tools/dev.py` 的 target 到目标族映射中登记；否则脚本可能选择错误的 preset。
 - **新增一个完整的目标族**：除 CMake 外，还要新增 CMake preset、bootstrap 中的功能默认值、脚本的目标族选项和 target 映射，确保它使用独立的构建目录。
 
-例如，新增一个不引入第三方库的 Ocarina 测试，只需在 `src/tests/CMakeLists.txt` 增加：
+例如，新增一个不引入第三方库的 Ocarina 测试，只需在 `tests/ocarina.cmake` 增加：
 
 ```cmake
 ocarina_add_test(test-my-check CATEGORY core SOURCES core/test_my_check.cpp)
@@ -328,7 +328,7 @@ CI 的 Ocarina 配置默认关闭这两个开关。普通计算、编译检查�
 
 ```sh
 python build_tools/dev.py build ocarina-tests horizon-tests --configuration RelWithDebInfo --target-family ocarina-tests --with-tests
-python src/tests/run_ci_suite.py --build-dir build/ocarina-tests/relwithdebinfo --configuration RelWithDebInfo --output build/verification/ocarina-ci
+python tests/run_ci_suite.py --build-dir build/ocarina-tests/relwithdebinfo --configuration RelWithDebInfo --output build/verification/ocarina-ci
 ```
 
 复现 macOS CI 时，给第二条命令加上 `--without-int64-atomics`。
@@ -380,7 +380,7 @@ gpu << pipeline.drawIndexed(draw, args.push, args.bindings, args.uniform,
 gpu.commit().wait();
 ```
 
-`draw.colors[i]` 包含图像和独立清除色，不能重复绑定同一个图像子资源。`draw.clear` 决定整组附件是清除还是加载已有内容。所有颜色附件共用混合状态，深度附件通过 `draw.depth` 单独绑定。单目标绘制仍可只设置 `draw.color` 和 `draw.clearColor`，此时将 `draw.colors` 留空。[GPU 回读测试](src/tests/runtime/test_raster_mrt.cpp) 覆盖索引绘制和两种间接绘制。
+`draw.colors[i]` 包含图像和独立清除色，不能重复绑定同一个图像子资源。`draw.clear` 决定整组附件是清除还是加载已有内容。所有颜色附件共用混合状态，深度附件通过 `draw.depth` 单独绑定。单目标绘制仍可只设置 `draw.color` 和 `draw.clearColor`，此时将 `draw.colors` 留空。[GPU 回读测试](tests/runtime/test_raster_mrt.cpp) 覆盖索引绘制和两种间接绘制。
 
 ### 间接绘制
 
@@ -410,7 +410,7 @@ gpu.commit().wait();
 
 `IndirectDrawInfo::offset` 和 `stride` 以字节计，均需 4 字节对齐。步长为零表示紧密排列，显式步长需覆盖完整命令。数量为零时不提交绘制。HardwareWrapper 检查命令缓冲区用途和范围，并按设备支持的数量分批绘制。调用方负责确保每条命令引用的顶点、索引和实例范围有效。
 
-`RasterIndirect` 同时支持存储写入。可以在一个 `HardwareExecutor` 中先提交计算命令，再读取它生成的绘制命令。执行器会在计算写入与间接读取之间安排同步。完整的 GPU 生成、绘制和像素回读见[间接绘制测试](src/tests/runtime/test_indirect_draw.cpp)。
+`RasterIndirect` 同时支持存储写入。可以在一个 `HardwareExecutor` 中先提交计算命令，再读取它生成的绘制命令。执行器会在计算写入与间接读取之间安排同步。完整的 GPU 生成、绘制和像素回读见[间接绘制测试](tests/runtime/test_indirect_draw.cpp)。
 
 ### 命令和资源
 
@@ -428,7 +428,7 @@ Linux 窗口 surface 创建尚未实现。
 
 Ocarina 通过 [TinyBVH 构建软件场景](src/dsl/arguments/software_scene.cpp)。应用将场景和网格的字节数组上传到原生存储缓冲区，绑定 `Accel` 后由计算着色器执行求交。
 要在支持硬件光追的设备上验证回退路径，可在测试进程中设置 `OC_SOFTWARE_TRACE=1`。
-[光追模式测试](src/tests/trace_modes/CMakeLists.txt) 覆盖自动选择、显式模式和软件回退。
+[光追模式测试](tests/trace_modes/CMakeLists.txt) 覆盖自动选择、显式模式和软件回退。
 
 ## tracy用法
 
