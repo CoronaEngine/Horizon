@@ -58,6 +58,19 @@ struct ClipSlab {
     std::array<uint32_t, 3> size;
     uint32_t first;
 };
+// A single world-aligned field can cover the full static extent, including
+// outliers. Keep two guard cells on each side after snapping its centre
+// to the nearest brick. Power-of-two spacing preserves the sample lattice.
+struct ClipBackdrop {
+    std::array<int32_t, 3> origin;
+    float cell;
+};
+// build_clip_scene emits consecutive triangles for each instance. Keep the
+// spans in the CPU index so detaching an instance never walks the whole mesh.
+struct ClipRange {
+    uint32_t instance, first, count;
+    std::array<float, 3> lo, hi;
+};
 static_assert(sizeof(ClipGrid) == 64 && sizeof(ClipTriangle) == 48 && sizeof(ClipJob) == 16);
 
 // Validate the serialized layout once, then keep typed host storage for
@@ -66,6 +79,7 @@ class ClipWorld {
     ClipGrid grid_{};
     std::vector<uint32_t> table_;
     std::vector<ClipTriangle> triangles_;
+    std::vector<ClipRange> ranges_;
     std::array<float, 3> minimum_{}, maximum_{};
 
 public:
@@ -101,11 +115,20 @@ public:
             maximum_[k] = grid_.hi[k];
         }
         for (const auto &tri : triangles_) {
+            if (ranges_.empty() || ranges_.back().instance != tri.instance) {
+                const auto start = static_cast<uint32_t>(&tri - triangles_.data());
+                ranges_.push_back({tri.instance, start, 0, {tri.a[0], tri.a[1], tri.a[2]},
+                                                          {tri.a[0], tri.a[1], tri.a[2]}});
+            }
+            auto &range = ranges_.back();
+            ++range.count;
             for (int k = 0; k < 3; ++k) {
                 if (!std::isfinite(tri.a[k]) || !std::isfinite(tri.b[k]) || !std::isfinite(tri.c[k]))
                     throw std::invalid_argument("Non-finite clipmap triangle");
                 minimum_[k] = std::min(minimum_[k], tri.min_coord(k));
                 maximum_[k] = std::max(maximum_[k], tri.max_coord(k));
+                range.lo[k] = std::min(range.lo[k], tri.min_coord(k));
+                range.hi[k] = std::max(range.hi[k], tri.max_coord(k));
             }
         }
     }
@@ -113,6 +136,25 @@ public:
     const ClipGrid &grid() const { return grid_; }
     const auto &minimum() const { return minimum_; }
     const auto &maximum() const { return maximum_; }
+    const auto &ranges() const { return ranges_; }
+
+    [[nodiscard]] ClipBackdrop backdrop(uint32_t cells) const {
+        if (cells < 32 || cells > 192 || cells % 8)
+            throw std::invalid_argument("Invalid world field resolution");
+        double scale = 1. / 16.;
+        for (int k = 0; k < 3; ++k) {
+            const double lo = minimum_[k], hi = maximum_[k];
+            scale = std::max({scale, (hi - lo) / (cells - 8),
+                              std::max(std::abs(lo), std::abs(hi)) / (1 << 21)});
+        }
+        ClipBackdrop result{};
+        result.cell = float(std::exp2(std::ceil(std::log2(scale))));
+        for (int k = 0; k < 3; ++k) {
+            const double center = (double(minimum_[k]) + maximum_[k]) * .5;
+            result.origin[k] = int32_t(std::round(center / (4. * result.cell))) - int32_t(cells / 8);
+        }
+        return result;
+    }
 
     // Report each candidate once at the first bin shared by its box and
     // the query box. Returning true from the callback stops the search.
@@ -175,6 +217,43 @@ class ClipResidency {
 
 public:
     [[nodiscard]] uint32_t page_count() const noexcept { return count_; }
+    [[nodiscard]] Coord origin() const noexcept { return origin_; }
+
+    // Detaching geometry can only shrink occupancy. The existing page map
+    // is conservative and can be reused, including previously empty bricks.
+    // A seed may lie 1.5 cells from a face and influence eight more cells.
+    [[nodiscard]] std::vector<ClipJob> refresh(uint32_t cells, float cell_size,
+                                              const std::array<float, 3> &lo,
+                                              const std::array<float, 3> &hi,
+                                              std::vector<ClipSlab> &slabs) const {
+        slabs.clear();
+        if (pages_.empty()) return {};
+        const auto n = int32_t(cells / 4);
+        if (n <= 0 || n > 64 || cells % 4 || pages_.size() != size_t(n * n * n) || !(cell_size > 0.f))
+            throw std::invalid_argument("Invalid clipmap refresh");
+        ClipSlab slab{};
+        for (int k = 0; k < 3; ++k) {
+            const auto first = float(origin_[k]), end = float(origin_[k] + n);
+            const auto begin = std::floor((lo[k] / cell_size - 10.f) * .25f);
+            const auto limit = std::ceil((hi[k] / cell_size + 10.f) * .25f);
+            if (begin >= end || limit <= first) return {};
+            slab.lower[k] = int32_t(std::max(first, begin));
+            slab.size[k] = uint32_t(int32_t(std::min(end, limit)) - slab.lower[k]);
+        }
+        slabs.push_back(slab);
+        const auto wrap = [n](int32_t i) { return (i % n + n) % n; };
+        std::vector<ClipJob> jobs;
+        jobs.reserve(slab.size[0] * slab.size[1] * slab.size[2]);
+        for (uint32_t z = 0; z < slab.size[2]; ++z)
+            for (uint32_t y = 0; y < slab.size[1]; ++y)
+                for (uint32_t x = 0; x < slab.size[0]; ++x) {
+                    const auto bx = slab.lower[0] + int32_t(x), by = slab.lower[1] + int32_t(y),
+                               bz = slab.lower[2] + int32_t(z);
+                    const auto slot = wrap(bx) + n * (wrap(by) + n * wrap(bz));
+                    jobs.push_back({{bx, by, bz}, pages_[slot]});
+                }
+        return jobs;
+    }
 
     [[nodiscard]] std::vector<ClipJob> move(const ClipWorld &world, uint32_t cells, float cell_size,
                                              Coord origin, std::vector<ClipSlab> *slabs = nullptr) {

@@ -233,6 +233,147 @@ void check_dynamic() {
     const auto c = trace(original, probes, false);
     require(c.hits[0].inst_id == 131 && c.hits[1].inst_id == 133,
             "coarse dynamic masks lost a boundary instance");
+
+    // Exercise an in-flight camera and the exterior with a detached static
+    // instance. Reordering alone must never invalidate a resident field.
+    auto far_transform = identity;
+    far_transform[3].x = 80.f;
+    auto behind = identity;
+    behind[3].z = -1.f;
+    auto baked = upload(test::software_scene(meshes[0], std::array{identity, behind, far_transform}), meshes);
+    roll(baked, make_float3(0.f), -1);
+    roll(baked, make_float3(80.f, 0.f, 0.f), -1, 1);
+    std::vector<HardwareExecutor::Command> jobs;
+    auto detached = detail::detach_static_instances(baked, std::array{0u}, jobs);
+    auto reordered = detail::combine_dynamic(detached, {}, jobs, std::array{InvalidUI32, 7u, 3u});
+    HardwareExecutor gpu;
+    for (auto &job : jobs) gpu << std::move(job);
+    gpu.commit().wait();
+    const std::vector<Ray> views{rays[0], make_ray(make_float3(80.25f, .25f, 3.f), down)};
+    for (auto view : {0u, 1u}) {
+        const auto origin = make_float3(80.f * float(view), 0.f, 0.f);
+        roll(reordered, origin, 0, view);
+        auto restored = trace(reordered, views, false);
+        require(restored.hits[0].inst_id == 7 && restored.hits[1].inst_id == 3,
+                "detached slot hid the next surface or remapped the exterior incorrectly");
+        roll(baked, origin, 0, view);
+        auto prior = trace(baked, views, false);
+        require(prior.hits[0].inst_id == 0 && prior.hits[1].inst_id == 2,
+                "a new background mutated a previously published scene");
+    }
+
+    // Two independently indexed skinning outputs can share one local field.
+    // Rebind the field with an odd number of background remap slots to
+    // exercise unaligned ranges and renumbering without rebuilding a pose.
+    test::Scene parts;
+    const HardwareBuffer part_vertices(parts.vertices, test::storage);
+    const HardwareBuffer first_ids(std::array{parts.triangles[0]}, test::storage);
+    const HardwareBuffer last_ids(std::array{parts.triangles[1]}, test::storage);
+    detail::DynamicGridSource source{part_vertices, first_ids, 6, 1, sizeof(float3), 0, sizeof(Triangle)};
+    auto extra = source;
+    extra.indices = last_ids;
+    source.parts = std::span{&extra, 1};
+    jobs.clear();
+    auto pose = detail::build_dynamic_grids(jobs, std::span{&source, 1}).front();
+    std::array ranges{detail::FieldRange{1, 12}, detail::FieldRange{2, 5}};
+    const detail::DynamicInstance actor{pose, 12u, identity, ranges};
+    auto grouped = detail::combine_dynamic(Accel{}, std::span{&actor, 1}, jobs, std::array{0u});
+    ranges[0].instance = 25;
+    ranges[1].instance = 31;
+    auto renumbered = detail::combine_dynamic(Accel{}, std::span{&actor, 1}, jobs);
+    for (auto &job : jobs) gpu << std::move(job);
+    gpu.commit().wait();
+    const std::vector<Ray> part_rays{rays[0], make_ray(make_float3(2.25f, .375f, 3.f), down)};
+    auto joined = trace(grouped, part_rays, false);
+    auto changed = trace(renumbered, part_rays, false);
+    require(joined.hits[0].inst_id == 12 && joined.hits[1].inst_id == 5 &&
+            changed.hits[0].inst_id == 25 && changed.hits[1].inst_id == 31 &&
+            joined.hits[1].prim_id == 0 && std::abs(joined.hits[1].bary.x - .5f) < 1e-5f,
+            "an assembled pose lost a part, a local face index or an immutable remap");
+
+    // A voxel centered on the diagonal has a deterministic first owner.
+    // Positions on either side must still resolve to different charts.
+    const HardwareBuffer quad(std::array{make_float3(0.f), make_float3(1.f, 0.f, 0.f),
+        make_float3(1.f, 1.f, 0.f), make_float3(0.f, 1.f, 0.f)}, test::storage);
+    const HardwareBuffer split(std::array{Triangle{0, 1, 2}, Triangle{0, 2, 3}}, test::storage);
+    jobs.clear();
+    auto plane = detail::build_dynamic_grid(jobs, quad, split, 4, 2, sizeof(float3), 0, sizeof(Triangle));
+    const detail::DynamicInstance panel{plane, 19u, identity};
+    auto sheet = detail::combine_dynamic(Accel{}, std::span{&panel, 1}, jobs);
+    for (auto &job : jobs) gpu << std::move(job);
+    gpu.commit().wait();
+    const auto seam = trace(sheet, {make_ray(make_float3(.51047619f, .53714286f, 1.f), down),
+                                    make_ray(make_float3(.53714286f, .51047619f, 1.f), down),
+                                    make_ray(make_float3(1.01f, .5f, 1.f), down)}, false);
+    require(seam.hits[0].prim_id == 1 && seam.hits[1].prim_id == 0 && seam.hits[2].is_miss(),
+            "local surface reconstruction cracked a seam or dilated an emitter");
+
+    // A remote island coarsens the grid. The column through the first
+    // emitter now has a single sample whose center falls outside the face.
+    const HardwareBuffer islands(std::array{make_float3(-1.f, -1.f, 0.f), make_float3(1.f, -1.f, 0.f),
+        make_float3(0.f, 1.f, 0.f), make_float3(35.f, 2.f, 0.f), make_float3(35.5f, 2.f, 0.f),
+        make_float3(35.f, 2.5f, 0.f)}, test::storage);
+    const HardwareBuffer island_ids(std::array{Triangle{0, 1, 2}, Triangle{3, 4, 5}}, test::storage);
+    jobs.clear();
+    auto islands_grid = detail::build_dynamic_grid(jobs, islands, island_ids, 6, 2, sizeof(float3), 0, sizeof(Triangle));
+    const detail::DynamicInstance light{islands_grid, 21u, identity};
+    auto lights = detail::combine_dynamic(Accel{}, std::span{&light, 1}, jobs);
+    for (auto &job : jobs) gpu << std::move(job);
+    gpu.commit().wait();
+    const auto projected = trace(lights, {make_ray(make_float3(0.f, 0.f, 4.f), down),
+                                         make_ray(make_float3(0.f, 0.f, -4.f), -down)}, false);
+    for (auto i : {0u, 1u}) {
+        const auto &hit = projected.hits[i];
+        require(hit.inst_id == 21 && hit.prim_id == 0 && std::abs(projected.distances[i] - 2.f) < 1e-5f &&
+                std::abs(hit.bary.x - .25f) < 1e-5f && std::abs(hit.bary.y - .25f) < 1e-5f,
+                "a single-sample column lost a small emitter or displaced its projected point");
+    }
+
+    // Same-cell duplicates, different widths in a batch, a short final
+    // workgroup, and wide splats. Ties must keep the smallest ID.
+    std::vector<float3> points{make_float3(0.f), make_float3(.08f, 0.f, 0.f),
+                               make_float3(0.f, .08f, 0.f), make_float3(40.f, 0.f, 0.f),
+                               make_float3(0.f, 40.f, 0.f)};
+    std::vector<Triangle> faces(513, Triangle{0, 1, 2});
+    faces.emplace_back(0, 3, 4);
+    const HardwareBuffer xyz(points, test::storage), ids(faces, test::storage);
+    jobs.clear();
+    std::vector<detail::DynamicGridSource> sources;
+    for (auto count : {514u, 513u, 0u, 1u, 514u})
+        sources.push_back({xyz, ids, 5, count, sizeof(float3), 0, sizeof(Triangle)});
+    // Cross the 256-row split with a second command whose first job has a
+    // different triangle count. Its argument table must restart at row zero.
+    const auto tiny = sources[3];
+    sources.insert(sources.end(), 256u, tiny);
+    sources.back().triangle_count = 64u;
+    // Parts of one actor can fall in different buckets and on opposite
+    // sides of the batch split. They occupy disjoint ranges in one buffer.
+    for (auto i : {0u, 1u, 3u, 5u, uint(sources.size() - 1u)}) sources[i].owner = &xyz;
+    sources[4].owner = &ids;
+    auto grids = detail::build_dynamic_grids(jobs, sources);
+    require(grids.size() == sources.size() && !grids[2].data, "empty grid changed batch ordering");
+    require(grids[0].data == grids.back().data && grids[1].data == grids[3].data &&
+            grids[0].data != grids[4].data && grids.back().byte_offset > grids[3].byte_offset &&
+            grids[3].byte_offset > grids[1].byte_offset && grids[1].byte_offset != 0,
+            "actor-local grid packing or snapshot isolation failed");
+    std::vector<detail::DynamicInstance> actors{{grids[0], 8u, identity}, {grids[4], 4u, identity},
+                                                {grids[1], 6u, far_transform}, {grids[3], 9u, behind}};
+    auto last = identity;
+    last[3].x = 160.f;
+    actors.push_back({grids.back(), 12u, last});
+    for (uint j = 0; j < 5; ++j) actors.push_back({grids[5], 13u + j, behind});
+    auto precise = detail::combine_dynamic(Accel{}, actors, jobs);
+    for (auto &job : jobs) gpu << std::move(job);
+    gpu.commit().wait();
+    const auto dense = trace(precise, {make_ray(make_float3(.02f, .02f, 2.f), down),
+                                       make_ray(make_float3(80.02f, .02f, 2.f), down),
+                                       make_ray(make_float3(6.f, 8.f, 2.f), down),
+                                       make_ray(make_float3(160.02f, .02f, 2.f), down)}, false);
+    require(dense.hits[0].inst_id == 4 && dense.hits[0].prim_id == 0 &&
+            dense.hits[1].inst_id == 6 && dense.hits[1].prim_id == 0 &&
+            dense.hits[2].inst_id == 4 && dense.hits[2].prim_id == 513 &&
+            dense.hits[3].inst_id == 12 && dense.hits[3].prim_id == 0,
+            "a narrow or wide splat changed the winning surface");
 }
 
 void check_transforms() {
@@ -353,11 +494,13 @@ void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode, 
             require(count == 1 && detail::software_clipmap_enabled(), "grid replay requires one clipmap mesh");
             const HardwareBuffer verts(vertices, test::storage), idx(faces, test::storage);
             std::vector<HardwareExecutor::Command> commands;
+            const std::vector<detail::DynamicGridSource> sources(grids,
+                {verts, idx, uint(vertices.size()), uint(faces.size()), sizeof(float3), 0, sizeof(Triangle)});
+            auto batch = detail::build_dynamic_grids(commands, sources);
             for (uint j = 0; j < grids; ++j) {
                 auto transform = make_float4x4(1.f);
                 transform[3].x = 1.5f * float(j);
-                auto grid = detail::build_dynamic_grid(commands, verts, idx, uint(vertices.size()), uint(faces.size()),
-                                                       sizeof(float3), 0, sizeof(Triangle));
+                auto &grid = batch[j];
                 bytes += grid.data.getElementCount() * grid.data.getElementSize();
                 dynamic.push_back({std::move(grid), j, transform});
             }

@@ -65,7 +65,7 @@ void check_grid(const SoftwareSceneData &scene) {
         return value;
     };
 
-    // Decode the DDA layout independently. Every bin is sorted by original
+    // Decode the voxel layout independently. Every bin is sorted by original
     // source order and every packed triangle occurs in at least one bin.
     const uint32_t cells = word(32) * word(36) * word(40);
     const uint32_t references = word(52);
@@ -104,6 +104,21 @@ void check_grid(const SoftwareSceneData &scene) {
     expect_error<std::invalid_argument>([&] { (void)detail::ClipWorld(scene.bytes, 16); });
 }
 
+void check_backdrop(const detail::ClipWorld &world) {
+    for (const uint32_t cells : {32u, 40u, 128u, 192u}) {
+        const auto field = world.backdrop(cells);
+        require(field.cell > 0.f && std::isfinite(field.cell), "invalid world field spacing");
+        for (int k = 0; k < 3; ++k) {
+            const auto lo = float(field.origin[k] * 4) * field.cell;
+            require(lo + 2.f * field.cell <= world.minimum()[k] &&
+                        lo + float(cells - 2) * field.cell >= world.maximum()[k],
+                    "world extent missing after snapping or guard cell clipping");
+        }
+    }
+    expect_error<std::invalid_argument>([&] { (void)world.backdrop(0); });
+    expect_error<std::invalid_argument>([&] { (void)world.backdrop(127); });
+}
+
 void check_spatial_index() {
     // Scatter input order across distant groups. A very large ground plane
     // overlaps all groups, and a collapsed instance contributes no triangles.
@@ -130,6 +145,7 @@ void check_spatial_index() {
     require(scene.bytes == build_software_scene(meshes, instances).bytes, "non-deterministic spatial index");
     const auto count = indices.size() - 1;
     detail::ClipWorld world(scene.bytes, scene.index_offset);
+    check_backdrop(world);
     const auto &grid = world.grid();
     require(grid.triangles == count && grid.giants == 1 && grid.references >= count - 1 &&
                 grid.size() <= detail::ClipGrid::max_cells, "invalid giant split or collapsed instance survived");
@@ -227,6 +243,20 @@ void check_moves(const detail::ClipWorld &world, int n) {
         peak = std::max(peak, pages.size());
         require(incoming.empty() && level.page_count() == peak, "invalid slab extent or failed page recycling");
         resident.swap(expected);
+        // A detached face changes a bounded region of the existing ring.
+        // Negative origins and non-power-of-two windows must keep page IDs.
+        const auto patch = level.refresh(n * 4, 1.f, {0.f, 0.f, 0.f}, {1.f, 1.f, 1.f}, slabs);
+        std::set<Coord> affected;
+        for (const auto &[coord, page] : resident)
+            if (std::all_of(coord.begin(), coord.end(), [](int k) { return k >= -3 && k < 3; }))
+                affected.insert(coord);
+        require(slabs.size() == size_t(!affected.empty()), "incorrect clipped refresh region");
+        for (const auto &job : patch) {
+            const Coord p{job.brick[0], job.brick[1], job.brick[2]};
+            require(affected.erase(p) == 1 && resident.at(p) == job.page, "refresh changed a resident slot");
+        }
+        require(affected.empty() && level.move(world, n * 4, 1.f, origin).empty(),
+                "refresh lost the seed halo or invalidated camera residency");
     }
     expect_error<std::invalid_argument>([&] { (void)level.move(world, 33, 1.f, {}); });
     expect_error<std::invalid_argument>([&] { (void)level.move(world, n * 4, 0.f, {}); });
@@ -240,6 +270,7 @@ int main() try {
     check_grid(scene);
     check_spatial_index();
     const detail::ClipWorld world(scene.bytes, scene.index_offset);
+    check_backdrop(world);
     check_moves(world, 8);
     check_moves(world, 10); // ring wrap cannot assume a power of two
     return 0;

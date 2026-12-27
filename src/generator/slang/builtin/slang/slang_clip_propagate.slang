@@ -8,6 +8,10 @@ struct ClipPush {
     uint cells;
     float cellSize;
     uint textureIndex, axis, pad;
+    int3 retainedLo;
+    uint removedFirst;
+    int3 retainedHi;
+    uint removedCount;
 };
 [[vk::push_constant]] ConstantBuffer<ClipPush> clip;
 OC_STORAGE_IMAGES [vk::image_format("r8")] RWTexture3D<float> fields[];

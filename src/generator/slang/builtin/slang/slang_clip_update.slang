@@ -8,6 +8,10 @@ struct ClipPush {
     uint cells;
     float cellSize;
     uint textureIndex, axis, pad;
+    int3 retainedLo;
+    uint removedFirst;
+    int3 retainedHi;
+    uint removedCount;
 };
 [[vk::push_constant]] ConstantBuffer<ClipPush> clip;
 
@@ -25,6 +29,32 @@ struct Triangle {
     float3 c;
     uint pad;
 };
+
+// Wide sparse scenes can contain several thin sheets within one global R8
+// voxel. Bake the local distance and two material-coordinate gradients of
+// each sheet. The exterior marcher only consumes these affine charts.
+void bakePatch(uint index) {
+    if (index >= clip.cells) return;
+    Triangle tri = ((Triangle*)clip.triangles)[index];
+    float3 u = tri.b - tri.a, v = tri.c - tri.a;
+    float3 normal = cross(u, v);
+    float area = length(normal);
+    float4* field = (float4*)clip.surfaces + 4u * index;
+    if (!(area > 0.f)) {
+        [unroll] for (uint i = 0; i < 4; ++i) field[i] = 0.f;
+        return;
+    }
+    normal /= area;
+    float3 gradB = cross(v, normal) / area;
+    float3 gradC = cross(normal, u) / area;
+    float maxEdge = max(length(u - v), max(length(u), length(v)));
+    // The smallest altitude converts a barycentric violation into a
+    // conservative world-space distance to the chart's footprint.
+    field[0] = float4(tri.a, asfloat(tri.instance));
+    field[1] = float4(normal, asfloat(tri.primitive));
+    field[2] = float4(gradB, area / maxEdge);
+    field[3] = float4(gradC, 0.f);
+}
 
 float edgeDistance2(float3 delta, float3 edge, out float t) {
     t = saturate(dot(delta, edge) / dot(edge, edge));
@@ -77,6 +107,24 @@ void consider(Triangle tri, float3 p, inout float best2, inout float side,
 // Dense bins can contain tens of thousands of tiny faces. Let the whole
 // group share that work instead of serially scanning a bin in each lane.
 groupshared uint scores[64], owners[64];
+groupshared uint invalidated;
+
+// A removal cannot change a minimum whose winner is still present. One
+// disqualified sample invalidates the whole brick since denseWinner needs
+// all 64 lanes. The outer half cell of the band has an owner but no hit.
+bool removedOwner(uint* record) {
+    uint owner = record[0] == 0xffffffffu ? record[1] : record[0];
+    if (owner == 0xffffffffu) return false;
+    uint* slots = (uint*)clip.jobs + clip.removedFirst;
+    uint lo = 0u, hi = clip.removedCount;
+    [loop] while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (slots[mid] == owner) return true;
+        if (slots[mid] < owner) lo = mid + 1u;
+        else hi = mid;
+    }
+    return false;
+}
 
 uint denseWinner(Grid grid, uint* offsets, uint* refs, Triangle* triangles,
                  int3 brick, uint3 first, uint3 last, uint lane) {
@@ -127,19 +175,46 @@ uint denseWinner(Grid grid, uint* offsets, uint* refs, Triangle* triangles,
 [shader("compute")]
 [numthreads(4, 4, 4)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    if (clip.axis == 3u) {
+        bakePatch(clip.first + group.x * 64u + lane);
+        return;
+    }
     int3 brick = clip.lower + int3(group) - 2;
     uint3 dims = clip.bricks * 4u + 16u;
     uint3 coord = group * 4u + local;
     uint index = coord.x + dims.x * (coord.y + dims.y * coord.z);
     uint3 relative = group - 2u;
+    int n = int(clip.cells / 4u);
+    uint3 ring = uint3((brick % n + n) % n);
+    uint slot = ring.x + uint(n) * (ring.y + uint(n) * ring.z);
+    if (all(brick >= clip.retainedLo) && all(brick < clip.retainedHi)) {
+        uint old = ((uint*)clip.pages)[slot];
+        if (old == 0xffffffffu) {
+            ((uint*)clip.scratch)[index] = 0x40000000u;
+            return;
+        }
+        uint* cached = (uint*)clip.surfaces + 208u * old;
+        bool valid = true;
+        if (clip.removedCount != 0u) {
+            if (lane == 0u) invalidated = 0u;
+            GroupMemoryBarrierWithGroupSync();
+            if (removedOwner(cached + 3u * lane)) InterlockedOr(invalidated, 1u);
+            AllMemoryBarrierWithGroupSync();
+            valid = invalidated == 0u;
+        }
+        if (valid) {
+            uint packed = cached[192u + lane / 4u];
+            uint value = (packed >> (8u * (lane % 4u))) & 255u;
+            ((uint*)clip.scratch)[index] = value == 255u ? 0x40000000u : value;
+            return;
+        }
+    }
     uint page = 0xffffffffu;
     if (all(relative < clip.bricks)) {
         uint j = relative.x + clip.bricks.x * (relative.y + clip.bricks.y * relative.z);
-        page = ((uint4*)clip.jobs)[clip.first + j].w;
-        if (lane == 0u) {
-            int n = int(clip.cells / 4u);
-            uint3 ring = uint3((brick % n + n) % n);
-            ((uint*)clip.pages)[ring.x + uint(n) * (ring.y + uint(n) * ring.z)] = page;
+        page = ((uint*)clip.jobs)[clip.first + j];
+        if (lane == 0u && clip.removedCount == 0u) {
+            ((uint*)clip.pages)[slot] = page;
         }
         // The first/last sample centers lie half a voxel inside this brick.
         // Their 1.5-voxel band fits the one-voxel expansion tested by
@@ -193,13 +268,22 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : 
     // Upper bits track squared grid distance to the nearest seed, low
     // bits preserve its magnitude and signed side under integer minima.
     uint q = uint(round(sqrt(best2) * (16.f / clip.cellSize)));
-    ((uint*)clip.scratch)[index] = ids.x == 0xffffffffu ? 0x40000000u : (2u * q + uint(side < 0.f));
+    uint seed = ids.x == 0xffffffffu ? 0x40000000u : (2u * q + uint(side < 0.f));
+    ((uint*)clip.scratch)[index] = seed;
 
     if (page != 0xffffffffu) {
-        uint* record = (uint*)clip.surfaces + 3u * (64u * page + lane);
+        uint* surface = (uint*)clip.surfaces + 208u * page;
+        uint* record = surface + 3u * lane;
         uint2 w = uint2(saturate(bary) * 65535.f + .5f);
         record[0] = best2 <= cell2 ? ids.x : 0xffffffffu;
-        record[1] = ids.y;
+        record[1] = best2 <= cell2 ? ids.y : ids.x;
         record[2] = w.x | (min(w.y, 65535u - w.x) << 16u);
+        scores[lane] = min(255u, seed);
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < 16u) {
+            uint k = lane * 4u;
+            surface[192u + lane] = scores[k] | (scores[k+1u] << 8u) |
+                                    (scores[k+2u] << 16u) | (scores[k+3u] << 24u);
+        }
     }
 }
