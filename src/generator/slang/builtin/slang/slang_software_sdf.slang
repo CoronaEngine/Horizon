@@ -174,17 +174,3 @@ TriangleHit oc_sdf_scene(uint64_t handle, Ray ray, bool anyHit, out float distan
     }
     return result;
 }
-
-TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float distance) {
-    return oc_sdf_scene(handle, ray, false, distance);
-}
-
-TriangleHit oc_trace_closest(uint64_t handle, Ray ray) {
-    float distance;
-    return oc_sdf_scene(handle, ray, false, distance);
-}
-
-bool oc_trace_occlusion(uint64_t handle, Ray ray) {
-    float distance;
-    return oc_sdf_scene(handle, ray, true, distance).inst_id != 0xffffffffu;
-}

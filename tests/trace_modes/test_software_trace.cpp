@@ -1,9 +1,11 @@
 #include "tests/runtime/trace_scene_oracle.h"
 #include "dsl/arguments/software_clipmap.h"
 #include "dsl/arguments/software_dynamic.h"
+#include "dsl/arguments/alpha_coverage.h"
 #include "generator/slang/software_trace_config.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -38,6 +40,23 @@ struct Results {
     std::vector<float> distances;
     std::vector<uint> occluded;
     double closest_ms{}, occlusion_ms{};
+
+    void read(const std::vector<Ray> &rays, const HardwareBuffer &hit_buffer,
+              const HardwareBuffer &distance_buffer, const HardwareBuffer &shadow_buffer) {
+        hits.resize(rays.size());
+        distances.resize(rays.size());
+        occluded.resize(rays.size());
+        require(hit_buffer.copyToData(hits) && distance_buffer.copyToData(distances) &&
+                shadow_buffer.copyToData(occluded), "trace readback failed");
+        for (size_t i = 0; i < rays.size(); ++i) {
+            const auto &hit = hits[i];
+            const auto t = distances[i];
+            require(occluded[i] == uint(!hit.is_miss()), "occlusion differs from closest");
+            if (hit.is_miss()) require(test::has_miss_payload(hit) && t == 0.f, "invalid miss");
+            else require(t >= rays[i].t_min() && t <= rays[i].t_max() && hit.bary.x >= -1e-5f &&
+                         hit.bary.y >= -1e-5f && hit.bary.x + hit.bary.y <= 1.00001f, "invalid hit");
+        }
+    }
 };
 
 // Keep the ray inputs, outputs and timestamp boundaries identical for both
@@ -106,20 +125,51 @@ Results trace(const Accel &scene, const std::vector<Ray> &rays, bool benchmark, 
     Results result;
     result.closest_ms = run(closest, "software-closest", hits, distances);
     result.occlusion_ms = run(any, "software-occlusion", occluded);
-    result.hits.resize(n);
-    result.distances.resize(n);
-    result.occluded.resize(n);
-    require(hits.copyToData(result.hits) && distances.copyToData(result.distances) &&
-            occluded.copyToData(result.occluded), "trace readback failed");
-    for (uint i = 0; i < n; ++i) {
-        const auto &hit = result.hits[i];
-        const auto t = result.distances[i];
-        require(result.occluded[i] == uint(!hit.is_miss()), "occlusion differs from closest");
-        if (hit.is_miss()) require(test::has_miss_payload(hit) && t == 0.f, "invalid miss");
-        else require(t >= rays[i].t_min() && t <= rays[i].t_max() && hit.bary.x >= -1e-5f &&
-                     hit.bary.y >= -1e-5f && hit.bary.x + hit.bary.y <= 1.00001f, "invalid hit");
-    }
+    result.read(rays, hits, distances, occluded);
     return result;
+}
+
+// Keep one shader while changing the captured mask between dispatches.
+auto coverage_probe(const Accel &scene, detail::AlphaCoverage &coverage, TraceMode mode = TraceMode::Auto) {
+    auto binding = detail::resource_block(uint64_t{}, [scene, &coverage](auto &p, auto target, uint32_t at, Usage usage) {
+        coverage.bind(scene.memory_block(), p, target, at, usage);
+    });
+    Kernel probe = [&](BufferVar<Ray> in, BufferVar<TriangleHit> out, BufferVar<float> t, BufferVar<uint> shadow) {
+        const auto *expr = Function::current()->get_captured_resource(Type::of<Accel>(), Variable::Tag::ACCEL,
+                                                                     binding).expression();
+        auto as = make_expr<Accel>(expr);
+        Uint i = dispatch_id();
+        Float d = 0.f;
+        out.write(i, as.trace_closest(in.read(i), d));
+        t.write(i, d);
+        shadow.write(i, cast<uint>(as.trace_occlusion(in.read(i))));
+    };
+    auto shader = compile_kernel(probe, ComputePipeline<>::capabilities(), "coverage", {mode});
+    TraceDispatch pipeline(shader, mode);
+    return [shader = std::move(shader), pipeline = std::move(pipeline)](const std::vector<Ray> &rays) {
+        const auto n = detail::checked_dimension(rays.size());
+        HardwareExecutor gpu;
+        HardwareBuffer input(rays, test::storage), hits(n, sizeof(TriangleHit), test::storage),
+            distances(n, sizeof(float), test::storage), occluded(n, sizeof(uint), test::storage);
+        pipeline.enqueue(gpu, shader.encode(n, input, hits, distances, occluded));
+        gpu.commit().wait();
+        Results result;
+        result.read(rays, hits, distances, occluded);
+        return result;
+    };
+}
+
+// Each face points at either the transparent or the opaque pixel of a 2x1 mask.
+void mask_faces(detail::AlphaCoverage &coverage, uint instance, std::initializer_list<uint> pixels) {
+    const uint count = instance + 1u, faces = uint(pixels.size());
+    const uint indices = count + 8u, uv = indices + 3u * faces;
+    std::vector<uint> words(count);
+    words[instance] = count;
+    words.insert(words.end(), {indices, faces, uv, uv + 4u, 2u, 1u, std::bit_cast<uint>(.5f), 1u});
+    for (uint pixel : pixels) words.insert(words.end(), 3u, pixel);
+    for (float value : {.25f, .5f, .75f, .5f}) words.push_back(std::bit_cast<uint>(value));
+    words.push_back(0xff00u);
+    coverage.update(count, std::move(words));
 }
 
 Accel upload(const SoftwareSceneData &layout, const std::vector<SoftwareMeshData> &meshes) {
@@ -159,6 +209,91 @@ void roll(const Accel &scene, float3 eye, int frame, uintptr_t view = 0) {
 }
 
 #include "clip_flight.inl"
+
+void check_local_ownership() {
+    // Pad with rejected faces so this pose uses the noncompact walk.
+    // The 32-wide grid and fixed pose bounds give a one-unit cell.
+    constexpr uint count = 129;
+    std::vector<Triangle> faces(count, Triangle{0, 0, 0});
+    faces[0] = Triangle{0, 1, 2};
+    faces[1] = Triangle{3, 4, 5};
+    const HardwareBuffer indices(faces, test::storage);
+    HardwareExecutor gpu;
+    std::vector<HardwareExecutor::Command> jobs;
+    auto build = [&](std::array<float3, 6> vertices, const detail::DynamicGrid *previous = nullptr) {
+        const HardwareBuffer positions(vertices, test::storage);
+        detail::DynamicGridSource src{positions, indices, 6u, count, sizeof(float3), 0, sizeof(Triangle)};
+        detail::PoseGridUpdate update{true, {0.f, 0.f, 0.f}, {29.f, 29.f, 8.f}};
+        const std::array<uint32_t, (count + 31) / 32> changed{2u};
+        if (previous) {
+            update.previous = previous;
+            update.changed = changed;
+        }
+        jobs.clear();
+        auto grid = detail::update_pose_grids(jobs, std::span{&src, 1}, std::span{&update, 1}).front();
+        for (auto &job : jobs) gpu << std::move(job);
+        gpu.commit().wait();
+        return grid;
+    };
+    auto probe = [&](const detail::DynamicGrid &grid, const std::vector<Ray> &rays) {
+        const detail::DynamicInstance object{grid, 11u, make_float4x4(1.f)};
+        jobs.clear();
+        auto scene = detail::combine_dynamic(Accel{}, std::span{&object, 1}, jobs);
+        for (auto &job : jobs) gpu << std::move(job);
+        gpu.commit().wait();
+        return trace(scene, rays, false);
+    };
+
+    // Independent layers inside the ordinary 0.30-cell self guard must
+    // remain visible even when they have the same winding. Move only the
+    // upper sheet, then query both snapshots, including finite shadows.
+    const auto up = make_float3(0.f, 0.f, 2.f);
+    for (bool opposite : {true, false}) {
+        auto layers = [&](float gap, const detail::DynamicGrid *previous) {
+            auto a = make_float3(8.f, 2.f, 3.f + gap), b = make_float3(2.f, 8.f, 3.f + gap);
+            if (opposite) std::swap(a, b);
+            return build({make_float3(2.f, 2.f, 3.f), make_float3(8.f, 2.f, 3.f), make_float3(2.f, 8.f, 3.f),
+                          make_float3(2.f, 2.f, 3.f + gap), a, b}, previous);
+        };
+        const auto first = layers(.125f, nullptr);
+        const auto moved = layers(.25f, &first);
+        for (const auto *pose : {&moved, &first}) {
+            const float gap = pose == &first ? .125f : .25f;
+            auto from_below = make_ray(make_float3(4.f, 4.f, 3.f), up);
+            auto from_above = make_ray(make_float3(4.f, 4.f, 3.f + gap), -up);
+            from_below.org_min.w = from_above.org_min.w = .0001f;
+            auto short_ray = from_below;
+            short_ray.dir_max.w = .375f * gap;
+            const auto result = probe(*pose, {from_below, from_above, short_ray});
+            require(result.hits[0].prim_id == 1 && result.hits[1].prim_id == 0 &&
+                        std::abs(result.distances[0] - .5f * gap) < 1.e-5f &&
+                        std::abs(result.distances[1] - .5f * gap) < 1.e-5f && result.hits[2].is_miss(),
+                    "noncompact pose lost a close independent layer or a shadow endpoint");
+        }
+    }
+
+    // Two charts meet at x=4. The center tie selects the left chart,
+    // but a point on the right must not be clamped to its neighbor.
+    auto joint = [&](float z, const detail::DynamicGrid *previous) {
+        const auto bottom = make_float3(4.f, 2.f, 3.f), top = make_float3(4.f, 8.f, 3.f);
+        return build({bottom, top, make_float3(2.f, 2.f, 3.f),
+                      bottom, make_float3(6.f, 2.f, z), top}, previous);
+    };
+    const auto flat = joint(3.f, nullptr);
+    const auto folded = joint(2.f, &flat);
+    const auto seam = probe(flat, {make_ray(make_float3(3.9f, 4.f, 4.f), -up),
+                                   make_ray(make_float3(4.1f, 4.f, 4.f), -up)});
+    require(seam.hits[0].prim_id == 0 && seam.hits[1].prim_id == 1 &&
+                std::abs(seam.hits[1].bary.y - .05f) < 1.e-5f,
+            "noncompact chart clamping pinned a moving point to the wrong edge");
+    // The right sheet slopes down after the pose change. Its extended
+    // footprint passes just above the emitting point on the left sheet.
+    auto outgoing = make_ray(make_float3(3.975f, 4.f, 3.f), up);
+    outgoing.org_min.w = .0001f;
+    outgoing.dir_max.w = .025f;
+    require(probe(folded, {outgoing}).hits.front().is_miss(),
+            "a folded neighbor cast a spurious contact shadow");
+}
 
 void check_dynamic() {
     test::Scene fixture;
@@ -467,20 +602,87 @@ void check_dynamic() {
             require(all[axis] >= 3u && all[axis] <= 32u, "bad pose dimensions");
             bricks *= (all[axis] + 3u) / 4u;
         }
-        require(start + 64u * bricks <= all[7] && (partial[15] * 4u > bricks) == widespread,
+        const uint layers = start + 32u * 32u * 32u / 2u;
+        require(partial[12] == layers && all[12] == layers && start + 64u * bricks <= layers &&
+                layers + 16u * bricks <= all[7] && (partial[15] * 4u > bricks) == widespread,
                 "incorrect partial / full update selection");
         for (uint i = 0u; i < flags - 16u; ++i)
-            require(!partial[16u+i] || (i < bricks && partial[16u+i] == start + i * 64u),
+            require(!partial[16u+i] || (i < bricks && (partial[16u+i] & 0x7fffffffu) == start + i * 64u),
                     "pose directory points outside the fitted field");
         require(std::equal(partial.begin(), partial.begin() + 14, all.begin()) &&
                 std::equal(partial.begin() + 16, partial.begin() + flags, all.begin() + 16),
                 "dirty page layout differs from a full pose build");
         require(std::equal(partial.begin() + start, partial.begin() + start + bricks * 64u, all.begin() + start),
                 "dirty page samples differ from a full pose build");
+        require(std::equal(partial.begin() + layers, partial.begin() + layers + bricks * 16u, all.begin() + layers),
+                "dirty page secondary samples differ from a full pose build");
         require(std::equal(partial.begin() + all[7], partial.begin() + all[7] + 13u * 513u, all.begin() + all[7]),
                 "dirty page charts or ranges differ from a full pose build");
         require(original_pose == read_pose(still), "a pose update mutated a published snapshot");
     }
+
+    // The two sides of a moving shell share one pose, one voxel and two
+    // material ranges. Stepping past either rejected hit must reveal the
+    // other side even though the signed field is positive outside both.
+    const HardwareBuffer shell_indices(std::array{Triangle{0, 2, 1}, Triangle{3, 4, 5}}, test::storage);
+    auto build_shell = [&](float gap, const detail::DynamicGrid *previous) {
+        const HardwareBuffer positions(std::array{
+            make_float3(0.f), make_float3(.5f, 0.f, 0.f), make_float3(0.f, .5f, 0.f),
+            make_float3(0.f, 0.f, gap), make_float3(.5f, 0.f, gap), make_float3(0.f, .5f, gap)}, test::storage);
+        detail::DynamicGridSource src{positions, shell_indices, 6u, 2u, sizeof(float3), 0, sizeof(Triangle)};
+        detail::PoseGridUpdate update{true, {0.f, 0.f, 0.f}, {1.f, 1.f, .25f}};
+        const std::array<uint32_t, 1> changed_faces{2u};
+        if (previous) {
+            update.previous = previous;
+            update.changed = changed_faces;
+        }
+        jobs.clear();
+        auto grid = detail::update_pose_grids(jobs, std::span{&src, 1}, std::span{&update, 1}).front();
+        for (auto &job : jobs) gpu << std::move(job);
+        gpu.commit().wait();
+        return grid;
+    };
+    auto check_shell = [&](const detail::DynamicGrid &grid, float gap) {
+        const std::array sides{detail::FieldRange{1, 23}, detail::FieldRange{2, 31}};
+        const detail::DynamicInstance shell{grid, 23u, identity, sides};
+        jobs.clear();
+        auto scene = detail::combine_dynamic(Accel{}, std::span{&shell, 1}, jobs);
+        for (auto &job : jobs) gpu << std::move(job);
+        gpu.commit().wait();
+        std::vector<Ray> tests{make_ray(make_float3(.125f, .125f, 1.f), down),
+                               make_ray(make_float3(.125f, .125f, -1.f), -down)};
+        // Only the upper material range (31) has a cutout. The lower
+        // range (23) must win even though both map to local primitive zero.
+        detail::AlphaCoverage coverage;
+        const auto probe = coverage_probe(scene, coverage);
+        mask_faces(coverage, 31u, {0u});
+        auto clipped = tests.front();
+        clipped.dir_max.w = .5f - .25f * gap;
+        const auto masked = probe({tests.front(), tests.back(), clipped});
+        for (uint i = 0; i < 2u; ++i)
+            require(masked.hits[i].inst_id == 23u && masked.hits[i].prim_id == 0u &&
+                        std::abs(masked.distances[i] - .5f) < 1.e-5f,
+                    "local cutout lost the unmasked material range");
+        require(masked.hits[2].is_miss(), "local cutout crossed the visibility endpoint");
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            const auto result = trace(scene, tests, false);
+            for (uint i = 0u; i < tests.size(); ++i) {
+                const bool upper = i == pass;
+                const float expected = .5f + (upper ? (i ? .5f : -.5f) * gap : 0.f);
+                require(result.hits[i].inst_id == (upper ? 31u : 23u) && result.hits[i].prim_id == 0u &&
+                        std::abs(result.distances[i] - expected) < 1.e-5f,
+                        "local shell lost a layer, distance or submesh on alpha retry");
+                tests[i].org_min.w = std::nextafter(result.distances[i], ray_t_max);
+            }
+        }
+        for (const auto &hit : trace(scene, tests, false).hits)
+            require(hit.is_miss(), "local shell duplicated a rejected layer");
+    };
+    const auto thin = build_shell(.003125f, nullptr);
+    const auto shifted = build_shell(.009375f, &thin);
+    check_shell(shifted, .009375f);
+    check_shell(thin, .003125f);
+    check_local_ownership();
 }
 
 void check_surface() {
@@ -603,6 +805,94 @@ void check_surface() {
         }
         // Sparse pages can limit the number of cells with extra layers.
         require(covered[0] && covered[1], "lost both-sided access to the interior of a thin stack");
+
+        // Four overlapping strips fill the candidate list at x=1.5 cells.
+        // A fifth, narrow strip covers only the right half of that cell.
+        // Its chart must reach the child from the neighboring sample, but
+        // must not fill the gap or survive detachment in a cached child.
+        auto strip = [&](float center, float width) {
+            auto transform = identity;
+            transform[0].x = width * voxel / 6.f;
+            transform[1].y = 4.f * voxel / 6.f;
+            transform[3].x = center * voxel;
+            transform[3].y = -6.f * voxel;
+            return transform;
+        };
+        auto anchor = identity;
+        anchor[3].z = -2.f; // Keep the same world-space grid and cell width.
+        const auto left = strip(1.25f, .75f), right = strip(2.25f, .875f);
+        const auto rods = upload(test::software_scene(meshes[0],
+            std::array{anchor, left, left, left, left, right}), meshes);
+        roll(rods, make_float3(0.f), -1);
+        auto cast_strip = [&](float x) {
+            return make_ray(voxel * make_float3(x, -6.5f, 1.f), make_float3(0.f, 0.f, -1.f), 1.25f * voxel);
+        };
+        const std::vector<Ray> samples{cast_strip(1.9375f), cast_strip(1.71875f)};
+        changes.clear();
+        const auto removed = detail::detach_static_instances(rods, std::array{5u}, changes);
+        for (auto &change : changes) gpu << std::move(change);
+        gpu.commit().wait();
+        const auto narrow = trace(rods, samples, false);
+        require(narrow.hits[0].inst_id == 5u && narrow.hits[1].is_miss(),
+                "a subcell lost the thin strip or widened it into the gap");
+        require(trace(removed, samples, false).hits[0].is_miss(),
+                "a detached strip still occludes a subcell");
+
+        // Opposite sides of one thin shell, split along a shared diagonal.
+        // Both interfaces are inside the ordinary 1/8-cell self-hit guard.
+        const auto half = make_float3(0.f, 0.f, voxel / 32.f);
+        std::vector<float3> corners;
+        for (auto z : {half, -half})
+            for (auto point : {minimum, minimum + dx, minimum + dy, minimum + dx + dy})
+                corners.push_back(point + z);
+        const std::vector<Triangle> walls{{0u, 1u, 2u}, {3u, 2u, 1u}, {4u, 6u, 5u}, {7u, 5u, 6u}};
+        meshes[0] = build_software_mesh(corners, walls);
+        const auto shell = upload(test::software_scene(meshes[0], std::array{identity}), meshes);
+        roll(shell, make_float3(0.f), -1);
+        std::vector<Ray> near_rays, spawned;
+        for (float u : {-1.f, -.008f * voxel, .008f * voxel, 1.f}) {
+            for (float side : {1.f, -1.f}) {
+                const auto p = make_float3(u, 0.f, 0.f);
+                const auto dir = make_float3(.125f, -.125f, -2.f * side);
+                near_rays.push_back(make_ray(p + half * (2.f * side), dir, voxel / 16.f));
+                spawned.push_back(make_ray(p + half * side, dir, voxel / 16.f));
+            }
+        }
+        // Mask the upper two charts. From above a short ray sees only
+        // the hole, while a longer one must retain the lower wall's chart.
+        detail::AlphaCoverage coverage;
+        const auto probe = coverage_probe(shell, coverage);
+        mask_faces(coverage, 0u, {0u, 0u, 1u, 1u});
+        const auto masked = probe(near_rays);
+        auto clipped = near_rays;
+        for (auto &ray : clipped) ray.dir_max.w = voxel / 32.f;
+        const auto short_hits = probe(clipped);
+        for (uint i = 0; i < near_rays.size(); ++i) {
+            const bool from_above = (i & 1u) == 0u;
+            const float expected = (from_above ? 3.f : 1.f) * voxel / 64.f;
+            require(masked.hits[i].inst_id == 0u && masked.hits[i].prim_id == (i < 4u ? 2u : 3u) &&
+                        std::abs(masked.distances[i] - expected) < .001f * voxel &&
+                        short_hits.hits[i].is_miss() == from_above,
+                    "masked shell lost the lower chart or escaped the visibility endpoint");
+        }
+        for (uint pass = 0; pass < 2u; ++pass) {
+            const auto result = trace(shell, near_rays, false);
+            for (uint i = 0; i < near_rays.size(); ++i) {
+                const uint wall = (i & 1u) ^ pass;
+                const uint chart = i < 4u ? 0u : 1u;
+                require(result.hits[i].inst_id == 0u && result.hits[i].prim_id == 2u * wall + chart &&
+                            result.occluded[i] && std::abs(result.distances[i] - (1.f + 2.f * pass) * voxel / 64.f) < .001f * voxel,
+                        "thin shell lost entry, exit or seam ownership");
+                near_rays[i].org_min.w = std::nextafter(result.distances[i], ray_t_max);
+            }
+        }
+        for (const auto &hit : trace(shell, near_rays, false).hits)
+            require(hit.is_miss(), "thin shell repeated a rejected interface");
+        const auto exits = trace(shell, spawned, false);
+        for (uint i = 0; i < spawned.size(); ++i)
+            require(exits.hits[i].inst_id == 0u && exits.hits[i].prim_id / 2u == 1u - (i & 1u) &&
+                        std::abs(exits.distances[i] - voxel / 32.f) < .001f * voxel,
+                    "a spawned ray should suppress its source wall but keep the exit");
     }
 
     // An overloaded bin is split between workgroups. The last
@@ -664,6 +954,66 @@ void check_surface() {
     }
     for (const auto &hit : trace(slanted, rays, false).hits)
         require(hit.is_miss(), "duplicate crossing of the last tilted sheet");
+}
+
+void check_coverage(TraceMode mode) {
+    // A cutout in front of an opaque sheet. Both use the same material and
+    // chart directory. Vary the ray extent so visibility cannot pass by
+    // accepting the first geometric surface behind the hole.
+    test::Scene fixture;
+    for (size_t i = 0; i < 3; ++i)
+        fixture.vertices[i + 3] = fixture.vertices[i] + make_float3(0.f, 0.f, 1.f);
+    const HardwareBuffer vertices(fixture.vertices, test::storage), faces(fixture.triangles, test::storage);
+    HardwareExecutor gpu;
+    Accel scene;
+    if (mode == TraceMode::Auto) {
+        std::vector<SoftwareMeshData> meshes{build_software_mesh(fixture.vertices, fixture.triangles)};
+        const std::array identity{make_float4x4(1.f)};
+        scene = upload(test::software_scene(meshes.front(), identity), meshes);
+    } else {
+        test::NativeAS blas, tlas;
+        gpu << blas.build(vertices, faces, test::triangle_range(6, 2));
+        const std::vector<test::NativeTrace::Instance> instances{{blas, ktm::fmat4x4::from_eye(), 0u}};
+        gpu << tlas.build(instances, true);
+        gpu.commit().wait();
+        scene = Accel{tlas};
+    }
+
+    detail::AlphaCoverage coverage;
+    const auto probe = coverage_probe(scene, coverage, mode);
+    const auto direction = make_float3(0.f, 0.f, -2.f);
+    const auto left = make_float3(.25f, .125f, 2.f), right = make_float3(.875f, .125f, 2.f);
+    const std::vector<Ray> rays{make_ray(left, direction), make_ray(left, direction, .75f),
+                                make_ray(right, direction, .75f)};
+    auto run = [&](bool masked) {
+        const auto result = probe(rays);
+        require(result.hits[0].prim_id == (masked ? 0u : 1u) &&
+                std::abs(result.distances[0] - (masked ? 1.f : .5f)) < .01f &&
+                result.hits[1].is_miss() == masked && result.hits[2].prim_id == 1u,
+                "coverage retry lost a layer or escaped TMax");
+    };
+    auto bits = [](float v) { return std::bit_cast<uint32_t>(v); };
+    // Alpha 0/255 across U. Rear UVs all sample the solid half.
+    for (uint flags : {0u, 1u, 2u, 4u, 6u}) {
+        coverage.update(1, {1, 9, 2, 15, 27, 2, 1, bits(.5f), flags, 0,1,2,3,4,5,
+                            bits(.75f),bits(.5f),bits(.75f),bits(.5f),bits(.75f),bits(.5f),
+                            0,bits(.5f),bits(1.f),bits(.5f),0,bits(.5f),0xff00u});
+        run(true);
+    }
+    // A 1x1 white mask with black wrapping is opaque at both corners.
+    // Even a fraction of a texel outside, no bilinear tap may bleed back in.
+    const std::vector<Ray> short_ray{make_ray(make_float3(.3125f, .25f, 2.f), direction, .75f)};
+    for (uint flags : {6u, 7u}) {
+        for (float u : {0.f, 1.f, -.125f, 1.125f}) {
+            const bool inside = u == 0.f || u == 1.f;
+            const float cutoff = inside ? 128.f / 255.f : .25f;
+            coverage.update(1, {1, 9, 2, 15, 17, 1, 1, bits(cutoff), flags, 0,0,0,0,0,0,
+                                bits(u), bits(inside ? u : .5f), 255u});
+            require(probe(short_ray).hits.front().is_miss() == !inside, "wrong black mask border");
+        }
+    }
+    coverage.update(1, {});
+    run(false);
 }
 
 void check_transforms() {
@@ -918,9 +1268,10 @@ int main(int argc, char **argv) try {
     }
     const auto caps = trace_capabilities(ComputePipeline<>::capabilities());
     const std::string_view option = argc > 1 ? argv[1] : "";
-    const auto mode = option == "--query" ? TraceMode::RayQuery :
-                      option == "--pipeline" ? TraceMode::RayTracingPipeline : TraceMode::Auto;
-    if (mode != TraceMode::Auto) {
+    const auto mode = option == "--query" || option == "--alpha-query" ? TraceMode::RayQuery :
+                      option == "--pipeline" || option == "--alpha-pipeline" ? TraceMode::RayTracingPipeline : TraceMode::Auto;
+    const bool alpha = option == "--check-alpha" || option == "--alpha-query" || option == "--alpha-pipeline";
+    if (mode != TraceMode::Auto && !alpha) {
         if (argc < 5) throw std::invalid_argument("expected a scene and ray files");
         ++argv;
         --argc;
@@ -931,7 +1282,8 @@ int main(int argc, char **argv) try {
     std::cout << "TRACE mode=" << (mode == TraceMode::Auto ? "software" : option.substr(2))
               << " query=" << caps.ray_query << " pipeline=" << caps.ray_tracing_pipeline
               << " software=" << caps.software << std::endl;
-    if (option == "--check-grid") check_dynamic();
+    if (alpha) check_coverage(mode);
+    else if (option == "--check-grid") check_dynamic();
     else if (option == "--check-surface") check_surface();
     else if (option == "--grids" && argc >= 6) {
         const int count = std::stoi(argv[2]);

@@ -14,10 +14,10 @@ namespace {
 constexpr auto storage = HardwareBuffer::Usage::StorageBuffer;
 // A narrow-band voxel holds a surface token, signed distance and encoded
 // gradient. The seed used by propagation is recovered from the same record.
-// Per resident 4^3 brick. Each extra record holds up to two more Hermite
-// samples. Keeping this small tail in the page preserves relocation and
-// copy-on-write semantics when the camera moves or a mesh is detached.
-constexpr uint32_t supplemental_records = 16;
+// Up to 18 ambiguous cells per 4^3 brick, each with eight half-width
+// children. Store them in the parent allocation for page relocation and
+// copy-on-write. The seed kernel receives this capacity in ClipPush.
+constexpr uint32_t supplemental_records = 18u * 8u;
 constexpr uint32_t page_stride = (64 + supplemental_records) * 4 * sizeof(uint32_t);
 constexpr uint32_t level_count = 3, backdrop_field = 1, sparse_field = 2;
 // Four float4s per affine distance record, baked by slang_clip_update.

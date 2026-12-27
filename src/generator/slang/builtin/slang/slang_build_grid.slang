@@ -1,6 +1,6 @@
 // One immutable local distance field per changed pose. The 16-word header
-// precedes a directory of sparse 4^3 pages, signed distance/owner samples, three float4
-// surface rows per primitive and one bounded queue of large primitive IDs.
+// precedes a directory of 4^3 pages, primary and sparse secondary samples,
+// three float4 surface rows per primitive and a bounded queue of wide faces.
 struct BuildGrid {
     uint64_t vertices, indices, grid;
     uint vertexCount, count, vertexStride, indexStride;
@@ -75,6 +75,7 @@ struct Field {
     float invCell;
     uint3 dims;
     uint offset;
+    uint layers;
 };
 
 uint3 fitField(float3 extent, float longest, uint side, out float cell) {
@@ -96,6 +97,11 @@ uint pageOffset(BuildGrid job) {
     return job.passIndex == 0u ? flags : flags + ((flags - 16u + 127u) / 128u) * 4u;
 }
 
+// The surface table follows a fixed 64:16 split of the sample allocation.
+uint layerOffset(BuildGrid job, uint offset) {
+    return offset + ((job.triangles - offset) / 5u) * 4u;
+}
+
 Field makeField(BuildGrid job, uint* words, uint id) {
     Field field;
     float3 low = job.lower, high = job.upper;
@@ -110,7 +116,8 @@ Field makeField(BuildGrid job, uint* words, uint id) {
     float3 extent = high - low;
     float longest = max(extent.x, max(extent.y, extent.z));
     field.offset = pageOffset(job);
-    uint capacity = job.triangles - field.offset;
+    field.layers = layerOffset(job, field.offset);
+    uint capacity = field.layers - field.offset;
     float cell;
     field.dims = fitField(extent, longest, job.side, cell);
     // Long, thin meshes usually fit at full resolution. The allocation
@@ -161,6 +168,7 @@ Field poseField(BuildGrid job, uint* words) {
         field.invCell = asfloat(words[11]);
     }
     field.offset = pageOffset(job);
+    field.layers = layerOffset(job, field.offset);
     return field;
 }
 
@@ -245,6 +253,11 @@ void transferPose(BuildGrid job, uint id, uint* words) {
         if ((i & 15u) == 0u) words[16u + brick] = page;
         uint base = field.offset + i * 4u;
         storeAligned<16>((uint4*)(words + base), page == 0u ? uint4(0u) : loadAligned<16>((uint4*)(prior + base)));
+        if ((i & 3u) == 0u) {
+            uint extra = field.layers + i;
+            storeAligned<16>((uint4*)(words + extra), (page & 0x80000000u) == 0u ?
+                             uint4(0u) : loadAligned<16>((uint4*)(prior + extra)));
+        }
     }
     if (!partial) return;
     // The last vector may include unused queue words. The queue starts
@@ -327,7 +340,24 @@ void splat(uint* words, Field field, Seed s, uint id, uint3 cell) {
     InterlockedExchange(publishedPages[brick & 127u], page, prior);
     if (prior != page) InterlockedOr(words[16u + brick], page);
     uint slot = (cell.x & 3u) + 4u*(cell.y & 3u) + 16u*(cell.z & 3u);
-    InterlockedMax(words[page + slot], record);
+    uint old;
+    InterlockedMax(words[page + slot], record, old);
+    // The atomic loser is either this sample or the displaced winner.
+    // Each distinct non-winner enters the same reduction regardless of
+    // splat order. A retained page may see its original winner again.
+    if (old == 0u || old == record) return;
+    uint other = min(old, record);
+    uint rank = other >> 25u;
+    if (rank < 79u) return; // second layer only within 0.75 cells
+    // Fold the 4^3 brick onto 16 lanes. Every axis-aligned slice is
+    // injective. The z tag disambiguates the four possible source cells.
+    // Preserve the original 1/64-cell magnitude and 24-bit owner. Its
+    // sign comes from the stored gradient at the chosen cell center.
+    uint2 key = (cell.xy ^ cell.zz) & 3u;
+    uint address = field.layers + brick * 16u + key.x + 4u * key.y;
+    uint second = ((rank - 64u) << 26u) | (((other >> 1u) & 0xffffffu) << 2u) | (cell.z & 3u);
+    InterlockedMax(words[address], second, old);
+    if (old == 0u) InterlockedOr(words[16u + brick], 0x80000000u);
 }
 
 // A single thread usually touches only a handful of samples. Large faces
@@ -536,9 +566,12 @@ void main(uint3 index : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
     } else if (pc.passIndex == 2u) {
         // Every non-empty job runs this pass, even with an empty wide queue.
         // The snapshot's upper bound (words 11..13) has been consumed by
-        // makeField. Keep the pose lattice in 8..11, and publish the fixed
-        // page base in scratch word 13 for independent voxel reads.
-        if (id == 0u) words[13] = pageOffset(job);
+        // makeField. Keep the pose lattice in 8..11, and publish both
+        // sample bases for independent voxel reads.
+        if (id == 0u) {
+            words[13] = pageOffset(job);
+            words[12] = layerOffset(job, words[13]);
+        }
         seedLarge(job, lane, id / 128u, words, queue);
     }
 }

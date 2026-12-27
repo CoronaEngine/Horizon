@@ -128,7 +128,9 @@ std::vector<DynamicGrid> update_pose_grids(std::vector<HardwareExecutor::Command
         // At most a kilobyte of page flags in a posed grid. Generic
         // vertex writers retain the old layout and need no metadata.
         const uint32_t flags = pose.bounded ? ((volume / 64 + 127u) / 128u) * 4u : 0u;
-        const uint32_t triangles = (16 + volume / 64 + flags + capacity + 3) & ~3u;
+        // Every 4^3 page has 64 primary samples and a 16-word sparse
+        // second layer. Keep the primary volume budget and lattice intact.
+        const uint32_t triangles = (16 + volume / 64 + flags + capacity + capacity / 4u + 3) & ~3u;
         // Surface gradients (12 words) double as the build snapshot. An
         // extra word per face bounds the queue for parallel wide splats.
         // A posed grid also retains the narrow-band page range per face.

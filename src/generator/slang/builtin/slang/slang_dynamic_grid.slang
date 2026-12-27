@@ -22,13 +22,104 @@ uint oc_local_sample(uint* pages, uint brick, uint3 cell) {
 // Measure the residual at an already sampled root. A change of nearest
 // sheet can flip the sign in free space. Reject such discontinuities.
 bool oc_local_surface(float4* surfaces, uint face, float4 point, float radius, out float2 bary) {
+    // The normal row is already hot from the field walk. Reject a jump
+    // across a discontinuity before fetching either texture gradient.
+    float height = dot(loadAligned<16>(surfaces + 3u*face), point);
+    bary = 0.f;
+    if (abs(height) > radius) return false;
     float4 u = loadAligned<16>(surfaces + 3u*face+1u), v = loadAligned<16>(surfaces + 3u*face+2u);
     bary = float2(dot(u,point), dot(v,point));
     float3 error = max(0.f, -float3(bary, 1.f-bary.x-bary.y));
     float3 w = u.xyz + v.xyz;
     float3 scale2 = float3(dot(u.xyz,u.xyz), dot(v.xyz,v.xyz), dot(w,w));
-    float height = dot(loadAligned<16>(surfaces + 3u*face), point);
     return all(error*error <= scale2*(radius*radius-height*height));
+}
+
+bool oc_local_interior(float2 uv) {
+    return min(uv.x, uv.y) >= 0.f && uv.x + uv.y <= 1.f;
+}
+
+// Resolve a pair of overlapping Hermite samples independently. Opposite
+// sides of a thin shell can have the same sign at both marching endpoints.
+// Return 0 to keep the ordinary walk, 1 for a rejected crossing, 2 for a hit.
+uint oc_local_layers(float4* surfaces, uint token, uint id, float4 gradient, float d, float atCenter,
+                     float3 center, float3 start, float3 step, float s, float entry, float dt,
+                     float tmin, float tmax, bool compact, out uint face, out float t, out float2 bary) {
+    face = 0u;
+    t = 0.f;
+    bary = 0.f;
+    uint other = 0xffffffu - ((token >> 2u) & 0xffffffu);
+    float4 next = loadAligned<16>(surfaces + 3u * other);
+    float height = dot(next, float4(center, 1.f));
+    float alignment = dot(next.xyz, gradient.xyz);
+    // Adjacent coplanar charts should retain the normal seam recovery.
+    if (abs(alignment) > .99999f && abs(atCenter - (alignment < 0.f ? -height : height)) < .0001f)
+        return 0u;
+    float magnitude = float(63u - (token >> 26u)) * .015625f;
+    float second = height < 0.f ? -magnitude : magnitude;
+    if (compact || abs(height - second) < .008f) second = height;
+    // Anchor to the same cell on retries. Interpolate the signed samples
+    // over their support before validating either surface's footprint.
+    float3 delta = start - center;
+    float2 values = float2(d, second) + float2(dot(gradient.xyz, delta), dot(next.xyz, delta));
+    float2 change = float2(dot(gradient.xyz, step), dot(next.xyz, step));
+    float2 roots = -values / change;
+    bool2 supported = abs(roots - s) <= .5f;
+    if (!any(supported)) return 0u;
+    float2 times = entry + dt * roots;
+    bool2 eligible = supported & (times >= tmin) & (times <= tmax);
+    if (!compact) {
+        // Two samples often describe a fold on one skinned surface.
+        // If their charts meet inside this cell, the difference of the
+        // center heights cannot exceed the support of the difference
+        // of their unit gradients over a half-cell box. Use the ordinary
+        // self guard there. Opposing sides and separated sheets retain
+        // the short guard, even for very thin or nearly parallel layers.
+        float3 deltaN = abs(gradient.xyz - next.xyz);
+        bool sameSide = alignment > 0.f && (change.x < 0.f) == (change.y < 0.f);
+        bool overlap = abs(atCenter-height) <= .5f*(deltaN.x+deltaN.y+deltaN.z) + .0001f;
+        eligible &= abs(times) >= (sameSide && overlap ? .3f : .01f) * dt;
+    }
+    uint2 ids = uint2(id, other);
+    uint first = roots.y < roots.x ? 1u : 0u;
+    [loop] for (uint i = 0u; i < 2u; ++i) {
+        uint k = first ^ i;
+        if (!eligible[k]) continue;
+        float4 point = float4(start + step * roots[k], 1.f);
+        if (oc_local_surface(surfaces, ids[k], point, compact ? .0001f : .035f, bary)) {
+            face = ids[k];
+            t = times[k];
+            return 2u;
+        }
+    }
+    return any(eligible) ? 0u : 1u;
+}
+
+void oc_local_accept(uint64_t handle, OCGridInstance object, bool shadow, uint face, float t, float2 bary,
+                     inout TriangleHit hit, inout float closest) {
+    uint instance = object.instance;
+    uint primitive = face;
+    if (shadow) {
+        hit.inst_id = instance;
+        return;
+    }
+    if (object.ranges != 0u) {
+        uint* ranges = (uint*)(handle + object.ranges);
+        uint begin = 0u, i = 0u;
+        [loop] while (face >= ranges[i]) {
+            begin = ranges[i];
+            i += 2u;
+        }
+        primitive -= begin;
+        instance = ranges[i+1u];
+    }
+    if (t == closest && (instance > hit.inst_id ||
+        (instance == hit.inst_id && primitive >= hit.prim_id))) return;
+    bary = max(0.f, bary);
+    hit.bary = bary / max(1.f, bary.x+bary.y);
+    hit.inst_id = instance;
+    hit.prim_id = primitive;
+    closest = t;
 }
 
 // Sample the narrow-band Hermite field on a fixed half-cell lattice.
@@ -85,6 +176,7 @@ void oc_local_march(uint64_t handle, OCGridInstance object, Ray ray, bool shadow
     // including unpublished bricks. Its physical slots never move. Read
     // the next voxel independently of the empty-space skip directory.
     uint* pages = words + words[13];
+    uint* layers = words + words[12];
     // Small rigid objects and emitters use a much tighter footprint.
     // Otherwise a clamped UV on the fringe creates fictitious motion.
     float tolerance = compact ? .0001f : .36f;
@@ -98,7 +190,8 @@ void oc_local_march(uint64_t handle, OCGridInstance object, Ray ray, bool shadow
         uint3 brick = cell >> 2u;
         uint index = brick.x + bricks.x * (brick.y + bricks.y * brick.z);
         uint sample = oc_local_sample(pages, index, cell);
-        if (words[16u + index] == 0u) {
+        uint page = words[16u + index];
+        if (page == 0u) {
             float3 edge = 4.f * (float3(brick) + select(step > 0.f, float3(1.f), float3(0.f)));
             float3 cut = select(parallel, float3(3.402823466e38f), (edge - start)*invStep);
             s = max(s + .5f, phase + .5f * floor(2.f * (min(cut.x, min(cut.y, cut.z)) - phase)));
@@ -115,6 +208,28 @@ void oc_local_march(uint64_t handle, OCGridInstance object, Ray ray, bool shadow
             // lies beyond an edge. Larger fields keep the edge distance.
             float atCenter = dot(gradient, float4(center, 1.f));
             if (compact || abs(atCenter-d) < .008f) d = atCenter;
+            [branch] if ((page & 0x80000000u) != 0u && (sample >> 25u) >= 79u) {
+                uint2 key = (cell.xy ^ cell.zz) & 3u;
+                uint token = layers[index * 16u + key.x + 4u * key.y];
+                [branch] if (token != 0u && (token & 3u) == (cell.z & 3u)) {
+                    uint owner;
+                    float distance;
+                    float2 uv;
+                    uint result = oc_local_layers(surfaces, token, id, gradient, d, atCenter, center,
+                                                  start, step, s, entry, dt, ray.org_min.w, closest,
+                                                  compact, owner, distance, uv);
+                    if (result == 2u) {
+                        oc_local_accept(handle, object, shadow, owner, distance, uv, hit, closest);
+                        return;
+                    }
+                    if (result == 1u) {
+                        // Do not interpolate across rejected sides of a shell.
+                        previous = 0u;
+                        s += .5f;
+                        continue;
+                    }
+                }
+            }
             d += dot(gradient.xyz, p-center);
             // A narrow band may begin just beyond the first zero. Recover
             // the empty endpoint of this pair from the adjacent signed
@@ -139,7 +254,12 @@ void oc_local_march(uint64_t handle, OCGridInstance object, Ray ray, bool shadow
                     float4 point = float4(start + step * (s - .5f + .5f*f), 1.f);
                     float2 bary;
                     bool valid = oc_local_surface(surfaces, face, point, tolerance, bary);
-                    if (!valid) {
+                    // A loose footprint can be the only evidence of a
+                    // crossing, but clamping it to the wrong edge pins
+                    // motion to the wrong vertices. Prefer an interior
+                    // chart at this same t. For an accepted opaque shadow
+                    // the choice of chart cannot change visibility.
+                    if (!valid || (!compact && !shadow && !oc_local_interior(bary))) {
                         // On shared edges a cell-center tie may have chosen
                         // the other chart. Keep t fixed, including for shadow
                         // and alpha queries. Only recover the surface owner.
@@ -152,8 +272,12 @@ void oc_local_march(uint64_t handle, OCGridInstance object, Ray ray, bool shadow
                             uint candidate = 0xffffffu - ((token >> 1u)&0xffffffu);
                             if (token == 0u || candidate == face) continue;
                             if (!compact && ((dot(loadAligned<16>(surfaces + 3u*candidate).xyz, D) < 0.f) != (d < 0.f))) continue;
-                            if (oc_local_surface(surfaces, candidate, point, compact ? tolerance : .2f, bary)) {
+                            float2 uv;
+                            float radius = compact ? tolerance : (valid ? .035f : .2f);
+                            if (oc_local_surface(surfaces, candidate, point, radius, uv)
+                                && (!valid || oc_local_interior(uv))) {
                                 face = candidate;
+                                bary = uv;
                                 valid = true;
                                 break;
                             }
@@ -165,29 +289,7 @@ void oc_local_march(uint64_t handle, OCGridInstance object, Ray ray, bool shadow
                         s += .5f;
                         continue;
                     }
-                    uint instance = object.instance;
-                    uint primitive = face;
-                    if (shadow) {
-                        hit.inst_id = instance;
-                        return;
-                    }
-                    if (object.ranges != 0u) {
-                        uint* ranges = (uint*)(handle + object.ranges);
-                        uint begin = 0u, i = 0u;
-                        [loop] while (face >= ranges[i]) {
-                            begin = ranges[i];
-                            i += 2u;
-                        }
-                        primitive -= begin;
-                        instance = ranges[i+1u];
-                    }
-                    if (t == closest && (instance > hit.inst_id ||
-                        (instance == hit.inst_id && primitive >= hit.prim_id))) return;
-                    bary = max(0.f, bary);
-                    hit.bary = bary / max(1.f, bary.x+bary.y);
-                    hit.inst_id = instance;
-                    hit.prim_id = primitive;
-                    closest = t;
+                    oc_local_accept(handle, object, shadow, face, t, bary, hit, closest);
                     return;
                 }
             }
@@ -278,18 +380,4 @@ TriangleHit oc_grid_trace(uint64_t handle, Ray ray, out float distance, bool sha
         if (hit.inst_id != 0xffffffffu) distance = closest;
     }
     return hit;
-}
-
-TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float distance) {
-    return oc_grid_trace(handle, ray, distance, false);
-}
-
-TriangleHit oc_trace_closest(uint64_t handle, Ray ray) {
-    float distance;
-    return oc_trace_closest_with_distance(handle, ray, distance);
-}
-
-bool oc_trace_occlusion(uint64_t handle, Ray ray) {
-    float distance;
-    return oc_grid_trace(handle, ray, distance, true).inst_id != 0xffffffffu;
 }

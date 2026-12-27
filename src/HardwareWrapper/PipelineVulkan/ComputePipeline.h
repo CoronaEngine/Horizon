@@ -21,10 +21,14 @@ struct ComputePipelineVulkan
 private:
     friend class ::HardwareExecutor::Command;
     std::once_flag initialization;
+    std::once_flag coverageInitialization;
     void createComputePipeline();
+    VkPipeline createVariant(bool coverage) const;
+    VkPipeline selectPipeline(bool coverage);
 
     VkPipelineLayout pipelineLayout{VK_NULL_HANDLE};
     VkPipeline pipeline{VK_NULL_HANDLE};
+    VkPipeline coveragePipeline{VK_NULL_HANDLE};
 
     ComputePipeline<>::RuntimeShader shader;
     VkDescriptorSetLayout uboDescriptorSetLayout{VK_NULL_HANDLE};
@@ -47,6 +51,7 @@ struct HardwareExecutor::Command::Impl::Dispatch final : HardwareExecutor::Comma
     void commitCommand(HardwareExecutorVulkan& executor) override;
 
     std::shared_ptr<ComputePipelineVulkan> backend;
+    bool coverage{};
     ktm::uvec3 groupCount;
     std::vector<uint8_t> pushConstant;
     std::vector<uint8_t> uniformBytes;

@@ -1,4 +1,5 @@
 #include "ComputePipeline.h"
+#include <algorithm>
 
 #include "HardwareWrapper/HardwareUtilsVulkan.h"
 #include "HardwareWrapper/HardwareVulkan/ResourceManager.h"
@@ -155,6 +156,7 @@ ComputePipelineVulkan::~ComputePipelineVulkan()
 
     if (device != VK_NULL_HANDLE)
     {
+        if (coveragePipeline) vkDestroyPipeline(device, coveragePipeline, nullptr);
         if (pipeline != VK_NULL_HANDLE)
         {
             vkDestroyPipeline(device, pipeline, nullptr);
@@ -190,12 +192,6 @@ void ComputePipelineVulkan::createComputePipeline()
     }
 
     const VkDevice device = mainDevice->deviceManager.getLogicalDevice();
-
-    // 配置计算着色器阶段
-    VkPipelineShaderStageCreateInfo shaderStageInfo{};
-    shaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    shaderStageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    shaderStageInfo.pName = shader.entryPoint.c_str();
 
     // 配置推送常量
     VkPushConstantRange pushConstantRange{};
@@ -234,15 +230,43 @@ void ComputePipelineVulkan::createComputePipeline()
         coronaHardwareCheck(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout));
 
     // 创建计算管线
+    pipeline = createVariant(false);
+}
+
+VkPipeline ComputePipelineVulkan::selectPipeline(bool coverage)
+{
+    prepare();
+    if (!coverage) return pipeline;
+    std::call_once(coverageInitialization, [this] { coveragePipeline = createVariant(true); });
+    return coveragePipeline;
+}
+
+VkPipeline ComputePipelineVulkan::createVariant(bool coverage) const
+{
+    const auto mainDevice = getHardwareContext().getMainDevice();
+    const auto device = mainDevice->deviceManager.getLogicalDevice();
+    // AlphaCoverage uses a tagged argument-table pointer. Specialize the
+    // same module lazily, so ordinary scenes keep the small shadow path and
+    // no per-ray retry loop. The layout and encoded commands stay identical.
+    const uint32_t enabled = 1u;
+    const VkSpecializationMapEntry entry{0x4f43u, 0, sizeof(enabled)};
+    const VkSpecializationInfo options{1, &entry, sizeof(enabled), &enabled};
+    VkPipelineShaderStageCreateInfo shaderStageInfo{};
+    shaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    shaderStageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    shaderStageInfo.pName = shader.entryPoint.c_str();
+    shaderStageInfo.pSpecializationInfo = coverage ? &options : nullptr;
     VkComputePipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     pipelineInfo.stage = shaderStageInfo;
     pipelineInfo.layout = pipelineLayout;
 
     pipelineInfo.stage.module = mainDevice->resourceManager.createShaderModule(shader.spirv);
-    const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline);
+    VkPipeline variant = VK_NULL_HANDLE;
+    const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &variant);
     vkDestroyShaderModule(device, pipelineInfo.stage.module, nullptr);
     coronaHardwareCheck(result);
+    return variant;
 }
 
 HardwareExecutor::Command::Impl::Dispatch::Dispatch(
@@ -254,6 +278,8 @@ HardwareExecutor::Command::Impl::Dispatch::Dispatch(
 {
     if (push.size() != backend->shader.pushBytes || uniforms.size() != backend->shader.uniformBytes)
         throw std::invalid_argument("Compute parameter size differs from the runtime shader layout");
+    coverage = std::any_of(pointers.begin(), pointers.end(),
+                            [](const auto &p) { return (p.argumentOffset & 15u) == 1u; });
     pushConstant = copyParameterBytes(reinterpret_cast<const uint8_t*>(push.data()), push.size());
     uniformBytes = copyParameterBytes(reinterpret_cast<const uint8_t*>(uniforms.data()), uniforms.size());
     bindings->captureRuntime(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, pushConstant, uniformBytes,
@@ -267,9 +293,9 @@ void HardwareExecutor::Command::Impl::Dispatch::resolveResourceUses(ResourceAcce
 
 void HardwareExecutor::Command::Impl::Dispatch::commitCommand(HardwareExecutorVulkan& executor)
 {
-    backend->prepare();
+    const auto pipeline = backend->selectPipeline(coverage);
     const auto commandBuffer = executor.currentRecordQueue->commandBuffer;
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipeline);
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     if (!uniform) uniform = backend->uniformPool.acquire(uniformBytes, backend->uboDescriptorSetLayout);
     bindShaderTables(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipelineLayout,
                      uniform ? uniform->set : VK_NULL_HANDLE);

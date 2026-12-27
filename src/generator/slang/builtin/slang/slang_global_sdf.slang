@@ -64,12 +64,18 @@ TriangleHit oc_clip_surface(OCClipLevel level, float4* charts, inout uint id, fl
         float d2 = penalty + h*h;
         float limit = level.grid.w * level.grid.w;
         if (d2 > .36f * limit) return oc_trace_miss();
-        if (d2 > .000144f * limit && seam < 3u && link > 1u) {
+        // Resolve the proper chart before snapping the UV. The first
+        // redirect uses a tighter margin to preserve cutouts across UV
+        // seams. Further hops retain hysteresis for nearly coplanar faces.
+        float seamTolerance2 = seam == 0u ? .000004f : .000144f;
+        if (d2 > seamTolerance2 * limit && seam < 3u && link > 1u) {
             id += link - 513u;
             again = true;
             return oc_trace_miss();
         }
-        float radius = link == 1u ? .125f : link == 0u ? .024f : .04f;
+        // Limit extrapolation on open edges. Extending them creates
+        // spurious occluders where the opposite surface is visible.
+        float radius = link == 1u ? .125f : link == 0u ? .015625f : .03125f;
         if (d2 > radius * radius * limit) return oc_trace_miss();
         float3 normal = edge == 0u ? ga : edge == 1u ? gb : gc;
         float offset = bary[edge] / scale[edge];
@@ -106,7 +112,12 @@ void oc_clip_pair(uint4 samples, uint detail, float3 local, float3 dir, float lo
     float a = oc_clip_crossing(samples.y, samples.x, detail, local, dir, low, high);
     float b = oc_clip_crossing(samples.w, samples.z, detail, local, dir, low, high);
     float2 time = anchor + dt * float2(a, b);
-    bool2 eligible = abs(time) >= .125f * dt;
+    // The old self-hit margin can discard an entire exit interface.
+    // Only a confirmed, opposing pair may enter that margin. Check all
+    // spare bits so the absent second token (all ones) never qualifies.
+    bool shell = (samples.z & 0xf8000000u) == 0x08000000u;
+    float guard = shell ? (detail != 0u ? .0078125f : .03125f) : .125f;
+    bool2 eligible = abs(time) >= guard * dt;
     eligible &= time >= nearT;
     eligible &= (time <= tmax) & (last | (time < intervalEnd));
     a = eligible.x ? a : 3.402823466e38f;
@@ -145,7 +156,7 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
     // Let adjacent samples overlap on thin sheets and at brick edges.
     // Include the previous sample when replaying a rejected crossing.
     const float ahead = 1.125f, behind = .75f;
-    float back = ray.org_min.w > interval.x && abs(tmin) >= .124f * dt ? ahead + spacing : 0.f;
+    float back = ray.org_min.w > interval.x && abs(tmin) >= .0078125f * dt ? ahead + spacing : 0.f;
     float first = offset < 0.f ? max(offset - back, (interval.x - anchor) / dt) : max(offset - back, 0.f);
     float s = spacing * (floor(first / spacing) + .5f);
     // Replaying the preceding interval may expose the same zero through
@@ -169,7 +180,7 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
     // surface loop after a short search, without a per-step subgroup
     // vote. This batches chart reads without sharing per-ray hit state.
 #ifdef OC_SDF_WAVE_RESOLVE
-    const uint window = 3u;
+    const uint window = 4u;
 #else
     const uint window = 1u;
 #endif
@@ -212,8 +223,13 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
                 hasExtra = (mask & bit) != 0u;
                 uint4* samples = (uint4*)level.surfaces + page;
                 voxels = record;
-                [branch] if (hasExtra)
-                    more = loadAligned<16>(samples + 64u + startRank + countbits(mask & (bit - 1u)));
+                // The child augments the ordinary pair at the same sampling
+                // phase. No additional distance texture or marching step.
+                [branch] if (hasExtra) {
+                    uint3 sub = uint3(frac(p) >= .5f);
+                    uint child = sub.x + 2u * sub.y + 4u * sub.z;
+                    more = loadAligned<16>(samples + 64u + 8u * (startRank + countbits(mask & (bit - 1u))) + child);
+                }
                 local = origin - (floor(p) + .5f);
                 stride = spacing;
             } else {
@@ -227,8 +243,8 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
             [branch] if (hasExtra) {
                 oc_clip_pair(more, level.ring.w, local, dir, low, high, anchor, dt, nearT, tmax,
                              last, interval.y, extraRoots, extraIds);
-                // Merge sorted pairs. Both use the original lattice and the
-                // same interval, so a later sheet cannot hide an earlier one.
+                // Use adjacent compare-exchanges to preserve primary-first
+                // tie ordering even if the first footprint is rejected.
                 oc_clip_order(roots.y, extraRoots.x, ids.y, extraIds.x);
                 oc_clip_order(roots.x, roots.y, ids.x, ids.y);
                 oc_clip_order(extraRoots.x, extraRoots.y, extraIds.x, extraIds.y);

@@ -1032,7 +1032,7 @@ TriangleHit oc_trace_miss() {
 #endif
 #elif OC_RAY_QUERY
 
-bool oc_trace_occlusion(uint64_t handle, Ray ray) {
+bool oc_native_occlusion(uint64_t handle, Ray ray) {
     if (handle == 0) return false;
     RaytracingAccelerationStructure accel = RaytracingAccelerationStructure(handle);
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
@@ -1041,7 +1041,7 @@ bool oc_trace_occlusion(uint64_t handle, Ray ray) {
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
-TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float distance) {
+TriangleHit oc_native_closest(uint64_t handle, Ray ray, out float distance) {
     distance = 0.f;
     if (handle == 0) return oc_trace_miss();
     RaytracingAccelerationStructure accel = RaytracingAccelerationStructure(handle);
@@ -1061,11 +1061,6 @@ TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float d
     return h;
 }
 
-TriangleHit oc_trace_closest(uint64_t handle, Ray ray) {
-    float distance;
-    return oc_trace_closest_with_distance(handle, ray, distance);
-}
-
 #elif OC_RAY_PIPELINE
 struct OCTrianglePayload {
     TriangleHit hit;
@@ -1082,17 +1077,13 @@ OCTrianglePayload oc_trace_triangle(uint64_t handle, Ray ray, uint flags) {
     return payload;
 }
 
-TriangleHit oc_trace_closest(uint64_t handle, Ray ray) {
-    return oc_trace_triangle(handle, ray, RAY_FLAG_NONE).hit;
-}
-
-TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float distance) {
+TriangleHit oc_native_closest(uint64_t handle, Ray ray, out float distance) {
     OCTrianglePayload payload = oc_trace_triangle(handle, ray, RAY_FLAG_NONE);
     distance = payload.distance;
     return payload.hit;
 }
 
-bool oc_trace_occlusion(uint64_t handle, Ray ray) {
+bool oc_native_occlusion(uint64_t handle, Ray ray) {
     return oc_trace_triangle(handle, ray, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).hit.inst_id != 0xffffffffu;
 }
 
@@ -1109,6 +1100,119 @@ void ocClosestHit(inout OCTrianglePayload payload, BuiltInTriangleIntersectionAt
 void ocMiss(inout OCTrianglePayload payload) {
     payload.hit = oc_trace_miss();
     payload.distance = 0.f;
+}
+#endif
+
+#if OC_RAY_QUERY || OC_RAY_PIPELINE || OC_SOFTWARE_TRACE
+// AlphaCoverage is shared by closest and visibility traces. It is indexed
+// after resolving the SDF chart (including seams) and the live instance ID.
+float oc_coverage_texel(uint* pixels, int2 xy, int2 size, uint wrapMode) {
+    if (wrapMode != 0u) xy = clamp(xy, int2(0), size - 1);
+    else xy = select(xy < 0, xy + size, select(xy >= size, xy - size, xy));
+    uint index = uint(xy.y * size.x + xy.x);
+    return float((pixels[index >> 2u] >> ((index & 3u) * 8u)) & 255u) * (1.f / 255.f);
+}
+
+float2 oc_coverage_uv(uint* coords, uint i) {
+    return asfloat(uint2(coords[2u*i], coords[2u*i+1u]));
+}
+
+bool oc_coverage_accept(uint* data, TriangleHit h, uint count) {
+    if (h.inst_id >= count) return true;
+    uint offset = data[h.inst_id];
+    if (offset == 0u) return true;
+    uint* record = data + offset;
+    if (h.prim_id >= record[1]) return true;
+    uint* indices = data + record[0] + 3u*h.prim_id;
+    uint* coords = data + record[2];
+    float2 uv = h.bary.x * oc_coverage_uv(coords, indices[0])
+              + h.bary.y * oc_coverage_uv(coords, indices[1])
+              + (1.f - h.bary.x - h.bary.y) * oc_coverage_uv(coords, indices[2]);
+    if (!all(isfinite(uv))) return true;
+    uint* pixels = data + record[3];
+    int2 size = int2(record[4], record[5]);
+    float cutoff = asfloat(record[6]);
+    uint flags = record[7];
+    uint wrapMode = (flags >> 1u) & 3u;
+    if (wrapMode == 0u) uv = frac(uv);
+    if (wrapMode == 1u) uv = saturate(uv);
+    if (wrapMode == 2u) uv = 1.f - abs(2.f*frac(.5f*uv) - 1.f);
+    // Black clips the transformed coordinate, not the individual filter
+    // taps. Both endpoints of [0,1] still sample the full edge texel.
+    if (wrapMode == 3u && (any(uv < 0.f) || any(uv > 1.f))) return 0.f >= cutoff;
+    float2 p = uv * float2(size);
+    if ((flags & 1u) != 0u)
+        return oc_coverage_texel(pixels, int2(floor(p)), size, wrapMode) >= cutoff;
+    p -= .5f;
+    int2 xy = int2(floor(p));
+    float2 f = frac(p);
+    float a = oc_coverage_texel(pixels, xy, size, wrapMode);
+    float b = oc_coverage_texel(pixels, xy + int2(1,0), size, wrapMode);
+    float c = oc_coverage_texel(pixels, xy + int2(0,1), size, wrapMode);
+    float d = oc_coverage_texel(pixels, xy + int2(1,1), size, wrapMode);
+    return lerp(lerp(a,b,f.x), lerp(c,d,f.x), f.y) >= cutoff;
+}
+
+#if OC_RAY_PIPELINE
+static const uint ocCoverageEnabled = 1u;
+#else
+// ComputePipelineVulkan specializes this only on a masked dispatch. A
+// kernel may also capture a second, ordinary scene in the same dispatch.
+[[vk::constant_id(0x4f43)]] const uint ocCoverageEnabled = 0u;
+#endif
+
+TriangleHit oc_covered_trace(uint64_t handle, Ray ray, bool shadow, out float distance) {
+    bool filtered = ocCoverageEnabled != 0u && (handle & 1u) != 0;
+    uint64_t coverage = 0;
+    uint count = 0u;
+    [branch] if (filtered) {
+        uint64_t* table = (uint64_t*)(handle - 1u);
+        handle = table[0];
+        coverage = table[1];
+        count = ((uint*)table)[4];
+    }
+    // A masked shadow ray needs the nearest candidate. Restarting at an
+    // arbitrary any-hit would skip opaque geometry in front of that hit.
+    [loop] for (;;) {
+#if OC_SOFTWARE_TRACE
+#ifdef OC_SOFTWARE_CLIPMAP
+        TriangleHit h = oc_grid_trace(handle, ray, distance, shadow && !filtered);
+#else
+        TriangleHit h = oc_sdf_scene(handle, ray, shadow && !filtered, distance);
+#endif
+#else
+        TriangleHit h = oc_native_closest(handle, ray, distance);
+#endif
+        if (!filtered || h.inst_id == 0xffffffffu) return h;
+        if (oc_coverage_accept((uint*)coverage, h, count)) return h;
+        // Keep the origin and parameterization fixed, even for a scaled
+        // direction or two sides of a shell separated by less than a cell.
+        float last = max(distance, ray.org_min.w);
+        float nextT = last == 0.f ? asfloat(0x00800000u) :
+            asfloat(asuint(last) + (last < 0.f ? 0xffffffffu : 1u));
+        if (!(nextT > last && nextT <= ray.dir_max.w)) {
+            distance = 0.f;
+            return oc_trace_miss();
+        }
+        ray.org_min.w = nextT;
+    }
+}
+
+TriangleHit oc_trace_closest_with_distance(uint64_t handle, Ray ray, out float distance) {
+    return oc_covered_trace(handle, ray, false, distance);
+}
+
+TriangleHit oc_trace_closest(uint64_t handle, Ray ray) {
+    float distance;
+    return oc_covered_trace(handle, ray, false, distance);
+}
+
+bool oc_trace_occlusion(uint64_t handle, Ray ray) {
+#if !OC_SOFTWARE_TRACE
+    if (ocCoverageEnabled == 0u || (handle & 1u) == 0) return oc_native_occlusion(handle, ray);
+#endif
+    float distance;
+    return oc_covered_trace(handle, ray, true, distance).inst_id != 0xffffffffu;
 }
 #endif
 
