@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -44,9 +45,9 @@ struct ClipTriangle {
     float b[3];
     uint32_t primitive;
     float c[3];
-    uint32_t padding;
-    float min_coord(int k) const { return std::min({a[k], b[k], c[k]}); }
-    float max_coord(int k) const { return std::max({a[k], b[k], c[k]}); }
+    uint32_t adjacency;
+    float min_coord(int k) const { return std::min(a[k], std::min(b[k], c[k])); }
+    float max_coord(int k) const { return std::max(a[k], std::max(b[k], c[k])); }
 };
 
 struct ClipJob {
@@ -81,6 +82,9 @@ class ClipWorld {
     std::vector<ClipTriangle> triangles_;
     std::vector<ClipRange> ranges_;
     std::array<float, 3> minimum_{}, maximum_{};
+    std::array<std::vector<uint32_t>, 3> density_;
+    std::array<float, 3> detail_center_{};
+    float detail_width_{};
 
 public:
     ClipWorld(std::span<const std::byte> bytes, uint32_t index_offset) {
@@ -108,15 +112,42 @@ public:
         for (size_t i = cells + 1; i < table_.size(); ++i)
             if (table_[i] >= grid_.triangles) throw std::invalid_argument("Invalid clipmap triangle reference");
 
+        // Project occupied bins, not primitive counts. A tessellated detail
+        // should not move the entire window away from surrounding surfaces.
+        for (int k = 0; k < 3; ++k) density_[k].resize(grid_.dims[k]);
+        for (uint32_t i = 0; i < cells; ++i) {
+            if (table_[i] == table_[i + 1]) continue;
+            const auto yz = i / grid_.dims[0];
+            ++density_[0][i % grid_.dims[0]];
+            ++density_[1][yz % grid_.dims[1]];
+            ++density_[2][yz / grid_.dims[1]];
+        }
         triangles_.resize(grid_.triangles);
         std::memcpy(triangles_.data(), bytes.data() + index_offset, bytes.size() - index_offset);
         for (int k = 0; k < 3; ++k) {
             minimum_[k] = grid_.lo[k];
             maximum_[k] = grid_.hi[k];
         }
-        for (const auto &tri : triangles_) {
+        // Robust support of densely tessellated geometry. Limit the
+        // histogram to the regular world bins so that a giant background
+        // plane cannot collapse the distribution into a single bucket.
+        constexpr uint32_t bins = 1024u;
+        std::array<std::array<uint32_t, bins>, 3> counts{};
+        std::array<float, 3> scales{};
+        for (int k = 0; k < 3; ++k)
+            scales[k] = float(bins) / std::max(grid_.hi[k] - grid_.lo[k], 1.e-12f);
+        for (uint32_t start = 0; start < grid_.triangles; ++start) {
+            const auto &tri = triangles_[start];
+            // A chart redirect is followed directly by the GPU. Keep it
+            // inside the same instance, including after a detachment.
+            for (unsigned shift = 0; shift < 30; shift += 10) {
+                const auto link = (tri.adjacency >> shift) & 1023u;
+                if (link <= 1u) continue;
+                const auto other = start + link - 513u;
+                if (other >= grid_.triangles || other == start || triangles_[other].instance != tri.instance)
+                    throw std::invalid_argument("Invalid clipmap chart neighbor");
+            }
             if (ranges_.empty() || ranges_.back().instance != tri.instance) {
-                const auto start = static_cast<uint32_t>(&tri - triangles_.data());
                 ranges_.push_back({tri.instance, start, 0, {tri.a[0], tri.a[1], tri.a[2]},
                                                           {tri.a[0], tri.a[1], tri.a[2]}});
             }
@@ -129,14 +160,138 @@ public:
                 maximum_[k] = std::max(maximum_[k], tri.max_coord(k));
                 range.lo[k] = std::min(range.lo[k], tri.min_coord(k));
                 range.hi[k] = std::max(range.hi[k], tri.max_coord(k));
+                float mid = (tri.a[k] + tri.b[k] + tri.c[k]) / 3.f;
+                uint32_t bin = uint32_t(std::clamp((mid - grid_.lo[k]) * scales[k], 0.f, float(bins-1u)));
+                ++counts[k][bin];
             }
         }
+        if (triangles_.size() >= 1024u) {
+            for (int k = 0; k < 3; ++k) {
+                uint32_t lo = 0, hi = bins - 1u;
+                // Robust span of the central 84% of surface centroids.
+                const uint32_t tail = uint32_t(triangles_.size() * 2u / 25u);
+                uint32_t sum = 0;
+                while (sum + counts[k][lo] <= tail) sum += counts[k][lo++];
+                sum = 0;
+                while (sum + counts[k][hi] <= tail) sum += counts[k][hi--];
+                detail_center_[k] = grid_.lo[k] + (.5f * float(lo + hi + 1u)) / scales[k];
+                detail_width_ = std::max(detail_width_, float(hi - lo + 1u) / scales[k]);
+            }
+        }
+    }
+
+    [[nodiscard]] ClipBackdrop detail_field(uint32_t cells, float parent_width, bool extra_level = false) const {
+        // Pad both sides of the robust span before snapping to the brick grid.
+        // Adding another pinned field costs more than repurposing one
+        // of the scrolling levels. Require at least twice the linear resolution for an extra level.
+        const double width = 1.10 * detail_width_;
+        if (width < 1.e-5 || width > (extra_level ? .5 : .88) * parent_width) return {};
+        ClipBackdrop focus{};
+        focus.cell = float(width / double(cells - 8u));
+        for (int k = 0; k < 3; ++k) {
+            double center = double(detail_center_[k]) / (4. * focus.cell);
+            if (!std::isfinite(center) || std::abs(center) >= (1 << 20)) return {};
+            focus.origin[k] = int32_t(std::round(center)) - int32_t(cells / 8);
+        }
+        return focus;
+    }
+
+    // Anchor an axis that fits entirely and, on the other axes, use up
+    // to a quarter window of slack to bring nearby populated bins inside.
+    [[nodiscard]] float focus(int k, float eye, float width, float guard) const {
+        const float lo = grid_.lo[k], hi = grid_.hi[k];
+        if (hi - lo <= width - 2.f * guard)
+            return lo + (hi - lo) * .5f;
+        // Most of a scene may fit despite a few isolated components.
+        // Preserve the fine field around this support until the eye
+        // approaches its edge, then resume scrolling with the eye.
+        const float slack = .5f * width - guard;
+        const float anchor = std::clamp(detail_center_[k], eye - slack, eye + slack);
+        const float offset = std::abs(eye - detail_center_[k]);
+        const float blend = detail_width_ > 0.f && detail_width_ <= 2.f * slack ?
+                                std::clamp(2.f - 2.f * offset / width, 0.f, 1.f) : 0.f;
+        if (blend == 1.f) return anchor;
+        const auto &hist = density_[k];
+        const auto first = grid_.bin(eye - .75f * width, k, false);
+        const auto last = grid_.bin(eye + .75f * width, k, true);
+        uint32_t weight = 0;
+        double sum = 0.;
+        for (uint32_t i = first; i <= last; ++i) {
+            weight += hist[i];
+            sum += (i + .5) * hist[i];
+        }
+        const auto center = weight ? float(double(lo) + grid_.cell * sum / weight) : eye;
+        const auto local = std::clamp(center, eye - .25f * width, eye + .25f * width);
+        return std::lerp(local, anchor, blend);
     }
 
     const ClipGrid &grid() const { return grid_; }
     const auto &minimum() const { return minimum_; }
     const auto &maximum() const { return maximum_; }
     const auto &ranges() const { return ranges_; }
+
+    // Scheduling estimate only. The GPU computes the definitive range for
+    // every partition, so boundary rounding can only change the work split.
+    [[nodiscard]] uint32_t seed_references(const ClipJob &job, float cell) const {
+        uint32_t first[3], last[3];
+        for (int k = 0; k < 3; ++k) {
+            const float base = 4.f * float(job.brick[k]);
+            const float lo = (base - 1.f) * cell, hi = (base + 5.f) * cell;
+            if (hi < grid_.lo[k] || lo > grid_.hi[k]) return 0;
+            first[k] = grid_.bin(lo, k, false);
+            last[k] = grid_.bin(hi, k, true);
+        }
+        uint32_t total = 0;
+        for (auto z = first[2]; z <= last[2]; ++z)
+            for (auto y = first[1]; y <= last[1]; ++y) {
+                const auto row = grid_.index(0, y, z);
+                total += table_[row + last[0] + 1] - table_[row + first[0]];
+            }
+        return total;
+    }
+
+    // A full window often has more bricks than primitives. Rasterize the
+    // boxes into 64-bit X runs instead of repeating the spatial query per
+    // brick. An empty vector selects the regular incremental path.
+    [[nodiscard]] std::vector<uint64_t> occupied_rows(const std::array<int32_t, 3> &origin, int n,
+                                                      float cell, bool outliers_only) const {
+        const auto count = outliers_only ? grid_.giants : grid_.triangles;
+        if (n <= 0 || n > 64 || !std::isnormal(.25f / cell)) return {};
+        const uint32_t volume = n * n * n;
+        if (count > 2u * volume) return {};
+        const float scale = .25f / cell;
+        const auto extent = std::max({std::abs(origin[0]), std::abs(origin[1]), std::abs(origin[2])});
+        const float pad = (float(extent) + n + 2.f) * 8.f * std::numeric_limits<float>::epsilon();
+        std::vector<uint64_t> rows(n * n);
+        uint32_t work = 0;
+        for (uint32_t t = 0; t < count; ++t) {
+            const auto &tri = triangles_[outliers_only ? table_[table_.size() - count + t] : t];
+            int lower[3], upper[3];
+            for (int axis = 0; axis < 3; ++axis) {
+                // Four cells per brick, plus the same one-cell halo as
+                // near_surface. Round outwards even at a grid boundary.
+                const float start = tri.min_coord(axis) * scale - origin[axis] - pad;
+                const float end = tri.max_coord(axis) * scale - origin[axis] + pad;
+                lower[axis] = int(std::clamp(start - .25f, 0.f, float(n)));
+                upper[axis] = int(std::clamp(end + 1.25f, 0.f, float(n)));
+            }
+            if (lower[0] >= upper[0] || lower[1] >= upper[1] || lower[2] >= upper[2]) continue;
+            work += (upper[2] - lower[2]) * (upper[1] - lower[1]);
+            if (work > 8u * volume) return {}; // many overlapping large boxes
+            const uint64_t span = (UINT64_MAX << lower[0]) & (UINT64_MAX >> (64 - upper[0]));
+            for (int z = lower[2]; z < upper[2]; ++z)
+                for (int y = lower[1]; y < upper[1]; ++y)
+                    rows[z * n + y] |= span;
+        }
+        return rows;
+    }
+
+    [[nodiscard]] bool contains_outlier(std::span<const uint32_t> removed) const {
+        const auto first = table_.size() - grid_.giants;
+        for (size_t i = first; i < table_.size(); ++i)
+            if (std::binary_search(removed.begin(), removed.end(), triangles_[table_[i]].instance)) return true;
+        return false;
+    }
 
     [[nodiscard]] ClipBackdrop backdrop(uint32_t cells) const {
         if (cells < 32 || cells > 192 || cells % 8)
@@ -158,8 +313,8 @@ public:
 
     // Report each candidate once at the first bin shared by its box and
     // the query box. Returning true from the callback stops the search.
-    template<typename F>
-    bool for_each(const float *lo, const float *hi, F &&visit) const {
+    template<bool conservative = false, typename F>
+    bool for_each(const float *lo, const float *hi, F &&visit, bool outliers_only = false) const {
         const auto *ids = table_.data() + grid_.size() + 1;
         auto overlaps = [&](const ClipTriangle &tri) {
             for (int k = 0; k < 3; ++k)
@@ -170,7 +325,7 @@ public:
             const auto id = ids[grid_.references + i];
             if (overlaps(triangles_[id]) && visit(id, triangles_[id])) return true;
         }
-        if (!grid_.references) return false;
+        if (outliers_only || !grid_.references) return false;
         uint32_t first[3], last[3];
         for (int k = 0; k < 3; ++k) {
             if (hi[k] < grid_.lo[k] || lo[k] > grid_.hi[k]) return false;
@@ -181,6 +336,11 @@ public:
             for (auto y = first[1]; y <= last[1]; ++y) {
                 for (auto x = first[0]; x <= last[0]; ++x) {
                     const auto cell = grid_.index(x, y, z);
+                    // Reserving an extra page is safe: the compute kernel
+                    // evaluates the exact band. Do not walk a dense bin on
+                    // the CPU for every sub-cell overlapping its bounds.
+                    if constexpr (conservative)
+                        if (table_[cell + 1] - table_[cell] > 64u) return true;
                     for (auto j = table_[cell]; j < table_[cell + 1]; ++j) {
                         const auto id = ids[j];
                         const auto &tri = triangles_[id];
@@ -205,14 +365,14 @@ class ClipResidency {
     std::vector<uint32_t> pages_, free_;
     uint32_t count_{};
 
-    static bool near_surface(const ClipWorld &world, const ClipJob &job, float cell) {
+    static bool near_surface(const ClipWorld &world, const ClipJob &job, float cell, bool outliers_only) {
         float lo[3], hi[3];
         for (int i = 0; i < 3; ++i) {
             const float start = float(job.brick[i]) * 4.f;
             lo[i] = (start - 1.f) * cell;
             hi[i] = (start + 5.f) * cell;
         }
-        return world.for_each(lo, hi, [](uint32_t, const ClipTriangle &) { return true; });
+        return world.for_each<true>(lo, hi, [](uint32_t, const ClipTriangle &) { return true; }, outliers_only);
     }
 
 public:
@@ -222,10 +382,11 @@ public:
     // Detaching geometry can only shrink occupancy. The existing page map
     // is conservative and can be reused, including previously empty bricks.
     // A seed may lie 1.5 cells from a face and influence eight more cells.
+    // If retaining conservative unsigned distances, just refresh the band.
     [[nodiscard]] std::vector<ClipJob> refresh(uint32_t cells, float cell_size,
                                               const std::array<float, 3> &lo,
                                               const std::array<float, 3> &hi,
-                                              std::vector<ClipSlab> &slabs) const {
+                                              std::vector<ClipSlab> &slabs, float margin = 10.f) const {
         slabs.clear();
         if (pages_.empty()) return {};
         const auto n = int32_t(cells / 4);
@@ -234,8 +395,8 @@ public:
         ClipSlab slab{};
         for (int k = 0; k < 3; ++k) {
             const auto first = float(origin_[k]), end = float(origin_[k] + n);
-            const auto begin = std::floor((lo[k] / cell_size - 10.f) * .25f);
-            const auto limit = std::ceil((hi[k] / cell_size + 10.f) * .25f);
+            const auto begin = std::floor((lo[k] / cell_size - margin) * .25f);
+            const auto limit = std::ceil((hi[k] / cell_size + margin) * .25f);
             if (begin >= end || limit <= first) return {};
             slab.lower[k] = int32_t(std::max(first, begin));
             slab.size[k] = uint32_t(int32_t(std::min(end, limit)) - slab.lower[k]);
@@ -256,7 +417,8 @@ public:
     }
 
     [[nodiscard]] std::vector<ClipJob> move(const ClipWorld &world, uint32_t cells, float cell_size,
-                                             Coord origin, std::vector<ClipSlab> *slabs = nullptr) {
+                                             Coord origin, std::vector<ClipSlab> *slabs = nullptr,
+                                             bool outliers_only = false) {
         if (slabs) slabs->clear();
         if (cells < 4 || cells > 256 || cells % 4 || !std::isfinite(cell_size) || cell_size <= 0.f)
             throw std::invalid_argument("Invalid clipmap level");
@@ -312,12 +474,18 @@ public:
             else lo[axis] = last[axis];
             if (lo[axis] == hi[axis]) break;
         }
+        const auto rows = retained ? std::vector<uint64_t>{} : world.occupied_rows(origin, n, cell_size, outliers_only);
+        const auto occupied = [&](const ClipJob &job) {
+            if (rows.empty()) return near_surface(world, job, cell_size, outliers_only);
+            const auto row = (job.brick[2] - origin[2]) * n + (job.brick[1] - origin[1]);
+            return (rows[row] & (uint64_t{1} << (job.brick[0] - origin[0]))) != 0;
+        };
         // Recycle all evicted pages before assigning new ones. The temporary
         // slot stored in each job now becomes the GPU-visible surface page.
         for (auto &job : jobs) {
             auto &page = pages_[job.page];
             page = UINT32_MAX;
-            if (near_surface(world, job, cell_size)) {
+            if (occupied(job)) {
                 if (free_.empty()) page = count_++;
                 else {
                     page = free_.back();

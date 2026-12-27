@@ -194,7 +194,7 @@ void check_dynamic() {
         for (auto &command : cmd) gpu << std::move(command);
         gpu.commit().wait();
         const auto work = detail::update_clipmap(hybrid, make_float3(0.f));
-        require(work.commands.empty() && work.field_bytes == 3u * 128u * 128u * 128u &&
+        require(work.commands.empty() && work.field_bytes == 128u * 128u * 128u &&
                     work.bricks == std::array<uint32_t, 3>{}, "pose update discarded static residency");
         return hybrid;
     };
@@ -229,10 +229,15 @@ void check_dynamic() {
             "moving the grid did not uncover the static scene");
     const std::vector<Ray> probes{
         make_ray(make_float3(-189.75f, .25f, 3.f), down),
-        make_ray(make_float3(1.02415f, .25f, 3.f), down)};
+        make_ray(make_float3(1.02415f, .25f, 3.f), down),
+        make_ray(make_float3(-215.f, -2.75f, 3.f), make_float3(25.25f, 3.f, -2.f)),
+        make_ray(make_float3(-164.5f, 3.25f, 3.f), make_float3(-25.25f, -3.f, -2.f))};
     const auto c = trace(original, probes, false);
     require(c.hits[0].inst_id == 131 && c.hits[1].inst_id == 133,
             "coarse dynamic masks lost a boundary instance");
+    require(c.hits[2].inst_id == 131 && c.hits[3].inst_id == 131 &&
+                std::abs(c.distances[2] - 1.f) < 1.e-4f && std::abs(c.distances[3] - 1.f) < 1.e-4f,
+            "segmented slab masks dropped a diagonal ray");
 
     // Exercise an in-flight camera and the exterior with a detached static
     // instance. Reordering alone must never invalidate a resident field.
@@ -242,6 +247,8 @@ void check_dynamic() {
     behind[3].z = -1.f;
     auto baked = upload(test::software_scene(meshes[0], std::array{identity, behind, far_transform}), meshes);
     roll(baked, make_float3(0.f), -1);
+    // A new view on the same snapped origins must not rebuild a field.
+    roll(baked, make_float3(0.f), 0, 2);
     roll(baked, make_float3(80.f, 0.f, 0.f), -1, 1);
     std::vector<HardwareExecutor::Command> jobs;
     auto detached = detail::detach_static_instances(baked, std::array{0u}, jobs);
@@ -260,6 +267,24 @@ void check_dynamic() {
         auto prior = trace(baked, views, false);
         require(prior.hits[0].inst_id == 0 && prior.hits[1].inst_id == 2,
                 "a new background mutated a previously published scene");
+    }
+
+    // Both sides of a fork can scroll independently. Exercise a ring
+    // wrap and a disjoint move before returning to the original views.
+    for (auto x : {-5.f, 81.f, 0.f}) {
+        roll(baked, make_float3(x, 0.f, 0.f), -1);
+        roll(reordered, make_float3(-x, 0.f, 0.f), -1);
+        require(trace(baked, views, false).hits[0].inst_id == 0 &&
+                trace(reordered, views, false).hits[0].inst_id == 7,
+                "independent clipmap rolls modified a shared snapshot");
+    }
+
+    for (auto alternate : {false, true}) {
+        const auto &snapshot = alternate ? reordered : baked;
+        roll(snapshot, make_float3(0.f), 0, 2);
+        require(trace(snapshot, views, false).hits[0].inst_id == (alternate ? 7u : 0u),
+                "scrolling one camera mutated another camera's pool");
+        roll(snapshot, make_float3(80.f, 0.f, 0.f), 0, 2);
     }
 
     // Two independently indexed skinning outputs can share one local field.
@@ -374,6 +399,271 @@ void check_dynamic() {
             dense.hits[2].inst_id == 4 && dense.hits[2].prim_id == 513 &&
             dense.hits[3].inst_id == 12 && dense.hits[3].prim_id == 0,
             "a narrow or wide splat changed the winning surface");
+
+    // A shifted surface exposes a stationary duplicate. Include an
+    // unchanged wide splat, two input meshes and a word boundary in the
+    // changed mask. Compare directory, all samples and all surface rows.
+    auto build_pose = [&](float shift, const detail::DynamicGrid *previous, bool widespread) {
+        std::vector<float3> positions;
+        std::vector<Triangle> indices;
+        for (uint i = 0; i < 513; ++i) {
+            const auto p = i == 32 ? 0u : i;
+            auto base = make_float3((float(p % 20u) - 10.f) / 14.f, (float(p / 20u) - 13.f) / 16.f, 0.f);
+            if (i == 0 || i == 31 || i == 280 || (widespread && i != 32)) base.z += shift;
+            if (i == 512) base = make_float3(-.9f, -.9f, -.02f);
+            const auto edge = i == 512 ? 1.8f : .055f;
+            positions.push_back(base);
+            positions.push_back(base + make_float3(edge, 0.f, 0.f));
+            positions.push_back(base + make_float3(0.f, edge, 0.f));
+            indices.emplace_back(3*i, 3*i+1, 3*i+2);
+        }
+        const HardwareBuffer input(positions, test::storage);
+        const HardwareBuffer head(std::span{indices}.first(257), test::storage);
+        const HardwareBuffer tail(std::span{indices}.subspan(257), test::storage);
+        auto src = detail::DynamicGridSource{input, head, 1539u, 257u, sizeof(float3), 0, sizeof(Triangle)};
+        auto second = src;
+        second.indices = tail;
+        second.triangle_count = 256u;
+        src.parts = std::span{&second, 1};
+        detail::PoseGridUpdate update{true, {-1.f,-1.f,-1.f}, {1.f,1.f,1.f}};
+        std::array<uint32_t, 17> mask{};
+        if (previous) {
+            if (widespread) mask.fill(~0u);
+            else for (uint i : {0u, 31u, 280u}) mask[i >> 5u] |= 1u << (i & 31u);
+            update.previous = previous;
+            update.changed = mask;
+        }
+        jobs.clear();
+        auto result = detail::update_pose_grids(jobs, std::span{&src, 1}, std::span{&update, 1}).front();
+        for (auto &job : jobs) gpu << std::move(job);
+        gpu.commit().wait();
+        return result;
+    };
+    auto read_pose = [&](const detail::DynamicGrid &grid) {
+        const auto bytes = grid.data.getElementCount();
+        HardwareBuffer staging(bytes, 1, test::storage);
+        gpu << grid.data.copyTo(staging);
+        gpu.commit().wait();
+        std::vector<uint32_t> words(bytes / 4);
+        require(staging.copyToData(words), "local grid readback failed");
+        return words;
+    };
+    auto still = build_pose(0.f, nullptr, false);
+    auto original_pose = read_pose(still);
+    for (bool widespread : {false, true}) {
+        auto changed = build_pose(.45f, &still, widespread);
+        const auto partial = read_pose(changed);
+        const auto all = read_pose(build_pose(.45f, nullptr, widespread));
+        require(partial[15] != 0u && partial[7] == all[7] && all[7] + 13u * 513u <= all.size(),
+                "no dirty pages or invalid field layout");
+        // Inspect the entire directory, all addressable pages (including
+        // empty ones), the charts and the previous-pose ranges. The bitmap,
+        // unused capacity after the fitted volume and wide queue are scratch.
+        const uint flags = 16u + 32u * 32u * 32u / 64u;
+        const uint start = flags + 16u;
+        require(partial[13] == start && all[13] == start, "incorrect local page base");
+        uint bricks = 1u;
+        for (uint axis = 4u; axis <= 6u; ++axis) {
+            require(all[axis] >= 3u && all[axis] <= 32u, "bad pose dimensions");
+            bricks *= (all[axis] + 3u) / 4u;
+        }
+        require(start + 64u * bricks <= all[7] && (partial[15] * 4u > bricks) == widespread,
+                "incorrect partial / full update selection");
+        for (uint i = 0u; i < flags - 16u; ++i)
+            require(!partial[16u+i] || (i < bricks && partial[16u+i] == start + i * 64u),
+                    "pose directory points outside the fitted field");
+        require(std::equal(partial.begin(), partial.begin() + 14, all.begin()) &&
+                std::equal(partial.begin() + 16, partial.begin() + flags, all.begin() + 16),
+                "dirty page layout differs from a full pose build");
+        require(std::equal(partial.begin() + start, partial.begin() + start + bricks * 64u, all.begin() + start),
+                "dirty page samples differ from a full pose build");
+        require(std::equal(partial.begin() + all[7], partial.begin() + all[7] + 13u * 513u, all.begin() + all[7]),
+                "dirty page charts or ranges differ from a full pose build");
+        require(original_pose == read_pose(still), "a pose update mutated a published snapshot");
+    }
+}
+
+void check_surface() {
+    const auto identity = make_float4x4(1.f);
+    test::Scene fixture;
+    // Opposite sides of a shared diagonal, entirely in negative world space.
+    const auto corner = make_float3(-5.875f, -4.25f, -3.375f);
+    const auto x = make_float3(2.f, 0.f, 0.f), y = make_float3(0.f, 2.f, 0.f);
+    fixture.vertices = {corner, corner + x, corner + y, corner + x + y, corner + y, corner + x};
+    std::vector<SoftwareMeshData> meshes{build_software_mesh(fixture.vertices, fixture.triangles)};
+    auto behind = identity;
+    behind[3].z = -.125f;
+    auto scene = upload(test::software_scene(meshes[0], std::array{identity, behind}), meshes);
+    roll(scene, make_float3(0.f), -1);
+    const auto reuse = detail::update_clipmap_view(scene, make_float3(80.f, -40.f, 70.f), 12);
+    const auto cells = detail::software_sdf_resolution();
+    require(reuse.commands.empty() && reuse.field_bytes == cells * cells * cells,
+            "a compact scene should use one persistent world-space field");
+    const auto down = make_float3(0.f, 0.f, -2.f);
+    const auto origin = corner + make_float3(.371f, .823f, 1.f);
+    std::vector<Ray> rays{make_ray(origin, down), make_ray(origin + .001f * x, down),
+                          make_ray(corner + make_float3(1.7f, 1.25f, 1.f), down),
+                          make_ray(corner + make_float3(1.f, 1.f, 1.f), down),
+                          make_ray(origin, down, .4999f), make_ray(origin, down, .5001f),
+                          make_ray(origin + .5001f * down, down, .03f),
+                          make_ray(origin + .4999f * down, x, .25f)};
+    // A finite interval may lie entirely behind the origin. Its first
+    // crossing and the next representable parameter are still ordered by t.
+    auto backward = make_ray(origin + down, down, -.45f);
+    backward.org_min.w = -.75f;
+    rays.push_back(backward);
+    auto first = trace(scene, rays, false);
+    require(first.hits.back().inst_id == 0 && std::abs(first.distances.back() + .5f) < 5.e-5f,
+            "negative ray interval was clipped at zero");
+    rays.back().org_min.w = std::nextafter(first.distances.back(), ray_t_max);
+    rays.back().dir_max.w = -.375f;
+    for (uint i = 0; i < 4; ++i) {
+        auto hit = first.hits[i];
+        require(hit.inst_id == 0 && hit.prim_id <= 1 && std::abs(first.distances[i] - .5f) < 5.e-5f,
+                "lost a surface or changed world t");
+        auto v = fixture.vertices.data() + 3 * hit.prim_id;
+        const auto p = v[0] * hit.bary.x + v[1] * hit.bary.y + v[2] * (1.f - hit.bary.x - hit.bary.y);
+        require(length(p - rays[i].at(.5f)) < 1.e-4f, "material coordinates snapped to a voxel center");
+        rays[i].org_min.w = std::nextafter(first.distances[i], ray_t_max);
+    }
+    require(first.hits[4].is_miss() && first.hits[5].inst_id == 0 &&
+                first.hits[6].is_miss() && first.hits[7].is_miss(), "finite visibility or self-hit failure");
+    auto second = trace(scene, rays, false);
+    require(second.hits.back().inst_id == 1 && std::abs(second.distances.back() + .4375f) < 5.e-5f,
+            "transparent retry failed on negative t");
+    for (uint i = 0; i < 4; ++i)
+        require(second.hits[i].inst_id == 1 && std::abs(second.distances[i] - .5625f) < 5.e-5f,
+                "transparent retry did not reach the next sheet");
+
+    // Three independent surfaces within one voxel. Vary the launch phase
+    // and trace from both sides. Deleting the exposed surface should reveal
+    // the middle one without changing a dispatch still using the old scene.
+    const auto dx = make_float3(6.f, 0.f, 0.f), dy = make_float3(0.f, 6.f, 0.f);
+    const auto minimum = make_float3(-3.f, -3.f, 0.f);
+    fixture.vertices = {minimum, minimum + dx, minimum + dy, minimum + dx + dy, minimum + dy, minimum + dx};
+    meshes[0] = build_software_mesh(fixture.vertices, fixture.triangles);
+    const float voxel = 6.f / float(cells - 8u);
+    auto front = identity, rear = identity;
+    front[3].z = .3125f * voxel;
+    rear[3].z = -.375f * voxel;
+    auto stack = upload(test::software_scene(meshes[0], std::array{front, identity, rear}), meshes);
+    roll(stack, make_float3(0.f), -1);
+    std::vector<Ray> through;
+    for (uint i = 0; i < 16; ++i) {
+        float offset = voxel * (7.f + float(i) / 16.f);
+        auto p = make_float3(-1.25f, -.63f, offset);
+        through.push_back(make_ray(p, make_float3(.0625f, 0.f, -1.f)));
+        p.z = -offset;
+        through.push_back(make_ray(p, make_float3(0.f, .0625f, 1.f)));
+    }
+    std::vector<HardwareExecutor::Command> edits;
+    auto hidden = detail::detach_static_instances(stack, std::array{0u}, edits);
+    HardwareExecutor gpu;
+    for (auto &edit : edits) gpu << std::move(edit);
+    gpu.commit().wait();
+    const auto uncovered = trace(hidden, through, false);
+    const auto original = trace(stack, through, false);
+    for (uint i = 0; i < through.size(); ++i) {
+        const bool reverse = (i & 1u) != 0u;
+        require(original.hits[i].inst_id == (reverse ? 2u : 0u), "lost exposed surface of a thin stack");
+        require(uncovered.hits[i].inst_id == (reverse ? 2u : 1u), "removal did not expose hidden layer");
+    }
+
+    if (detail::software_clipmap_enabled()) {
+        // Four parallel sheets compete for the same narrow-band samples.
+        // The exposed pair alone cannot answer either of these short rays.
+        auto upper = identity, lower = identity;
+        upper[3].z = .0625f * voxel;
+        lower[3].z = -.0625f * voxel;
+        const auto layers = upload(test::software_scene(meshes[0], std::array{front, upper, lower, rear}), meshes);
+        roll(layers, make_float3(0.f), -1);
+        std::vector<Ray> interior;
+        for (uint i = 0; i < 16; ++i) {
+            for (float side : {1.f, -1.f}) {
+                const auto p = voxel * make_float3(float(i % 4u) - 7.5f, float(i / 4u) - 7.5f, .75f * side);
+                auto ray = make_ray(p, make_float3(0.f, 0.f, -side), .75f * voxel);
+                ray.org_min.w = .60f * voxel;
+                interior.push_back(ray);
+            }
+        }
+        std::vector<HardwareExecutor::Command> changes;
+        const auto hollow = detail::detach_static_instances(layers, std::array{1u, 2u}, changes);
+        for (auto &change : changes) gpu << std::move(change);
+        gpu.commit().wait();
+        for (const auto &hit : trace(hollow, interior, false).hits)
+            require(hit.is_miss(), "detached interior sheet still occludes a short segment");
+        const auto retained = trace(layers, interior, false);
+        std::array<uint, 2> covered{};
+        for (uint i = 0; i < interior.size(); ++i) {
+            const auto hit = retained.hits[i];
+            if (hit.is_miss()) continue;
+            const uint side = i & 1u;
+            require(hit.inst_id == 1u + side, "wrong interior sheet in the preserved snapshot");
+            ++covered[side];
+        }
+        // Sparse pages can limit the number of cells with extra layers.
+        require(covered[0] && covered[1], "lost both-sided access to the interior of a thin stack");
+    }
+
+    // An overloaded bin is split between workgroups. The last
+    // primitive owns the outer surface. The flanking patches set a six-unit span.
+    if (cells == 128u) {
+        std::vector<float3> points;
+        std::vector<Triangle> faces;
+        auto patch = [&](float x, float z, float width) {
+            const auto first = uint(points.size());
+            points.push_back(make_float3(x, 0.f, z));
+            points.push_back(make_float3(x + width, 0.f, z));
+            points.push_back(make_float3(x, width, z));
+            faces.push_back({first, first + 1u, first + 2u});
+        };
+        for (uint i = 0; i < 1024u; ++i) {
+            patch(-3.f, -.1f, .02f + float(i) * 1.e-6f);
+            patch(2.96f, -.1f, .02f + float(i) * 1.e-6f);
+        }
+        for (uint i = 0; i < 8300u; ++i) patch(0.f, -.028f - float(i) * 1.e-6f, .065f);
+        patch(0.f, .025f, .065f);
+        meshes[0] = build_software_mesh(points, faces);
+        const auto dense = upload(test::software_scene(meshes[0], std::array{identity}), meshes);
+        roll(dense, make_float3(0.f), -1);
+        const auto ray = make_ray(make_float3(.018f, .024f, 1.f), down);
+        const auto result = trace(dense, std::vector{ray}, false);
+        require(result.hits[0].inst_id == 0 && result.hits[0].prim_id == faces.size() - 1u &&
+                    std::abs(result.distances[0] - .4875f) < 5.e-5f,
+                "lost nearest sheet while merging a split bin");
+    }
+
+    // Consecutive bricks may sample the same tilted sheet at different
+    // centers. Include the shared diagonal and both sides of brick edges.
+    auto n = normalize(make_float3(.3711f, .3366f, .8634f));
+    auto u = normalize(cross(make_float3(0.f, 1.f, 0.f), n)), v = cross(n, u);
+    const auto center = make_float3(-.33f, .132f, -1.635f);
+    const auto a = center - 2.25f * (u + v), b = center + 2.25f * (u - v);
+    const auto c = center + 2.25f * (v - u), d = center + 2.25f * (u + v);
+    fixture.vertices = {a, b, c, d, c, b};
+    meshes[0] = build_software_mesh(fixture.vertices, fixture.triangles);
+    auto offset = identity;
+    offset[3] = make_float4(-.62f * n, 1.f);
+    auto slanted = upload(test::software_scene(meshes[0], std::array{identity, offset}), meshes);
+    roll(slanted, make_float3(0.f), -1);
+    rays.clear();
+    for (uint i = 0; i < 4096; ++i) {
+        const float row = float(i >> 6) / 32.f - 1.f, column = float(i & 63u) / 32.f - 1.f;
+        const auto point = center + row * u + column * v;
+        const auto direction = column * .6f * u + row * .55f * v - (1.f + float(i % 19u) * .05f) * n;
+        rays.push_back(make_ray(point - (.5f + float(i % 67u) * .032f) * direction, direction));
+    }
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        const auto result = trace(slanted, rays, false);
+        for (uint i = 0; i < rays.size(); ++i) {
+            const float t = result.distances[i];
+            require(result.hits[i].inst_id == pass && result.occluded[i] == 1u && t >= rays[i].org_min.w,
+                    "slanted sheet lost or rediscovered on alpha retry");
+            rays[i].org_min.w = std::nextafter(t, ray_t_max);
+        }
+    }
+    for (const auto &hit : trace(slanted, rays, false).hits)
+        require(hit.is_miss(), "duplicate crossing of the last tilted sheet");
 }
 
 void check_transforms() {
@@ -580,7 +870,34 @@ void benchmark(const char *geometry, std::span<char *> batches, TraceMode mode, 
                   << " occlusion_ms=" << result.occlusion_ms << std::endl;
     };
     while (!batches.empty()) {
-        if (std::string_view(batches.front()) == "--move") {
+        if (std::string_view(batches.front()) == "--detach") {
+            require(clip && batches.size() >= 2, "detach requires a clipmap and instance index");
+            const auto id = uint(std::stoul(batches[1]));
+            require(id < instances.size(), "detach index out of range");
+            // Reproduce a first edit against the same immutable background.
+            // Later ray batches see the last detached snapshot.
+            HardwareExecutor gpu;
+            HardwareExecutor::TimestampPool pool(2);
+            require(pool.supported(), "detach GPU timestamps unavailable");
+            for (uint i = 0; i < 5; ++i) {
+                std::vector<HardwareExecutor::Command> commands;
+                const auto start = Clock::now();
+                auto edited = detail::detach_static_instances(accel, std::span{&id, 1}, commands);
+                const auto cpu = elapsed(start);
+                gpu << pool.write(0);
+                for (auto &command : commands) gpu << std::move(command);
+                gpu << pool.write(1);
+                gpu.commit().wait();
+                std::array<uint64_t, 2> ticks;
+                require(pool.read(ticks), "missing detach timestamps");
+                const auto ms = double((ticks[1] - ticks[0]) & pool.validMask()) * pool.periodNs() * 1e-6;
+                std::cout << "DETACH frame=" << i << " instance=" << id << " cpu_ms=" << cpu
+                          << " gpu_ms=" << ms << std::endl;
+                if (i == 4) accel = std::move(edited);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            batches = batches.subspan(2);
+        } else if (std::string_view(batches.front()) == "--move") {
             // Model 40 camera frames. Input ray files after this marker
             // must be generated at eye + 2 * forward for both backends.
             if (clip) for (int i = 1; i <= 40; ++i) roll(accel, eye + (float(i) / 20.f) * forward, i);
@@ -615,6 +932,7 @@ int main(int argc, char **argv) try {
               << " query=" << caps.ray_query << " pipeline=" << caps.ray_tracing_pipeline
               << " software=" << caps.software << std::endl;
     if (option == "--check-grid") check_dynamic();
+    else if (option == "--check-surface") check_surface();
     else if (option == "--grids" && argc >= 6) {
         const int count = std::stoi(argv[2]);
         require(count > 0 && count <= 256, "invalid replay grid count");

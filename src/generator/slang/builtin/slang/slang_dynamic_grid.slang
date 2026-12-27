@@ -14,20 +14,20 @@ struct OCGridHeader {
     uint3 dims; uint surfaces;
 };
 
-uint oc_local_sample(uint* words, uint page, uint3 cell) {
+uint oc_local_sample(uint* pages, uint brick, uint3 cell) {
     uint slot = (cell.x & 3u) + 4u*(cell.y & 3u) + 16u*(cell.z & 3u);
-    return words[page + slot];
+    return pages[brick * 64u + slot];
 }
 
 // Measure the residual at an already sampled root. A change of nearest
 // sheet can flip the sign in free space. Reject such discontinuities.
 bool oc_local_surface(float4* surfaces, uint face, float4 point, float radius, out float2 bary) {
-    float4 u = surfaces[3u*face+1u], v = surfaces[3u*face+2u];
+    float4 u = loadAligned<16>(surfaces + 3u*face+1u), v = loadAligned<16>(surfaces + 3u*face+2u);
     bary = float2(dot(u,point), dot(v,point));
     float3 error = max(0.f, -float3(bary, 1.f-bary.x-bary.y));
     float3 w = u.xyz + v.xyz;
     float3 scale2 = float3(dot(u.xyz,u.xyz), dot(v.xyz,v.xyz), dot(w,w));
-    float height = dot(surfaces[3u*face], point);
+    float height = dot(loadAligned<16>(surfaces + 3u*face), point);
     return all(error*error <= scale2*(radius*radius-height*height));
 }
 
@@ -64,11 +64,27 @@ void oc_local_march(uint64_t handle, OCGridInstance object, Ray ray, bool shadow
     // across brick skips and successive alpha queries.
     bool compact = all(grid.dims <= 24u);
     float phase = compact ? .25f : 0.f;
-    float s = phase + max(0.f, .5f * floor(2.f * (ray.org_min.w-entry)/dt) - .5f);
-    float stop = min((leave-entry)/dt, (closest-entry)/dt + .5f);
+    // The fit has a 1.5-cell halo on every face. Keep that halo for
+    // reconstruction but restrict the walk to a straddling sample pair
+    // around the possible zero set. This also works for planar emitters.
+    float3 padding = max(0.f, grid.cell * (compact ? 1.48f : 1.f) -
+                               1.e-6f * max(abs(lower), abs(upper)));
+    if (any(parallel & ((O < lower + padding) | (O > upper - padding)))) return;
+    float3 inset = padding * abs(inv);
+    float3 left = select(parallel, lo, lo + inset);
+    float3 right = select(parallel, hi, hi - inset);
+    float enterSurface = max(ray.org_min.w, max(left.x,max(left.y,left.z)));
+    float exitSurface = min(closest, min(right.x,min(right.y,right.z)));
+    if (enterSurface > exitSurface) return;
+    float s = phase + max(0.f, .5f * floor(2.f * (enterSurface-entry)/dt) - .5f);
+    float stop = min((leave-entry)/dt, (exitSurface-entry)/dt + .5f);
     float3 invStep = 1.f / select(parallel, float3(1.f), step);
     uint3 bricks = (grid.dims + 3u) >> 2u;
     uint* words = (uint*)object.grid;
+    // Full builds and partial transfers zero the complete fitted volume,
+    // including unpublished bricks. Its physical slots never move. Read
+    // the next voxel independently of the empty-space skip directory.
+    uint* pages = words + words[13];
     // Small rigid objects and emitters use a much tighter footprint.
     // Otherwise a clamped UV on the fringe creates fictitious motion.
     float tolerance = compact ? .0001f : .36f;
@@ -80,51 +96,63 @@ void oc_local_march(uint64_t handle, OCGridInstance object, Ray ray, bool shadow
         float3 p = start + step*s;
         uint3 cell = uint3(clamp(p, 0.f, float3(grid.dims-1u)));
         uint3 brick = cell >> 2u;
-        uint page = words[16u + brick.x + bricks.x * (brick.y + bricks.y * brick.z)];
-        if (page == 0u) {
+        uint index = brick.x + bricks.x * (brick.y + bricks.y * brick.z);
+        uint sample = oc_local_sample(pages, index, cell);
+        if (words[16u + index] == 0u) {
             float3 edge = 4.f * (float3(brick) + select(step > 0.f, float3(1.f), float3(0.f)));
             float3 cut = select(parallel, float3(3.402823466e38f), (edge - start)*invStep);
             s = max(s + .5f, phase + .5f * floor(2.f * (min(cut.x, min(cut.y, cut.z)) - phase)));
             previous = 0u;
             continue;
         }
-        uint sample = oc_local_sample(words, page, cell);
         if (sample != 0u) {
             uint id = 0xffffffu - ((sample >> 1u) & 0xffffffu);
-            float4 gradient = surfaces[3u*id];
+            float4 gradient = loadAligned<16>(surfaces + 3u*id);
             float3 center = float3(cell) + .5f;
             float d = float(127u - (sample >> 25u)) * ((sample & 1u) != 0u ? -.015625f : .015625f);
             // A compact field checks the footprint at the recovered point,
             // so use the signed normal component even if the sample center
             // lies beyond an edge. Larger fields keep the edge distance.
-            float atCenter = dot(gradient, float4(lower + center * grid.cell, 1.f)) / grid.cell;
+            float atCenter = dot(gradient, float4(center, 1.f));
             if (compact || abs(atCenter-d) < .008f) d = atCenter;
             d += dot(gradient.xyz, p-center);
+            // A narrow band may begin just beyond the first zero. Recover
+            // the empty endpoint of this pair from the adjacent signed
+            // sample, keeping its gradient and the half-cell phase.
+            if (!compact && previous == 0u) {
+                before = d - .5f * dot(gradient.xyz, step);
+                previous = sample;
+            }
             if (previous != 0u && ((d < 0.f) != (before < 0.f))) {
                 float f = before / (before - d);
                 float t = entry + (s - .5f + .5f*f)*dt;
-                uint owner = f < .5f ? previous : sample;
-                uint face = 0xffffffu - ((owner >> 1u) & 0xffffffu);
-                if (t >= ray.org_min.w && t <= closest) {
-                    float4 point = float4(O + t*D, 1.f);
+                if ((compact || abs(t) >= .3f * dt) && t >= ray.org_min.w && t <= closest) {
+                    uint prevID = 0xffffffu - ((previous >> 1u) & 0xffffffu);
+                    uint face = f < .5f ? prevID : id;
+                    // Distance and sign can differ even when both samples
+                    // name the same surface. Only resolve distinct owners.
+                    if (!compact && prevID != id) {
+                        bool front = dot(gradient.xyz,D)<0.f;
+                        bool oldFront = dot(loadAligned<16>(surfaces + 3u*prevID).xyz,D)<0.f;
+                        if (front != oldFront) face = front == (d < 0.f) ? id : prevID;
+                    }
+                    float4 point = float4(start + step * (s - .5f + .5f*f), 1.f);
                     float2 bary;
-                    float radius = grid.cell*tolerance;
-                    bool valid = oc_local_surface(surfaces,face,point,radius,bary);
-                    if (!valid && compact) {
+                    bool valid = oc_local_surface(surfaces, face, point, tolerance, bary);
+                    if (!valid) {
                         // On shared edges a cell-center tie may have chosen
                         // the other chart. Keep t fixed, including for shadow
                         // and alpha queries. Only recover the surface owner.
-                        int3 corner = int3(floor((point.xyz-lower)/grid.cell - .5f));
+                        int3 corner = int3(floor(point.xyz - .5f));
                         [loop] for (uint j = 0u; j < 8u; ++j) {
                             int3 nearCell = corner + int3(uint3(j,j>>1,j>>2)&1u);
                             if (any(uint3(nearCell) >= grid.dims)) continue;
                             uint3 q = uint3(nearCell) >> 2u;
-                            uint addr = words[16u+q.x+bricks.x*(q.y+bricks.y*q.z)];
-                            if (addr == 0u) continue;
-                            uint token = oc_local_sample(words,addr,uint3(nearCell));
+                            uint token = oc_local_sample(pages, q.x+bricks.x*(q.y+bricks.y*q.z), uint3(nearCell));
                             uint candidate = 0xffffffu - ((token >> 1u)&0xffffffu);
                             if (token == 0u || candidate == face) continue;
-                            if (oc_local_surface(surfaces,candidate,point,radius,bary)) {
+                            if (!compact && ((dot(loadAligned<16>(surfaces + 3u*candidate).xyz, D) < 0.f) != (d < 0.f))) continue;
+                            if (oc_local_surface(surfaces, candidate, point, compact ? tolerance : .2f, bary)) {
                                 face = candidate;
                                 valid = true;
                                 break;
@@ -170,7 +198,7 @@ void oc_local_march(uint64_t handle, OCGridInstance object, Ray ray, bool shadow
     }
 }
 
-uint oc_grid_candidates(uint* block, Ray ray, float closest) {
+uint oc_grid_candidates(uint* block, Ray ray, float closest, uint count) {
     float3 lower = ((float3*)block)[0];
     float3 upper = ((float3*)(block + 4))[0];
     float3 invCell = ((float3*)(block + 8))[0];
@@ -191,8 +219,26 @@ uint oc_grid_candidates(uint* block, Ray ray, float closest) {
     float3 error = .001f + 5.e-7f * (abs(O - lower) + max(abs(entry), abs(leave)) * abs(D)) * invCell;
     uint3 first = uint3(clamp(min(start, end) - error, 0.f, 31.f));
     uint3 last = uint3(clamp(max(start, end) + error, 0.f, 31.f));
-    return block[16 + last.x] & block[48 + last.y] & block[80 + last.z] &
-           block[112 + first.x] & block[144 + first.y] & block[176 + first.z];
+    uint mask = block[16 + last.x] & block[48 + last.y] & block[80 + last.z] &
+                block[112 + first.x] & block[144 + first.y] & block[176 + first.z];
+    if (count <= 12u) return mask;
+
+    // The endpoint box is loose on long diagonals through a crowd. An
+    // object hit by the ray must overlap either the prefix or the suffix
+    // at every cut. Reuse the same conservative slab masks for both.
+    // For a small group, iterating the few remaining bits is cheaper.
+    bool3 increasing = start <= end;
+    [unroll] for (uint k = 1u; k < 8u; ++k) {
+        float3 mid = lerp(start, end, float(k) * .125f);
+        uint3 left = uint3(clamp(mid - error, 0.f, 31.f));
+        uint3 right = uint3(clamp(mid + error, 0.f, 31.f));
+        uint3 rising = uint3(block[16 + right.x], block[48 + right.y], block[80 + right.z]);
+        uint3 falling = uint3(block[112 + left.x], block[144 + left.y], block[176 + left.z]);
+        uint3 head = select(increasing, rising, falling);
+        uint3 tail = select(increasing, falling, rising);
+        mask &= (head.x & head.y & head.z) | (tail.x & tail.y & tail.z);
+    }
+    return mask;
 }
 
 TriangleHit oc_grid_trace(uint64_t handle, Ray ray, out float distance, bool shadow) {
@@ -219,7 +265,7 @@ TriangleHit oc_grid_trace(uint64_t handle, Ray ray, out float distance, bool sha
         [loop] for (uint group = 0u; group < scene.count; group += 32u) {
             uint mask;
             if (scene.coarse != 0)
-                mask = oc_grid_candidates((uint*)scene.coarse + (group / 32u) * 208u, ray, closest);
+                mask = oc_grid_candidates((uint*)scene.coarse + (group / 32u) * 208u, ray, closest, scene.count);
             else
                 mask = (1u << scene.count) - 1u;
             [loop] while (mask != 0u) {

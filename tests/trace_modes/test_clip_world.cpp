@@ -65,8 +65,8 @@ void check_grid(const SoftwareSceneData &scene) {
         return value;
     };
 
-    // Decode the voxel layout independently. Every bin is sorted by original
-    // source order and every packed triangle occurs in at least one bin.
+    // Decode the voxel layout independently. Every bin is sorted by packed
+    // index and every packed triangle occurs in at least one bin.
     const uint32_t cells = word(32) * word(36) * word(40);
     const uint32_t references = word(52);
     require(word(44) == 0 && word(48) == triangles && cells && word(64) == 0 &&
@@ -102,6 +102,45 @@ void check_grid(const SoftwareSceneData &scene) {
     std::memcpy(corrupt.data() + start, &invalid, sizeof(invalid));
     expect_error<std::invalid_argument>([&] { (void)detail::ClipWorld(corrupt, scene.index_offset); });
     expect_error<std::invalid_argument>([&] { (void)detail::ClipWorld(scene.bytes, 16); });
+    corrupt = scene.bytes;
+    const uint32_t before_first = 512u; // relative link -1
+    std::memcpy(corrupt.data() + scene.index_offset + offsetof(detail::ClipTriangle, adjacency),
+                &before_first, sizeof(before_first));
+    expect_error<std::invalid_argument>([&] { (void)detail::ClipWorld(corrupt, scene.index_offset); });
+}
+
+void check_chart_order() {
+    // The importer can put both sides of the same diagonal more than
+    // 510 faces apart, and duplicate the positions at a UV seam.
+    constexpr uint32_t count = 640u;
+    std::vector<float3> points;
+    std::vector<Triangle> faces(2u * count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto v = i * 6u;
+        const auto a = make_float3(float(i % 32u), float(i / 32u), 0.f);
+        const auto b = a + make_float3(.5f, 0.f, 0.f), c = a + make_float3(0.f, .5f, 0.f);
+        points.insert(points.end(), {a, b, c, a + make_float3(.5f, .5f, 0.f), c, b});
+        faces[i] = {v, v + 1u, v + 2u};
+        faces[i + count] = {v + 3u, v + 4u, v + 5u};
+    }
+    const std::array meshes{build_software_mesh(points, faces)};
+    const SoftwareInstance item{0, make_float4x4(1.f)};
+    const auto scene = build_software_scene(meshes, std::array{item, item});
+    const detail::ClipWorld world(scene.bytes, scene.index_offset);
+    std::vector<detail::ClipTriangle> packed(world.grid().triangles);
+    require(packed.size() == 4u * count && world.ranges().size() == 2u, "invalid repacked instance spans");
+    std::memcpy(packed.data(), scene.bytes.data() + scene.index_offset, packed.size() * sizeof(packed[0]));
+    std::set<std::pair<uint32_t, uint32_t>> seen;
+    for (uint32_t i = 0; i < packed.size(); ++i) {
+        const auto &face = packed[i];
+        const auto link = face.adjacency & 1023u;
+        require(face.instance == i / (2u * count) && face.primitive < 2u * count &&
+                    seen.emplace(face.instance, face.primitive).second, "lost original chart identity");
+        require(link > 1u && face.adjacency == link, "lost the distant diagonal or linked a boundary");
+        const auto &other = packed.at(i + link - 513u);
+        require(other.instance == face.instance && other.primitive == (face.primitive + count) % (2u * count),
+                "chart crossed an instance or mapped to the wrong primitive");
+    }
 }
 
 void check_backdrop(const detail::ClipWorld &world) {
@@ -174,6 +213,31 @@ void check_spatial_index() {
             return false;
         });
         require(visits == 1, "giant lost outside regular bins");
+    }
+
+    // Check full rebuild against exact overlap, including x=0 and x=63
+    // on a row, a non-dyadic voxel size and the outlier-only level.
+    for (bool giants : {false, true}) {
+        for (float cell : {.5f, .123f}) {
+            constexpr int n = 64;
+            const Coord origin{-32, -5, -32};
+            const auto rows = world.occupied_rows(origin, n, cell, giants);
+            require(rows.size() == n * n, "full-window mask unexpectedly rejected");
+            for (int z = 0; z < n; ++z)
+                for (int y = 0; y < n; ++y)
+                    for (int x = 0; x < n; ++x) {
+                        const Coord offset{x, y, z};
+                        float lo[3], hi[3];
+                        for (int k = 0; k < 3; ++k) {
+                            const auto start = float(origin[k] + offset[k]) * 4.f;
+                            lo[k] = (start - 1.f) * cell;
+                            hi[k] = (start + 5.f) * cell;
+                        }
+                        const bool hit = world.for_each(lo, hi, [](auto, const auto &) { return true; }, giants);
+                        const bool marked = (rows[z * n + y] & (uint64_t{1} << x)) != 0;
+                        require(marked == hit, "full-window occupancy differs from grid query");
+                    }
+        }
     }
 
     // Compare arbitrary and cell-aligned query boxes against a direct scan.
@@ -268,6 +332,7 @@ void check_moves(const detail::ClipWorld &world, int n) {
 int main() try {
     const auto scene = build_world();
     check_grid(scene);
+    check_chart_order();
     check_spatial_index();
     const detail::ClipWorld world(scene.bytes, scene.index_offset);
     check_backdrop(world);

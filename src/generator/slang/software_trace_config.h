@@ -19,6 +19,18 @@ inline bool software_clipmap_enabled() {
     return enabled;
 }
 
+// A process-wide traversal variant. The define is part of the Slang source
+// and cache key. It never changes the layout of an existing scene.
+inline bool software_sdf_fast() {
+    static const bool enabled = [] {
+        const auto *value = std::getenv("OC_SDF_FAST");
+        if (!value || !*value || std::string_view(value) == "0") return false;
+        if (std::string_view(value) == "1") return true;
+        throw std::invalid_argument("OC_SDF_FAST must be 0 or 1");
+    }();
+    return enabled;
+}
+
 inline uint32_t software_sdf_resolution() {
     static const uint32_t resolution = []() -> uint32_t {
         const bool clip = software_clipmap_enabled();

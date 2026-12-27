@@ -7,7 +7,7 @@ struct ClipPush {
     uint3 bricks;
     uint cells;
     float cellSize;
-    uint textureIndex, axis, pad;
+    uint textureIndex, axis, invalidate;
     int3 retainedLo;
     uint removedFirst;
     int3 retainedHi;
@@ -56,11 +56,13 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
                 // (error^2 < 2 + .5^2) still inside radius |c + r|.
                 q = distance2 == 0u ? float((best & 255u) >> 1u) :
                     min(127.f, floor(16.f * max(1.5f, sqrt(float(distance2)))));
-                if ((best & 1u) != 0u) q = -q;
+                // Interpolate magnitudes across sheets. The sign and gradient
+                // remain in the Hermite samples of the surface bricks.
             }
             int3 cell = clip.lower * 4 + int3(group.x, group.y, x - 8u);
             int n = int(clip.cells);
-            uint3 ring = uint3((cell % n + n) % n);
+            uint3 ring = uint3(abs(cell)) % uint(n);
+            ring = select((cell < 0) & (ring != 0u), uint(n) - ring, ring);
             fields[clip.textureIndex][ring] = (128.f + q) * (1.f / 255.f);
         }
     }

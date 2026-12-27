@@ -3,17 +3,17 @@
 // zero moves around the ring.
 struct OCClipLevel {
     float4 grid; // world minimum, cell size
-    uint4 field; // resolution, R8_UNORM image, exterior mode, reserved
-    uint4 ring;  // physical location of logical cell (0,0,0), reserved
+    uint4 field; // resolution, R8_UNORM image, exterior mode, fixed
+    uint4 ring;  // physical origin, mask for extra normal bits
     uint64_t pages;
     uint64_t surfaces;
 };
 
 float2 oc_clip_interval(OCClipLevel level, float3 origin, float3 invDir, bool3 parallel, float2 limits) {
-    // Keep two cells beyond the active box for interpolation and the two
-    // half-cell steps used to detect a local minimum at a level transition.
+    // Keep two guard cells for interpolation and the overlapping samples
+    // at a level transition.
     float3 lo = level.grid.xyz + 2.f * level.grid.w;
-    float3 hi = level.grid.xyz + (float(level.field.x) - 2.f) * level.grid.w;
+    float3 hi = level.grid.xyz + (float(OC_SDF_CELLS) - 2.f) * level.grid.w;
     float3 a = (lo - origin) * invDir, b = (hi - origin) * invDir;
     // Parallel axes either preserve the parent interval or collapse it.
     float3 nearT = select(parallel, select(origin >= lo, limits.xxx, limits.yyy), min(a, b));
@@ -23,93 +23,254 @@ float2 oc_clip_interval(OCClipLevel level, float3 origin, float3 invDir, bool3 p
     return range.x < range.y ? range : limits.yy;
 }
 
-TriangleHit oc_clip_surface(OCClipLevel level, float3 position) {
-    // The repeat sampler and this lookup must wrap at the same texel.
-    uint n = level.field.x;
-    uint3 cell = uint3(clamp(position, 0.f, float(n - 1u))) + level.ring.xyz;
-    cell = min(cell, cell - n); // unsigned, 0 <= cell < 2*n
-    uint3 brick = cell >> 2;
-    uint side = n >> 2;
-    uint index = brick.x + side * (brick.y + side * brick.z);
-    uint page = ((uint*)level.pages)[index];
-    if (page == 0xffffffffu) return oc_trace_miss();
-    uint slot = (cell.x & 3u) + 4u * (cell.y & 3u) + 16u * (cell.z & 3u);
-    // The last 16 words of a page are the update kernel's seed cache.
-    uint* record = ((uint*)level.surfaces) + 208u * page + 3u * slot;
+struct OCClipData {
+    uint64_t charts, exterior, excluded, reserved;
+    float4 lower, upper;
+};
+
+float3 oc_clip_gradient(uint value, uint id, uint detail) {
+    uint2 hi = uint2(value >> 16u, value >> 24u) & 255u;
+    uint2 lo = uint2(id >> 21u, id >> 24u) & detail;
+    float2 e = float2((hi << 3u) | lo) - 1016.f;
+    return float3(e, 1016.f - abs(e.x) - abs(e.y));
+}
+
+// Resolve the chart only at an accepted sampled crossing. Outside the
+// footprint compare errors in world units, including on skinny faces.
+TriangleHit oc_clip_surface(OCClipLevel level, float4* charts, inout uint id, float3 position,
+                           uint seam, out bool again, out uint edgesOut) {
+    again = false;
+    edgesOut = 0u;
+    float3 point = level.grid.xyz + position * level.grid.w;
+    float4* chart = charts + 4u * id;
+    float4 top = loadAligned<16>(chart);
+    float4 base = loadAligned<16>(chart + 1u);
+    float4 right = loadAligned<16>(chart + 3u);
+    float3 delta = point - top.xyz;
+    float3 gb = loadAligned<16>(chart + 2u).xyz, gc = right.xyz;
+    float b = dot(delta, gb), c = dot(delta, gc);
+    float3 bary = float3(1.f-b-c, b, c);
+    float h = dot(delta, base.xyz);
+    if (abs(h) > .065f * level.grid.w) return oc_trace_miss();
+    float2 uv = bary.xy;
+    if (min(bary.x,min(b,c)) < 0.f) {
+        float3 ga = -gb-gc;
+        float3 scale = max(float3(dot(ga,ga),dot(gb,gb),dot(gc,gc)), 1.e-32f);
+        float3 err = min(0.f,bary);
+        float3 violation = err * err / scale;
+        float penalty = max(violation.x,max(violation.y,violation.z));
+        uint edge = violation.x == penalty ? 0u : violation.y == penalty ? 1u : 2u;
+        uint link = (asuint(right.w) >> (10u * edge)) & 1023u;
+        float d2 = penalty + h*h;
+        float limit = level.grid.w * level.grid.w;
+        if (d2 > .36f * limit) return oc_trace_miss();
+        if (d2 > .000144f * limit && seam < 3u && link > 1u) {
+            id += link - 513u;
+            again = true;
+            return oc_trace_miss();
+        }
+        float radius = link == 1u ? .125f : link == 0u ? .024f : .04f;
+        if (d2 > radius * radius * limit) return oc_trace_miss();
+        float3 normal = edge == 0u ? ga : edge == 1u ? gb : gc;
+        float offset = bary[edge] / scale[edge];
+        uv = saturate(bary.xy - offset * float2(dot(normal,ga),dot(normal,gb)));
+        uv = edge == 0u ? float2(0.f,uv.y) : edge == 1u ? float2(uv.x,0.f) : float2(uv.x,1.f-uv.x);
+    }
+    edgesOut = asuint(right.w);
     TriangleHit hit;
-    hit.inst_id = record[0];
-    hit.prim_id = record[1];
-    hit.bary = float2(record[2] & 65535u, record[2] >> 16) * (1.f / 65535.f);
+    hit.inst_id = asuint(top.w);
+    hit.prim_id = asuint(base.w);
+    hit.bary = uv;
     return hit;
 }
 
-TriangleHit oc_clip_march(OCClipLevel level, Ray ray, float invSpeed, float2 interval,
+// Evaluate the two sides of each signed sample together. The two
+// candidate roots are independent, even when the sheets share a cell.
+float oc_clip_crossing(uint encoded, uint id, uint detail, float3 local, float3 dir,
+                       float begin, float end) {
+    float3 g = oc_clip_gradient(encoded, id, detail);
+    float d = float(int(encoded << 16u) >> 16) * (1016.f / 8192.f);
+    float mid = d + dot(g, local);
+    float slope = dot(g, dir);
+    // Interpolate the zero of this sampled linear field within its
+    // support. A parallel sample has no isolated crossing.
+    float t = -mid / slope;
+    return (t >= begin && t <= end && id != 0xffffffffu) ? t : 3.402823466e38f;
+}
+
+// Return only isolated roots in this sample's support and this ray
+// segment, in increasing t. The primary packet wins ties.
+void oc_clip_pair(uint4 samples, uint detail, float3 local, float3 dir, float low, float high,
+                  float anchor, float dt, float nearT, float tmax, bool last, float intervalEnd,
+                  out float2 roots, out uint2 ids) {
+    float a = oc_clip_crossing(samples.y, samples.x, detail, local, dir, low, high);
+    float b = oc_clip_crossing(samples.w, samples.z, detail, local, dir, low, high);
+    float2 time = anchor + dt * float2(a, b);
+    bool2 eligible = abs(time) >= .125f * dt;
+    eligible &= time >= nearT;
+    eligible &= (time <= tmax) & (last | (time < intervalEnd));
+    a = eligible.x ? a : 3.402823466e38f;
+    b = eligible.y ? b : 3.402823466e38f;
+    bool swap = b < a;
+    roots = swap ? float2(b,a) : float2(a,b);
+    ids = swap ? samples.zx : samples.xz;
+}
+
+void oc_clip_order(inout float a, inout float b, inout uint i, inout uint j) {
+    bool swap = b < a;
+    float t = a; a = min(a,b); b = max(t,b);
+    uint k = i; i = swap ? j : i; j = swap ? k : j;
+}
+
+TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invSpeed, float2 interval,
                           bool last, out float distance) {
     distance = 0.f;
     float tmin = max(ray.org_min.w, interval.x);
     float tmax = min(ray.dir_max.w, interval.y);
     float dt = level.grid.w * invSpeed;
     float3 dir = ray.dir_max.xyz * invSpeed;
-    // Anchor the half-cell lattice independently of tmin. An alpha retry
+#ifdef OC_SDF_FAST
+    const float spacing = 1.375f, nearBand = 1.375f, clearance = .4475f;
+#else
+    const float spacing = 1.25f, nearBand = 1.5f, clearance = .375f;
+#endif
+    // Anchor the sampling lattice independently of tmin. An alpha retry
     // advances tmin by one ULP and must not rediscover a shifted root.
     float anchor = clamp(0.f, interval.x, interval.y);
     float3 origin = (ray.org_min.xyz - level.grid.xyz + ray.dir_max.xyz * anchor) / level.grid.w;
-    // One predecessor suffices to bracket a crossing or a minimum on
-    // the first valid lattice point. Keep the lattice fixed for retries.
-    float s = .5f * floor((tmin - anchor) * 2.f / dt) - .5f;
-    float stop = (tmax - anchor) / dt + 1.f;
-    float invN = 1.f / float(level.field.x);
-    float older = 0.f, prev = 0.f;
-    uint history = 0u;
-    // Even a full diagonal uses fewer than four half-steps per grid cell.
-    [loop] for (uint step = 0u; step < 4u * level.field.x && s <= stop; ++step) {
-        // Issue both texture reads before either sample controls the next step.
-        // A jump discards the speculative sample and resets the sign history.
-        float first = s;
-        float2 samples;
-        [unroll] for (uint i = 0u; i < 2u; ++i) {
-            float3 uvw = (origin + float3(level.ring.xyz) + dir * (first + .5f * float(i))) * invN;
-            samples[i] = g_bindless_tex3d[NonUniformResourceIndex(level.field.y)].SampleLevel(uvw, 0).x;
-        }
-        [unroll] for (uint i = 0u; i < 2u; ++i) {
-            if (i != 0u && (s != first + .5f || s > stop)) break;
-            float d = (samples[i] * 255.f - 128.f) * (1.f / 16.f);
-            if (abs(d) >= 1.875f) {
-                // Leave 15 distance quanta and round down to the half-cell
-                // lattice. The near-surface root tests stay unchanged.
-                s += max(.5f, .5f * floor(2.f * (abs(d) - .9375f)));
-                history = 0u;
+    // The R8 texture stores unsigned empty-space bounds. A sheet change
+    // cannot manufacture a sign change in free space. Each near sample
+    // carries a signed scalar and a quantized, voxel-local derivative.
+    float offset = (tmin - anchor) / dt;
+    // Let adjacent samples overlap on thin sheets and at brick edges.
+    // Include the previous sample when replaying a rejected crossing.
+    const float ahead = 1.125f, behind = .75f;
+    float back = ray.org_min.w > interval.x && abs(tmin) >= .124f * dt ? ahead + spacing : 0.f;
+    float first = offset < 0.f ? max(offset - back, (interval.x - anchor) / dt) : max(offset - back, 0.f);
+    float s = spacing * (floor(first / spacing) + .5f);
+    // Replaying the preceding interval may expose the same zero through
+    // a second voxel, or through a smooth neighbor at a shared seam.
+    uint rejected = 0xffffffffu;
+    // Shadow rays and closest hits use exactly the same inclusive
+    // endpoints. The preceding representable t is a retry marker only.
+    float retryT = ray.org_min.w == 0.f ? 0.f :
+        asfloat(asuint(ray.org_min.w) + (ray.org_min.w > 0.f ? 0xffffffffu : 1u));
+    float nearT = tmin == ray.org_min.w ? retryT : tmin;
+    float stop = (tmax - anchor) / dt + .5f * spacing + behind;
+    const uint n = OC_SDF_CELLS, side = n / 4u;
+    const float invN = 1.f / float(n);
+    float3 uv0 = (origin + float3(level.ring.xyz)) * invN;
+    float3 uvD = dir * invN;
+    uint indexMask = level.ring.w != 0u ? 0x001fffffu : 0x07ffffffu;
+    uint shift = uint(dir.x < 0.f)*4u + uint(dir.y < 0.f)*8u + uint(dir.z < 0.f)*16u;
+    uint4* headers = (uint4*)((uint*)level.pages + side * side * side);
+    float3 inv = 4.f / max(abs(dir),1.e-20f);
+    // Each lane parks on its first pending packet. Reconverge at the
+    // surface loop after a short search, without a per-step subgroup
+    // vote. This batches chart reads without sharing per-ray hit state.
+#ifdef OC_SDF_WAVE_RESOLVE
+    const uint window = 3u;
+#else
+    const uint window = 1u;
+#endif
+    uint step = 0u;
+    [loop] while (step < 4u * n && s <= stop) {
+        float2 roots = 3.402823466e38f, extraRoots = 3.402823466e38f;
+        uint2 ids = 0u, extraIds = 0u;
+        uint limit = min(step + window, 4u * n);
+        [loop] while (step < limit && s <= stop) {
+            ++step;
+            float3 p = origin + dir * s;
+            uint3 cell = uint3(clamp(p, 0.f, float(n-1u))) + level.ring.xyz;
+            if ((n & (n - 1u)) == 0u) cell &= n - 1u;
+            else cell = min(cell, cell - n);
+            uint3 brick = cell >> 2u;
+            uint slot = brick.x + side * (brick.y + side * brick.z);
+            uint4 voxels = loadAligned<16>(headers + slot);
+            float sample = g_bindless_tex3d[NonUniformResourceIndex(level.field.y)].SampleLevel(uv0 + uvD * s, 0).x;
+            float bound = (sample * 255.f - 128.f) * (1.f / 16.f);
+            float3 f = frac(p * .25f);
+            uint3 run = voxels.x == 0xffffffffu ? ((voxels.yzw >> shift) & 15u) - 1u : uint3(0u);
+            float3 exit = (float3(run) + select(dir >= 0.f, 1.f-f, f)) * inv;
+            float stride = spacing * max(1.f, ceil(min(exit.x, min(exit.y, exit.z)) / spacing - .0001f));
+            float advance = spacing * floor((bound + clearance) / spacing);
+            if (voxels.x == 0xffffffffu || (voxels.x >= 0x80000000u && bound >= nearBand)) {
+                s += max(voxels.x == 0xffffffffu ? stride : spacing, advance);
                 continue;
             }
-            float candidate = 0.f;
-            bool found = false;
-            if (history > 0u && (prev < 0.f) != (d < 0.f)) {
-                candidate = s - .5f + .5f * (prev / (prev - d));
-                found = true;
-            } else if (history > 1u && (older < 0.f) == (prev < 0.f)) {
-                // Thin surfaces may have no sample on the negative side.
-                float a = abs(older), b = abs(prev), c = abs(d);
-                if (b <= .5f && b < a && b <= c) {
-                    candidate = s - .5f + .25f * (a - c) / (a - 2.f * b + c);
-                    found = true;
+            float start = s - .5f * spacing;
+            float3 local;
+            bool hasExtra = false;
+            uint4 more = 0u;
+            [branch] if (voxels.x >= 0x80000000u) {
+                uint page = voxels.x & 0x7fffffffu;
+                uint offset = (cell.x & 3u) + 4u * (cell.y & 3u) + 16u * (cell.z & 3u);
+                uint4 record = loadAligned<16>((uint4*)level.surfaces + page + offset);
+                uint bit = 1u << (offset & 31u);
+                uint mask = offset < 32u ? voxels.y : voxels.z;
+                uint startRank = offset < 32u ? 0u : countbits(voxels.y);
+                hasExtra = (mask & bit) != 0u;
+                uint4* samples = (uint4*)level.surfaces + page;
+                voxels = record;
+                [branch] if (hasExtra)
+                    more = loadAligned<16>(samples + 64u + startRank + countbits(mask & (bit - 1u)));
+                local = origin - (floor(p) + .5f);
+                stride = spacing;
+            } else {
+                // Sample in a brick-local frame, independent of the first
+                // surviving step. A retry cannot shift the lattice.
+                local = origin - (floor(p * .25f) * 4.f + 2.f);
+            }
+            float low = start - (behind + .00001f), high = start + stride + (ahead + .00001f);
+            oc_clip_pair(voxels, level.ring.w, local, dir, low, high, anchor, dt, nearT, tmax,
+                         last, interval.y, roots, ids);
+            [branch] if (hasExtra) {
+                oc_clip_pair(more, level.ring.w, local, dir, low, high, anchor, dt, nearT, tmax,
+                             last, interval.y, extraRoots, extraIds);
+                // Merge sorted pairs. Both use the original lattice and the
+                // same interval, so a later sheet cannot hide an earlier one.
+                oc_clip_order(roots.y, extraRoots.x, ids.y, extraIds.x);
+                oc_clip_order(roots.x, roots.y, ids.x, ids.y);
+                oc_clip_order(extraRoots.x, extraRoots.y, extraIds.x, extraIds.y);
+                oc_clip_order(roots.y, extraRoots.x, ids.y, extraIds.x);
+            }
+            s += stride;
+            if (roots.x < 3.402823466e38f) break;
+        }
+        // Walk seams and ordered roots. A redirect keeps the sampled
+        // t, including on the second pair and during an alpha retry.
+        uint seam = 0u;
+        uint resolved = ids.x & indexMask;
+        [loop] while (roots.x < 3.402823466e38f) {
+            float candidate = roots.x;
+            float t = anchor + candidate * dt;
+            bool again;
+            uint links;
+            TriangleHit hit = oc_clip_surface(level, charts, resolved, origin + dir * candidate,
+                                               seam, again, links);
+            if (again) {
+                ++seam;
+                continue;
+            }
+            if (hit.inst_id != 0xffffffffu) {
+                bool repeat = resolved == rejected;
+                if (rejected != 0xffffffffu && t - ray.org_min.w < .015625f * dt) {
+                    uint delta = rejected + 513u - resolved;
+                    uint3 edges = uint3(links, links >> 10u, links >> 20u) & 1023u;
+                    repeat = repeat || (delta > 1u && any(edges == delta));
+                }
+                if (t < tmin) rejected = resolved;
+                else if (!repeat) {
+                    distance = t;
+                    return hit;
                 }
             }
-            if (found) {
-                float t = anchor + candidate * dt;
-                // Reject roots on the launch surface. Internal cuts belong to
-                // the next interval, including on subsequent alpha retries.
-                if (abs(t) >= .25f * dt && t >= tmin && t <= tmax && (last || t < interval.y)) {
-                    TriangleHit hit = oc_clip_surface(level, origin + dir * candidate);
-                    if (hit.inst_id != 0xffffffffu) {
-                        distance = t;
-                        return hit;
-                    }
-                }
-            }
-            older = prev;
-            prev = d;
-            ++history;
-            s += .5f;
+            roots = float2(roots.y, extraRoots.x);
+            ids = uint2(ids.y, extraIds.x);
+            extraRoots = float2(extraRoots.y, 3.402823466e38f);
+            extraIds = uint2(extraIds.y, 0u);
+            resolved = ids.x & indexMask;
+            seam = 0u;
         }
     }
     return oc_trace_miss();
@@ -126,7 +287,7 @@ struct OCClipGrid {
     uint surfaces, references, pad0, pad1;
 };
 
-TriangleHit oc_clip_patch_march(float4* fields, uint* refs, uint begin, uint end, Ray ray,
+TriangleHit oc_clip_patch_march(float4* fields, uint64_t excluded, uint* refs, uint begin, uint end, Ray ray,
                                 float invSpeed, float tolerance, float2 interval, out float distance) {
     distance = 0.f;
     float t = interval.x;
@@ -138,6 +299,7 @@ TriangleHit oc_clip_patch_march(float4* fields, uint* refs, uint begin, uint end
         float2 bary = 0.f;
         [loop] for (uint i = begin; i < end; ++i) {
             uint id = refs[i];
+            if (excluded != 0 && (((uint*)excluded)[id >> 5u] & (1u << (id & 31u))) != 0u) continue;
             float4* chart = fields + 4u * id;
             float4 gb = chart[2];
             if (gb.w == 0.f) continue; // detached sheet
@@ -180,10 +342,10 @@ TriangleHit oc_clip_patch_march(float4* fields, uint* refs, uint begin, uint end
 TriangleHit oc_clip_sparse(uint64_t handle, Ray ray, float3 invDir, bool3 parallel,
                            float invSpeed, float2 interval, out float distance) {
     distance = 0.f;
-    uint64_t* exterior = (uint64_t*)(handle + 192u);
-    OCClipGrid grid = *((OCClipGrid*)exterior[0]);
-    float4* fields = (float4*)exterior[1];
-    uint* offsets = (uint*)(exterior[0] + 64u);
+    OCClipData data = *((OCClipData*)(handle + 256u));
+    OCClipGrid grid = *((OCClipGrid*)data.exterior);
+    float4* fields = (float4*)data.charts;
+    uint* offsets = (uint*)(data.exterior + 64u);
     uint* ids = offsets + grid.dims.x * grid.dims.y * grid.dims.z + 1u;
     float stop = min(ray.dir_max.w, interval.y);
     float tolerance = min(1.e-4f, 1.e-5f * grid.cell);
@@ -191,7 +353,7 @@ TriangleHit oc_clip_sparse(uint64_t handle, Ray ray, float3 invDir, bool3 parall
     if (grid.giants != 0u) {
         // Outliers are independent of the regular bins' bounds.
         float start = max(interval.x, min(0.f, ray.org_min.w));
-        best = oc_clip_patch_march(fields, ids, grid.references, grid.references + grid.giants,
+        best = oc_clip_patch_march(fields, data.excluded, ids, grid.references, grid.references + grid.giants,
                                    ray, invSpeed, tolerance, float2(start, stop), distance);
         if (best.inst_id != 0xffffffffu) stop = distance;
     }
@@ -225,7 +387,7 @@ TriangleHit oc_clip_sparse(uint64_t handle, Ray ray, float3 invDir, bool3 parall
         float exitT = min(leave, nextT[axis]);
         if (begin != end && exitT >= ray.org_min.w) {
             float t;
-            TriangleHit hit = oc_clip_patch_march(fields, ids, begin, end, ray, invSpeed,
+            TriangleHit hit = oc_clip_patch_march(fields, data.excluded, ids, begin, end, ray, invSpeed,
                                                     tolerance, float2(enter, exitT), t);
             if (hit.inst_id != 0xffffffffu) {
                 distance = t;
@@ -252,13 +414,33 @@ TriangleHit oc_static_trace(uint64_t handle, Ray ray, out float distance) {
     float2 bounds = float2(-3.402823466e38f, 3.402823466e38f);
     bool3 parallel = direction == 0.f;
     float3 invDir = 1.f / select(parallel, float3(1.f), direction);
-    float2 c = oc_clip_interval(levels[2], origin, invDir, parallel, bounds);
-    uint exterior = levels[2].field.z;
-    if (c.x >= c.y && exterior == 0u) return oc_trace_miss();
-    float2 m = oc_clip_interval(levels[1], origin, invDir, parallel, c);
-    float2 f = oc_clip_interval(levels[0], origin, invDir, parallel, m);
-    int first = exterior != 0u && ray.org_min.w < c.x ? -1 : 0;
-    int last = exterior != 0u && ray.dir_max.w > c.y ? 5 : 4;
+    OCClipData data = *((OCClipData*)(handle + 256u));
+    // Terminate misses at the known world bounds, including the halo
+    // needed to reconstruct a zero crossing near the last surface.
+    float margin = levels[0].grid.w;
+    float3 lower = data.lower.xyz - margin, upper = data.upper.xyz + margin;
+    if (any(parallel & ((origin < lower) | (origin > upper)))) return oc_trace_miss();
+    float3 a = (lower - origin) * invDir, b = (upper - origin) * invDir;
+    float3 lo = select(parallel, bounds.xxx, min(a, b));
+    float3 hi = select(parallel, bounds.yyy, max(a, b));
+    bounds = float2(max(lo.x, max(lo.y, lo.z)), min(hi.x, min(hi.y, hi.z)));
+    if (max(bounds.x, ray.org_min.w) > min(bounds.y, ray.dir_max.w)) return oc_trace_miss();
+    float2 c = bounds, m = bounds, f = bounds;
+    uint exterior = 0u;
+    int first = 2, last = 2;
+    if (levels[0].field.w == 2u) {
+        f = oc_clip_interval(levels[0], origin, invDir, parallel, bounds);
+        first = 1;
+        last = 3;
+    } else if (levels[0].field.w == 0u) {
+        c = oc_clip_interval(levels[2], origin, invDir, parallel, bounds);
+        exterior = levels[2].field.z;
+        if (c.x >= c.y && exterior == 0u) return oc_trace_miss();
+        m = oc_clip_interval(levels[1], origin, invDir, parallel, c);
+        f = oc_clip_interval(levels[0], origin, invDir, parallel, m);
+        first = exterior != 0u && ray.org_min.w < c.x ? -1 : 0;
+        last = exterior != 0u && ray.dir_max.w > c.y ? 5 : 4;
+    }
     float start = c.x;
     [loop] for (int i = first; i <= last; ++i) {
         float2 interval;
@@ -279,7 +461,7 @@ TriangleHit oc_static_trace(uint64_t handle, Ray ray, out float distance) {
         if (index == 3 && exterior == 2u)
             hit = oc_clip_sparse(handle, ray, invDir, parallel, rsqrt(speed2), interval, distance);
         else
-            hit = oc_clip_march(levels[index], ray, rsqrt(speed2), interval,
+            hit = oc_clip_march(levels[index], (float4*)data.charts, ray, rsqrt(speed2), interval,
                                 interval.y == c.y || index == 3, distance);
         if (hit.inst_id != 0xffffffffu) return hit;
     }

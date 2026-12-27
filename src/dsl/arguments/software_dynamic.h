@@ -1,6 +1,7 @@
 #pragma once
 
 #include "software_scene.h"
+#include <array>
 
 namespace ocarina::detail {
 
@@ -34,6 +35,18 @@ struct DynamicGridSource {
     // verified that the parts share a local frame and visibility.
     std::span<const DynamicGridSource> parts{};
 };
+// Private hint from a completed skinning pass. A partial update is only
+// legal on the previous field's lattice with identical ordered face ranges.
+// The bit mask covers the concatenated faces including all extra parts.
+struct PoseGridUpdate {
+    bool bounded{};
+    std::array<float, 3> lower{}, upper{};
+    const DynamicGrid *previous{};
+    std::span<const uint32_t> changed{};
+};
+[[nodiscard]] std::vector<DynamicGrid> update_pose_grids(std::vector<HardwareExecutor::Command> &commands,
+                                                         std::span<const DynamicGridSource> sources,
+                                                         std::span<const PoseGridUpdate> updates);
 // One output per input, including empty meshes. Unrelated actors never
 // share allocations: a paused actor cannot pin another actor's old pose.
 [[nodiscard]] std::vector<DynamicGrid> build_dynamic_grids(std::vector<HardwareExecutor::Command> &commands,

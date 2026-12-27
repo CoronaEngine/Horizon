@@ -41,10 +41,17 @@ trace_mode_test(software.selection $<TARGET_FILE:test-software-trace> --check-se
 set_tests_properties(horizon.trace_mode.software.selection PROPERTIES
     ENVIRONMENT "OC_SOFTWARE_TRACE=;OC_SOFTWARE_BACKEND=;OC_SDF_RESOLUTION=")
 # Exercise the default fallback without inheriting a per-mesh SDF override.
-# The aligned triangle fixtures use the 128-cell clipmap's voxel centers.
 set(software_env "OC_SOFTWARE_TRACE=1;OC_SOFTWARE_BACKEND=;OC_SDF_RESOLUTION=128")
 trace_mode_test(software.dynamic-grid $<TARGET_FILE:test-software-trace> --check-grid)
 set_tests_properties(horizon.trace_mode.software horizon.trace_mode.software.dynamic-grid PROPERTIES ENVIRONMENT "${software_env}")
+# Non-power-of-two clipmap sizes exercise negative world-space ring indices.
+foreach(resolution 80 128 192)
+    trace_mode_test("software.surface-${resolution}" $<TARGET_FILE:test-software-trace> --check-surface)
+    set_tests_properties("horizon.trace_mode.software.surface-${resolution}" PROPERTIES
+        ENVIRONMENT "OC_SOFTWARE_TRACE=1;OC_SOFTWARE_BACKEND=clipmap;OC_SDF_RESOLUTION=${resolution};OC_SDF_FAST=0")
+endforeach()
+trace_mode_test(software.surface-fast $<TARGET_FILE:test-software-trace> --check-surface)
+set_tests_properties(horizon.trace_mode.software.surface-fast PROPERTIES ENVIRONMENT "${software_env};OC_SDF_FAST=1")
 trace_mode_test(software.sdf-mesh $<TARGET_FILE:test-sdf-mesh>)
 trace_mode_test(software.sdf $<TARGET_FILE:test-software-trace>)
 trace_mode_test(software.clip-world $<TARGET_FILE:test-clip-world>)

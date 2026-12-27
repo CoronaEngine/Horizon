@@ -62,8 +62,13 @@ string shader_defines(const SlangCompilerConfig &config, const ShaderCompileOpti
         "#define OC_WORKGROUP_X {}\n#define OC_WORKGROUP_Y {}\n#define OC_WORKGROUP_Z {}\n",
         int(mode == ShaderExecutionMode::ComputeRayQuery), int(mode == ShaderExecutionMode::RayTracingPipeline),
         int(mode == ShaderExecutionMode::ComputeSoftwareTrace), group.x, group.y, group.z);
-    if (mode == ShaderExecutionMode::ComputeSoftwareTrace && detail::software_clipmap_enabled())
-        defines += "#define OC_SOFTWARE_CLIPMAP 1\n";
+    if (mode == ShaderExecutionMode::ComputeSoftwareTrace && detail::software_clipmap_enabled()) {
+        // Bake the process-wide lattice size into the shader and its cache key.
+        defines += ocarina::format("#define OC_SOFTWARE_CLIPMAP 1\n#define OC_SDF_CELLS {}u\n",
+                                   detail::software_sdf_resolution());
+        if (detail::software_sdf_fast()) defines += "#define OC_SDF_FAST 1\n";
+        if (config.supports_warp32) defines += "#define OC_SDF_WAVE_RESOLVE 1\n";
+    }
     if (fma_mode == Float32FmaMode::Native ||
         (fma_mode == Float32FmaMode::Auto && config.supports_native_float32_fma))
         defines += "#define OC_NATIVE_FLOAT32_FMA 1\n";

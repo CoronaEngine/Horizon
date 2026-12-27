@@ -13,7 +13,9 @@ struct ClipPush {
     uint32_t first;
     uint32_t bricks[3], cells;
     float cell_size;
-    uint32_t texture, axis, pad;
+    // invalidate bits 0..2 are refresh, outliers only and fine normals.
+    // Bits 3..31 hold the number of additional uint4s per physical page.
+    uint32_t texture, axis, invalidate;
     int32_t retained_lo[3];
     uint32_t removed_first;
     int32_t retained_hi[3];

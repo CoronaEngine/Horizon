@@ -5,8 +5,11 @@
 #include "generator/slang/software_trace_config.h"
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <utility>
