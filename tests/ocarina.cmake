@@ -125,6 +125,8 @@ ocarina_add_test(test-trace-requirements CATEGORY codegen SOURCES
     codegen/test_trace_requirements.cpp)
 ocarina_add_test(test-sdf-wavefront CATEGORY codegen SOURCES
     codegen/test_sdf_wavefront.cpp)
+ocarina_add_test(test-sdf-wavefront-di CATEGORY codegen SOURCES
+    codegen/test_sdf_wavefront_di.cpp)
 ocarina_add_test(test-shader-argument-pack CATEGORY codegen SOURCES codegen/test_shader_argument_pack.cpp)
 ocarina_add_test(test-shader-parameter-policy GPU CATEGORY codegen SOURCES codegen/test_shader_parameter_policy.cpp)
 ocarina_add_test(test-slang-conversions GPU CATEGORY codegen SOURCES codegen/test_slang_conversions.cpp)

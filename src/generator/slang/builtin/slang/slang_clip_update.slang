@@ -418,7 +418,8 @@ groupshared uint lowest, highest, mixed, occupiedPairs;
 static const uint maxParents = 18u;
 groupshared uint4 support[64];
 groupshared uint parents[maxParents];
-groupshared uint urgent[2], fallback[2], admitted[2];
+groupshared uint tiers[8], admitted[2];
+groupshared uint2 border[3 * maxParents];
 
 // Page numbers remain stable when a level grows. Only the builder needs
 // the allocation stride; mixed headers expose the absolute uint4 offset.
@@ -444,22 +445,75 @@ float3 coarseGradient(Triangle* triangles, uint id) {
     return cross(tri.b-tri.a, tri.c-tri.a);
 }
 
-void recordBrick(uint4* headers, uint slot, uint page, uint lane, int3 brick, uint a, uint b, Surface c, Surface d, float3 p) {
+// Give a real extra layer priority over tessellation on one smooth chart.
+// Classify in the original orientation, before folding the octahedral normal.
+bool independentSheet(Surface s, float3 normal, float origin, float band2) {
+    if (s.id == 0xffffffffu || s.d2 > band2) return false;
+    if (dot(normal, normalize(s.gradient)) < .99f) return true;
+    return abs(dot(normal, ((Triangle*)clip.triangles)[s.id].a) - origin) > .003f * clip.cellSize;
+}
+
+// The neighbor page may belong to another slab or to a previous ring turn.
+// Sample the shared face directly from the immutable construction grid instead.
+// Never depend on the order of work groups, or on which window was resident.
+uint2 faceCandidates(float3 p, uint4 known) {
+    Grid grid = *((Grid*)clip.grid);
+    uint* offsets = (uint*)(clip.grid + 64u);
+    uint* refs = offsets + (grid.dims.x * grid.dims.y * grid.dims.z + 1u);
+    Triangle* source = (Triangle*)clip.triangles;
+    uint first = 0u, count = 0u;
+    if ((clip.invalidate & 2u) == 0u && grid.references != 0u) {
+        uint3 cell = uint3(clamp((p - grid.lo) * grid.invCell, 0.f, float3(grid.dims - 1u)));
+        uint bin = cell.x + grid.dims.x * (cell.y + grid.dims.y * cell.z);
+        first = offsets[bin];
+        count = offsets[bin + 1u] - first;
+    }
+    // Bound work even for a bin with millions of references. The coarse
+    // distance and the original four sheets always use the full reduction.
+    uint stride = max(1u, (count + 63u) / 64u);
+    uint bins = (count + stride - 1u) / stride;
+    float2 scores = .75f * clip.cellSize * clip.cellSize;
+    uint2 ids = 0xffffffffu;
+    [loop] for (uint j = 0u; j < bins + grid.giants; ++j) {
+        uint id = refs[j < bins ? first + j * stride : grid.references + (j - bins)];
+        if (any(known == id) || excluded(id)) continue;
+        Surface s = emptySurface(scores.y);
+        consider(source[id], id, p, s.d2, s.side, s.id, s.gradient);
+        if (s.id == 0xffffffffu) continue;
+        if (s.d2 < scores.x) {
+            scores = float2(s.d2, scores.x);
+            ids = uint2(id, ids.x);
+        } else {
+            scores.y = s.d2;
+            ids.y = id;
+        }
+    }
+    return ids;
+}
+
+void recordBrick(uint4* headers, uint slot, uint page, uint lane, int3 brick, Surface first, Surface second, Surface c, Surface d) {
+    uint a = first.id, b = second.id;
     if (lane == 0u) {
         lowest = 0xffffffffu;
         highest = 0u;
         mixed = 0u;
         occupiedPairs = 0u;
-        urgent[0] = urgent[1] = fallback[0] = fallback[1] = admitted[0] = admitted[1] = 0u;
+        admitted[0] = admitted[1] = 0u;
     }
+    if (lane < 8u) tiers[lane] = 0u;
     GroupMemoryBarrierWithGroupSync();
     uint word = lane >> 5u;
     uint bit = 1u << (lane & 31u);
-    bool risk = c.id != 0xffffffffu && c.d2 <= 1.265625f * clip.cellSize * clip.cellSize;
+    float cell2 = clip.cellSize * clip.cellSize;
+    float band2 = 1.265625f * cell2;
+    bool risk = c.id != 0xffffffffu && c.d2 <= band2;
+    uint tier = 0u;
     if (risk) {
-        // A deterministic nearer tier gets priority when a page is full.
-        if (c.d2 <= .5625f * clip.cellSize * clip.cellSize) InterlockedOr(urgent[word], bit);
-        else InterlockedOr(fallback[word], bit);
+        float3 n = normalize(first.gradient);
+        float origin = dot(n, ((Triangle*)clip.triangles)[a].a);
+        bool distinct = independentSheet(c, n, origin, band2) || independentSheet(d, n, origin, band2);
+        tier = (c.d2 <= .5625f * cell2 ? 0u : 2u) + (distinct ? 0u : 1u);
+        InterlockedOr(tiers[2u * tier + word], bit);
     }
     // One bit per adjacent x pair. Include any potential child, even
     // when it ultimately loses the second-stage allocation competition.
@@ -471,10 +525,9 @@ void recordBrick(uint4* headers, uint slot, uint page, uint lane, int3 brick, ui
     }
     GroupMemoryBarrierWithGroupSync();
     if (risk) {
-        uint2 nearMask = uint2(urgent[0], urgent[1]);
-        uint2 farMask = uint2(fallback[0], fallback[1]);
-        uint rank = c.d2 <= .5625f * clip.cellSize * clip.cellSize ? lowerCount(nearMask, lane) :
-            countbits(nearMask.x) + countbits(nearMask.y) + lowerCount(farMask, lane);
+        uint rank = lowerCount(uint2(tiers[2u*tier], tiers[2u*tier + 1u]), lane);
+        [unroll] for (uint i = 0; i < 3u; ++i)
+            if (i < tier) rank += countbits(tiers[2u*i]) + countbits(tiers[2u*i + 1u]);
         if (rank < min(extraCapacity() >> 3u, maxParents)) InterlockedOr(admitted[word], bit);
     }
     if ((a != 0xffffffffu && a != lowest && a != highest) ||
@@ -487,11 +540,28 @@ void recordBrick(uint4* headers, uint slot, uint page, uint lane, int3 brick, ui
         parents[lowerCount(extra, lane)] = lane;
     }
     GroupMemoryBarrierWithGroupSync();
-    // Query a compact, brick-local stencil once at build time. Each child
+    uint parentCount = countbits(extra.x) + countbits(extra.y);
+    // One additional face probe serves four octants. Only saturated
+    // stencils can be missing a fifth candidate at the brick boundary.
+    if (lane < 3u * parentCount) {
+        uint parent = parents[lane / 3u];
+        uint axis = lane % 3u;
+        int3 cell = int3(parent, parent>>2u, parent>>4u) & 3;
+        int sign = cell[axis] == 0 ? -1 : (cell[axis] == 3 ? 1 : 0);
+        uint2 ids = 0xffffffffu;
+        if (sign != 0 && support[parent].w != 0xffffffffu) {
+            float3 p = float3(brick*4 + cell) + .5f;
+            p[axis] += .5f * float(sign);
+            ids = faceCandidates(p * clip.cellSize, support[parent]);
+        }
+        border[lane] = ids;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // Query a compact stencil once at build time. Each child
     // carries up to two samples not already in the parent's first pair.
     // Rank at the child center but encode relative to the parent so that
     // crossing a subcell boundary never changes the root of a shared sheet.
-    uint fineCount = 8u * (countbits(extra.x) + countbits(extra.y));
+    uint fineCount = 8u * parentCount;
     Triangle* source = (Triangle*)clip.triangles;
     [loop] for (uint index = lane; index < fineCount; index += 64u) {
         uint parent = parents[index >> 3u];
@@ -503,8 +573,11 @@ void recordBrick(uint4* headers, uint slot, uint page, uint lane, int3 brick, ui
         Surface x = emptySurface(4.f * clip.cellSize * clip.cellSize), y = x;
         [loop] for (uint k = 0u; k < 8u; ++k) {
             int3 near = cell + direction * (int3(k, k >> 1u, k >> 2u) & 1);
-            if (any(uint3(near) >= 4u)) continue;
-            uint4 ids = support[near.x + 4 * near.y + 16 * near.z];
+            uint4 ids;
+            if (any(uint3(near) >= 4u)) {
+                if (countbits(k) != 1u) continue;
+                ids = uint4(border[3u * (index >> 3u) + uint(firstbitlow(k))], 0xffffffffu, 0xffffffffu);
+            } else ids = support[near.x + 4 * near.y + 16 * near.z];
             [loop] for (uint j = 0u; j < 4u; ++j) {
                 uint id = ids[j];
                 if (id == 0xffffffffu || any(id == ignore) || id == x.id || id == y.id) continue;
@@ -717,7 +790,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : 
             reserveSheet(third, picked, c, d);
             reserveSheet(fourth, picked, c, d);
         }
-        recordBrick(headers, slot, page, lane, brick, nearest.id, other.id, c, d, p);
+        recordBrick(headers, slot, page, lane, brick, nearest, other, c, d);
         uint4 value = encodePair(nearest.id, nearest.gradient, other.id, other.gradient, p, 2.75f);
         value.x |= q << 27u;
         ((uint4*)clip.surfaces)[pageBase(page) + lane] = value;

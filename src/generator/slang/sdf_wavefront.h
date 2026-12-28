@@ -20,7 +20,7 @@ using Names = std::set<Text>;
 using Types = std::map<Text, Text>;
 struct Program {
     Text source;
-    std::array<Text, 6> entries;
+    std::vector<Text> entries;
 };
 
 namespace lowering {
@@ -37,23 +37,81 @@ inline Names combine(Names a, const Names &b) {
     a.insert(b.begin(), b.end());
     return a;
 }
+struct Calls {
+    Names byValue;
+    std::map<Text, std::vector<bool>> outputs;
+    explicit Calls(std::string_view declarations) {
+        for (size_t p = 0; (p = declarations.find("function_", p)) != Text::npos; ++p) {
+            const auto begin = declarations.find('(', p);
+            if (begin == Text::npos) break;
+            const auto end = declarations.find(')', begin);
+            if (end == Text::npos) break;
+            auto params = declarations.substr(begin + 1, end - begin - 1);
+            if (end + 1 >= declarations.size() || declarations[end + 1] != '{' ||
+                params.find('(') != Text::npos) continue;
+            const Text name(declarations.substr(p, begin - p));
+            if (params.find("ref") == Text::npos && params.find("out") == Text::npos) {
+                byValue.insert(name);
+                continue;
+            }
+            // Function::append_output_argument and mapping_output_argument
+            // generate these hidden references for a callee's local results.
+            // Parameters are separated by a newline, including matrix types.
+            auto &slots = outputs[name];
+            for (;;) {
+                const auto comma = params.find(",\n");
+                const auto param = params.substr(0, comma);
+                slots.push_back(param.starts_with("__ref ") &&
+                                (param.ends_with("_pass") || param.ends_with("_output")));
+                if (comma == Text::npos) break;
+                params.remove_prefix(comma + 2);
+            }
+        }
+    }
+};
 struct Use {
-    Names read, written, passed;
-    void scan(const Text &s) {
-        // All generated locals have the form v<decimal>. Treat arguments of
-        // any user callable as possibly inout. Include component stores.
-        const bool call = s.find("function_") != Text::npos;
+    Names read, written, passed, generated;
+    void scan(const Text &s, const Calls *calls = nullptr, Names *defined = nullptr) {
+        // Generated locals have the form v<decimal>. Unknown callables can
+        // modify any argument. A component store preserves other components.
+        const size_t fn = s.find("function_");
+        const auto begin = fn == Text::npos ? Text::npos : s.find('(', fn);
+        const auto callee = begin == Text::npos ? Text{} : s.substr(fn, begin - fn);
+        const bool call = fn != Text::npos && (!calls || s.find("function_", fn + 1) != Text::npos ||
+                                              !calls->byValue.contains(callee));
+        if (calls && call && fn == 0 && s.ends_with(");") && begin != Text::npos &&
+            s.find('(', begin + 1) == Text::npos) {
+            auto it = calls->outputs.find(callee);
+            if (it != calls->outputs.end() &&
+                it->second.size() == 1u + static_cast<size_t>(std::count(s.begin(), s.end(), ','))) {
+                size_t pos = begin + 1;
+                for (bool output : it->second) {
+                    auto end = s.find_first_of(",)", pos);
+                    if (output) {
+                        const auto arg = s.substr(pos, end - pos);
+                        if (!read.contains(arg) && !written.contains(arg)) generated.insert(arg);
+                    }
+                    pos = end + 1;
+                }
+            }
+        }
+        Text assigned;
         for (size_t i = 0; (i = s.find('v', i)) != Text::npos; ++i) {
             if ((i && identifier(s[i - 1])) || !digit(s[i + 1])) continue;
             size_t end = i + 2;
             while (digit(s[end])) ++end;
             if (identifier(s[end])) continue;
             auto name = s.substr(i, end - i);
-            read.insert(name);
-            if (call) passed.insert(name);
-            if ((i == 0 && (s[end] == '[' || s[end] == '.' ||
-                                    s.compare(end, 3, " = ") == 0))) written.insert(name);
+            if (defined && i == 0 && s.compare(end, 3, " = ") == 0)
+                assigned = name;
+            else if (!defined || !defined->contains(name))
+                read.insert(name);
+            if (call && i > fn) passed.insert(name);
+            if (i == 0 && (s[end] == '[' || s[end] == '.' || s.compare(end, 3, " = ") == 0))
+                written.insert(name);
         }
+        // Read the RHS first, including self-assignment.
+        if (!assigned.empty()) defined->insert(assigned);
     }
 };
 struct Field { Text name, kind, expr; };
@@ -138,12 +196,29 @@ struct Columns {
     }
 };
 
+// Two live counts followed by two VkDispatchIndirectCommand triples. Each
+// producer clears only the opposite slot, after its previous consumer.
+inline Text reset_queue(unsigned slot) {
+    const unsigned arg = 2 + 3 * slot;
+    return "if(wfPixel==0u){wfQueue[" + std::to_string(slot) + "]=0u;wfQueue[" +
+           std::to_string(arg) + "]=0u;wfQueue[" + std::to_string(arg + 1) +
+           "]=1u;wfQueue[" + std::to_string(arg + 2) + "]=1u;}\n";
+}
 inline Text enqueue(unsigned slot, const Text &ray) {
-    // Enqueue can follow divergent exits. Vulkan does not guarantee that a
-    // subgroup will reconverge after electing a leader in this control flow.
-    return "{ uint wfIndex; InterlockedAdd(wfQueue[" + std::to_string(slot) + "],1u,wfIndex);"
-           "wfData[wfCount+wfIndex]=wfPixel;"
-           "((float4*)wfData)[2u*wfCount+wfIndex]=" + ray + ".org_min;"
+    // Called at a uniform exit, even for inactive paths and padding lanes.
+    // One 32-lane subgroup reserves a contiguous span in lane order. Publish
+    // its upper bound directly so no CPU readback or count kernel is needed.
+    return "GroupMemoryBarrierWithGroupSync();\n"
+           "uint wfN=WaveActiveCountBits(wfIssued);\n"
+           "uint wfOffset=WavePrefixCountBits(wfIssued);\n"
+           "uint wfBase=0u;\n"
+           "if(WaveIsFirstLane() && wfN!=0u){\n"
+           "InterlockedAdd(wfQueue[" + std::to_string(slot) + "],wfN,wfBase);\n"
+           "InterlockedMax(wfQueue[" + std::to_string(2 + slot * 3) + "],(wfBase+wfN+31u)>>5u);}\n"
+           "wfBase=WaveReadLaneFirst(wfBase);\n"
+           "if(wfIssued){ uint wfIndex=wfBase+wfOffset;\n"
+           "wfData[wfCount+wfIndex]=wfPixel;\n"
+           "((float4*)wfData)[2u*wfCount+wfIndex]=" + ray + ".org_min;\n"
            "((float4*)wfData)[3u*wfCount+wfIndex]=" + ray + ".dir_max; }\n";
 }
 inline Text dequeue(unsigned slot) {
@@ -172,7 +247,8 @@ inline Program generate(const Text &source) {
                      "#define OC_SDF_WAVE_RESOLVE 1\n", "#define OC_SOFTWARE_TRACE 1\n"})
         require(source.find(key) != Text::npos);
     for (auto op : {"GroupMemoryBarrier", "Interlocked", "GroupSync", "groupshared", "WaveActive",
-                    "WaveRead", "WavePrefix", "oc_warp_", "oc_atomic_", "oc_barrier", "discard;"})
+                    "WaveRead", "WavePrefix", "WaveGet", "WaveIs", "WaveMatch", "QuadRead",
+                    "oc_warp_", "oc_atomic_", "oc_barrier", "discard;"})
         require(source.find(op) == Text::npos);
     auto label = source.find("[shader(\"compute\")]");
     require(label != Text::npos && source.find("[shader(", label + 1) == Text::npos);
@@ -248,7 +324,12 @@ inline Program generate(const Text &source) {
         } else if (s == "break;" || s == "continue;") {
             if (std::none_of(scopes.begin(), scopes.end(), [&](Scope k) {
                     return k == Loop || (k == Switch && s == "break;");
-                })) exits.push_back(i);
+                })) {
+                // A rewritten continue exits the synthetic producer loop.
+                // A surrounding switch would intercept that break.
+                require(std::find(scopes.begin(), scopes.end(), Switch) == scopes.end());
+                exits.push_back(i);
+            }
         }
         if (s.find("oc_trace_closest(") != Text::npos) {
             require(scopes.size() == 1 && scopes.front() == Block);
@@ -275,18 +356,46 @@ inline Program generate(const Text &source) {
     require(lines[closest-6] == reuse + " = false;" && lines[closest+1].starts_with("v") &&
             lines[closest+2] == "};" && types[reuse] == "bool");
     Use before, front, back, post, preTrace;
+    const Calls calls(std::string_view(source).substr(0, label));
+    // Definitions can dominate reads inside one branch without escaping it.
+    // Never propagate them out of a conditional, a case or a possibly empty loop.
+    std::vector<Names> defined(1);
+    Names frontDefined, backDefined;
     int reuseWrites = 0;
     for (size_t i = init; i < lines.size(); ++i) {
         auto &s = lines[i];
         require(s.find("return") == Text::npos && s.find("oc_dispatch_thread_id") == Text::npos);
+        // Only plain assignments and the generator's loop increment are
+        // modeled. Refuse new syntax before discarding a possibly live value.
+        if (s[0] == 'v' && digit(s[1])) require(s.find(" = ") != Text::npos);
+        require(s.find("++") == Text::npos && s.find("--") == Text::npos);
+        if (s.starts_with("} else")) require(s == "} else {");
         if (s.starts_with(reuse + " = ")) {
             require((i < loop && s == reuse + " = true;") || i == closest - 6);
             ++reuseWrites;
         }
-        if (i < loop) before.scan(s);
-        else if (i < cut) front.scan(s);
-        else if (i < end) back.scan(s);
-        else post.scan(s);
+        if (i < loop) before.scan(s, &calls);
+        else if (i == loop) front.scan(s);
+        else if (i >= inner && i != end) {
+            if (s == "};" || s == "}" || s == "} else {") {
+                if (i + 1 == lines.size()) break;
+                require(defined.size() > 1);
+                defined.pop_back();
+            }
+            if (s.starts_with("case ") || s.starts_with("default:")) {
+                require(defined.size() > 1);
+                defined.back() = defined[defined.size() - 2];
+            }
+            if (i == exits[0]) frontDefined = defined.front();
+            if (i == exits[2]) backDefined = defined.front();
+            auto &region = i < cut ? front : i < end ? back : post;
+            region.scan(s, &calls, &defined.back());
+            if (s.ends_with("{")) defined.push_back(defined.back());
+            if (i + 1 == cut || i + 1 == end) {
+                require(defined.size() == 1);
+                defined.front().clear();
+            }
+        }
         if (inner <= i && i < closest) preTrace.scan(s);
     }
     require(reuseWrites == 2 && !preTrace.read.contains(ray));
@@ -294,8 +403,12 @@ inline Program generate(const Text &source) {
 
     Names live = intersect(outer, combine(combine(front.read, back.read), post.read));
     live = intersect(live, combine(before.written, combine(front.written, back.written)));
-    // Function-only temporaries local to the second half are regenerated
-    // by their calls. Keep any output that can escape to another section.
+    // A single section can carry an inout across iterations even without
+    // any explicit assignment. Only hidden outputs can be regenerated.
+    for (const auto *part : {&front, &back})
+        for (auto &name : part->passed)
+            if (outer.contains(name) && part->read.contains(name) && !part->generated.contains(name))
+                live.insert(name);
     live = combine(live, intersect(outer, intersect(front.passed, combine(back.read, post.read))));
     live = combine(live, intersect(outer, intersect(back.passed, combine(front.read, post.read))));
     front.written = combine(front.written, front.passed);
@@ -306,8 +419,13 @@ inline Program generate(const Text &source) {
     Names frontOut = intersect(live, front.written), backOut = intersect(live, back.written);
     backOut.insert(counter);
     const Names finishIn = intersect(post.read, live);
-    const Names frontIn = intersect(live, front.read);
-    const Names backIn = combine(intersect(live, back.read), {counter, limit, ray});
+    auto inputs = [&](const Use &part, const Names &outputs, const Names &unconditional) {
+        Names need = intersect(live, part.read);
+        for (auto &v : outputs) if (!unconditional.contains(v)) need.insert(v);
+        return need;
+    };
+    const Names frontIn = inputs(front, frontOut, frontDefined);
+    const Names backIn = combine(inputs(back, backOut, backDefined), {counter, limit, ray});
     const Names frontBreak = intersect(frontOut, finishIn), backBreak = intersect(backOut, finishIn);
     const Names restart = combine(frontOut, {counter});
     Columns layout(types, {live, frontOut, cross, backOut, frontBreak, backBreak, restart});
@@ -322,8 +440,8 @@ inline Program generate(const Text &source) {
         Text r;
         for (size_t i = begin; i < stop; ++i) {
             if (std::find(exits.begin(), exits.end(), i) != exits.end()) {
-                if (lines[i] == "break;") r += "{\n" + store(breaking) + "wfData[wfPixel]=0u; return; }\n";
-                else r += "{\n" + advance + store(restart) + "wfData[wfPixel]=" + more + "?4u:0u; return; }\n";
+                if (lines[i] == "break;") r += "{\n" + store(breaking) + "wfData[wfPixel]=0u; break; }\n";
+                else r += "{\n" + advance + store(restart) + "wfData[wfPixel]=" + more + "?4u:0u; break; }\n";
             } else if (i == closest) {
                 r += "{ uint4 wfHit=((uint4*)wfData)[wfCount+wfPixel];\n" +
                      hit + ".inst_id=wfHit.x;" + hit + ".prim_id=wfHit.y;" + hit + ".bary=asfloat(wfHit.zw); }\n";
@@ -335,36 +453,45 @@ inline Program generate(const Text &source) {
     };
     const Text decls = join(header, init), locals = join(loop + 1, inner);
     Program out;
-    out.entries = {"oc_sdf_v1_init_" + std::to_string(layout.stride()), "oc_sdf_v1_front", "oc_sdf_v1_shadow",
-                   "oc_sdf_v1_back", "oc_sdf_v1_closest", "oc_sdf_v1_finish"};
+    out.entries = {"oc_sdf_v2_init_" + std::to_string(layout.stride()), "oc_sdf_v2_front", "oc_sdf_v2_shadow",
+                   "oc_sdf_v2_back", "oc_sdf_v2_closest", "oc_sdf_v2_finish"};
     out.source = source;
     out.source.insert(push + Text("    uint group_base_z;\n").size(), "    uint64_t wfAddress;\n    uint wfCount;\n");
     auto emit = [&](size_t stage, const Text &body) {
-        Text prefix = join(0, header);
+        const bool query = stage == 2 || stage == 4;
+        const bool producer = stage == 1 || stage == 3;
+        // Query dispatches are one-dimensional. Producer exits leave only
+        // this synthetic loop, so inactive threads still reach the ballot.
+        Text prefix = join(0, 7) + (producer || query ? Text{} : lines[7] + "\n") + join(8, header);
         prefix.replace(prefix.find("void main("), 10, "void " + out.entries[stage] + "(");
         out.source += "\n" + prefix +
             "uint* wfQueue=(uint*)oc_push.wfAddress;\n"
-            "uint* wfData=wfQueue+4u;\n"
-            "uint wfCount=oc_push.wfCount;\n"
-            "uint wfPixel=oc_dispatch_thread_id.x+oc_dispatch_thread_id.y*d_dim.x;\n" +
-            body + "}\n";
+            "uint* wfData=wfQueue+8u;\n"
+            "uint wfCount=oc_push.wfCount;\n";
+        out.source += query ? "uint wfPixel=oc_dispatch_thread_id.x;\n" :
+            "uint wfPixel=oc_dispatch_thread_id.x+oc_dispatch_thread_id.y*d_dim.x;\n";
+        if (producer)
+            out.source += "bool wfIssued=false; Ray wfPending=(Ray)0;\ndo {\nif(any(d_idx>=d_dim)) break;\n";
+        out.source += body;
+        if (producer)
+            out.source += "} while(false);\n" + enqueue(stage == 1 ? 1 : 0, "wfPending");
+        out.source += "}\n";
     };
-    emit(0, join(header, loop) + store(live) + "wfData[wfPixel]=uint(" + more + ");\n"
-        "if(wfPixel==0u){wfQueue[0]=0u;wfQueue[1]=0u;}\n");
+    emit(0, join(header, loop) + store(live) + "wfData[wfPixel]=uint(" + more + ");\n" + reset_queue(1));
     // A producer may only clear the counter of the opposite queue after
     // consumption. No workgroup can assume that another group ran first.
-    emit(1, "if(wfPixel==0u) wfQueue[0]=0u;\nif(wfData[wfPixel]!=1u) return;\n" +
-        decls + locals + load(frontIn) + "bool wfIssued=false; Ray wfPending;\n" +
+    emit(1, reset_queue(0) + "if(wfData[wfPixel]!=1u) break;\n" +
+        decls + locals + load(frontIn) +
         section(inner, cut, frontBreak) + store(frontOut) + store(cross) +
-        "wfData[wfPixel]=wfIssued?3u:(" + occluded + "?5u:2u);\nif(wfIssued)" + enqueue(1, "wfPending"));
+        "wfData[wfPixel]=wfIssued?3u:(" + occluded + "?5u:2u);\n");
     emit(2, dequeue(1) + "wfData[2u*wfCount+wfPixel]=uint(oc_trace_occlusion(" + accel + ",wfRay));\n");
-    emit(3, "if(wfPixel==0u) wfQueue[1]=0u;\nuint wfPart=wfData[wfPixel];\n"
+    emit(3, reset_queue(1) + "uint wfPart=wfData[wfPixel];\n"
             "if(wfPart==4u){ Ray " + ray + ";\n" + load({ray}) + "wfData[wfPixel]=1u;\n" +
-        enqueue(0, ray) + "return;}\nif(wfPart<2u)return;\n" +
+        "wfPending=" + ray + "; wfIssued=true; break;}\nif(wfPart<2u)break;\n" +
         decls + locals + load(backIn) + load(cross) +
         occluded + "=wfPart==5u || (wfPart==3u && wfData[2u*wfCount+wfPixel]!=0u);\n" +
         section(cut, end, backBreak) + advance + store(backOut) +
-        "wfData[wfPixel]=uint(" + more + ");\nif" + more + enqueue(0, ray));
+        "wfData[wfPixel]=uint(" + more + ");\nwfIssued=" + more + "; wfPending=" + ray + ";\n");
     emit(4, dequeue(0) + "TriangleHit wfAnswer=oc_trace_closest(" + accel + ",wfRay);\n"
         "((uint4*)wfData)[wfCount+wfPixel]=uint4(wfAnswer.inst_id,wfAnswer.prim_id,asuint(wfAnswer.bary));\n");
     // The number of split iterations is only a scheduling budget. Continue

@@ -108,6 +108,7 @@ void main(uint3 oc_dispatch_thread_id : SV_DispatchThreadID, uint3 oc_group_id_i
 void check_stages() {
     auto program = lower(string(kernel));
     check(program.has_value(), "eligible loop rejected");
+    check(program->entries.size() == 6, "incorrect number of GI entry points");
     string_view source = program->source;
     check(source.find(kernel.substr(kernel.find("[shader("))) != string_view::npos, "direct entry changed");
     std::array<string_view, 6> stages;
@@ -119,6 +120,15 @@ void check_stages() {
     }
     const auto &[init, front, shadow, back, closest, finish] = stages;
     auto has = [](string_view stage, string_view text) { return stage.find(text) != string_view::npos; };
+    for (auto producer : {front, back}) {
+        check(!has(producer, "return;") && has(producer, "if(any(d_idx>=d_dim)) break;") &&
+              has(producer, "WavePrefixCountBits(wfIssued)") && has(producer, "WaveReadLaneFirst(wfBase)") &&
+              has(producer, "InterlockedMax(wfQueue[") && has(producer, "wfBase+wfN+31u"),
+              "padding or inactive lanes could skip the subgroup reservation");
+    }
+    for (auto query : {shadow, closest})
+        check(has(query, "wfPixel=oc_dispatch_thread_id.x;") && !has(query, "any(d_idx >=") &&
+              has(query, "wfPixel>=wfQueue["), "indirect query could drop rays past the first row");
     check(has(init, "v3 = true;") && has(init, "asuint(v5)") && has(front, "v5=asfloat("),
           "initial hit or callable output lost across initialization");
     check(has(front, "if (v3) {\nv6 = v4;\nv3 = false;") && has(front, "v11.inst_id=wfHit.x;"),
@@ -139,6 +149,27 @@ void check_stages() {
           has(finish, "function_output(v5);"), "overflow tail failed to resume the original loop");
 }
 
+void check_lifetimes() {
+    string source(kernel);
+    source.insert(source.find("float v5"),
+        "float v12 = {};\nfloat v13 = {};\nfloat v14 = {};\nfloat v15 = {};\nfloat v16 = {};\n");
+    source.insert(source.find("[shader("),
+        "void function_mix(__ref float v0_outer,\n__ref float v1_output){\n"
+        "v0_outer = v0_outer + float(1.f);\nv1_output = v0_outer;\n}\n");
+    source.insert(source.find("v1 = uint(99u);"), "v12 = v5;\nv13 = v5;\nv14 = v5;\n");
+    source.insert(source.find("v10 = v5;"),
+        "if (v7) {\nv12 = v5;\nv5 = v12;\nv13 = v5;\n};\nv5 = v13;\nv14 = v14 + v5;\n"
+        "function_mix(v15,v16);\nv5 = v16;\n");
+    auto program = lower(source);
+    check(program.has_value(), "conditional assignment rejected");
+    const auto init = program->source.substr(program->source.find("void " + program->entries[0]));
+    check(init.find("asuint(v12)") == string::npos, "branch-local temporary spilled");
+    check(init.find("asuint(v13)") != string::npos && init.find("asuint(v14)") != string::npos,
+          "branch merge or self-assignment lost a live value");
+    check(init.find("asuint(v15)") != string::npos && init.find("asuint(v16)") == string::npos,
+          "loop-carried reference confused with regenerated callable output");
+}
+
 void reject(string_view original, string_view replacement) {
     string modified(kernel);
     auto pos = modified.find(original);
@@ -150,10 +181,16 @@ void reject(string_view original, string_view replacement) {
 
 int main() {
     check_stages();
+    check_lifetimes();
+    reject("v2.org_min.w = float(1.f);\n            continue;",
+           "switch (v8) {\ncase 0:\ncontinue;\n};");
     reject("float v10 = {};", "half v10 = {};");
     reject("v3 = true;", "v3 = false;");
     reject("v7 = false;", "v7 = false;\nGroupMemoryBarrierWithGroupSync();");
     reject("v7 = false;", "v7 = false;\nreturn;");
+    reject("v10 = v5;", "v10 += v5;");
+    reject("v10 = v5;", "v10 = v5++;");
+    reject("v10 = v5;", "v10 = float(WaveGetLaneIndex());");
     reject("v7 = false;", "v7 = false;\nv2.org_min.x = float(1.f);");
     reject("v10 = v5;", "v10 = v5;\nv7 = oc_trace_occlusion(acc20,v2);");
     reject("oc_trace_occlusion(acc20,v2)", "oc_trace_occlusion(acc21,v2)");

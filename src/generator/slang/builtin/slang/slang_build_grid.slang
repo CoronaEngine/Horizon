@@ -224,12 +224,15 @@ void markPages(BuildGrid job, uint id, uint* words) {
     if (!sameLattice(job, field)) return;
     uint* prior = (uint*)job.previous;
     uint flags = flagOffset(job);
-    pages(words, field, prior[job.triangles + 12u*job.total + face], flags, true);
+    uint previous = prior[job.triangles + 12u*job.total + face];
+    pages(words, field, previous, flags, true);
     float3 a, b, c;
     if (!loadFace(job, id, a, b, c)) return;
     uint range = pageRange((a - field.low) * field.invCell + 1.f, (b-a)*field.invCell,
                            (c-a)*field.invCell, field.dims);
-    pages(words, field, range, flags, true);
+    // Sub-voxel motion often leaves the complete page footprint unchanged.
+    // Its old coverage is already dirty, including all losing competitors.
+    if (range != previous) pages(words, field, range, flags, true);
 }
 
 bool partialGrid(BuildGrid job, Field field, uint* words) {
@@ -238,9 +241,52 @@ bool partialGrid(BuildGrid job, Field field, uint* words) {
     return sameLattice(job, field) && words[15] * 4u <= (volume(field.dims) / 64u);
 }
 
-// Copy in cache-line-sized groups. The chart and range of a stationary
-// face can be reused even when some of its samples have to compete again.
-void transferPose(BuildGrid job, uint id, uint* words) {
+// Bit 30 is free in the previous coverage record. This value is transient:
+// seedFace overwrites it before the new pose can be published.
+static const uint replayFace = 0x40000000u;
+groupshared uint priorRanges[128];
+groupshared uint reuseCost;
+
+// Price a tile of 128 *faces*, not just the moved subset or the number of
+// dirty pages. Every previous range is tested, even for a face that lost
+// every sample. A valid moving face's old range was marked in pass 4.
+// Range zero (a previously invalid face) still needs the movement mask.
+void transferCharts(BuildGrid job, Field field, uint first, uint lane, uint* words, uint* prior) {
+    uint count = min(128u, job.total - first);
+    uint ranges = job.triangles + 12u * job.total + first;
+    if (lane == 0u) reuseCost = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint range = 0u;
+    if (lane < count) {
+        range = prior[ranges + lane];
+        if (pages(words, field, range, flagOffset(job), false)) range = replayFace;
+        else {
+            // A one-page range contains at most 64 cells, below the wide
+            // queue threshold. Never speculatively replay a possible wide
+            // splat or a missing chart just to save a few scattered reads.
+            bool narrow = range != 0u && ((range ^ (range >> 15u)) & 0x7fffu) == 0u;
+            InterlockedAdd(reuseCost, narrow ? 1u : 128u);
+        }
+    }
+    priorRanges[lane] = range;
+    GroupMemoryBarrierWithGroupSync();
+    // When at least 15/16 of a tile already needs re-seeding, skip the
+    // sparse three-row gather. Unchanged cells keep their identical packed
+    // winners; publishSample ignores a duplicate primary when folding.
+    bool replay = reuseCost <= (count >> 4u);
+    if (lane < count) words[ranges + lane] = replay ? replayFace : range;
+    if (replay) return;
+    uint base = job.triangles + 12u * first;
+    [unroll] for (uint row = 0u; row < 3u; ++row) {
+        uint i = row * 128u + lane;
+        if (i < count * 3u && priorRanges[i / 3u] != replayFace) {
+            uint at = base + 4u * i;
+            storeAligned<16>((uint4*)(words + at), loadAligned<16>((uint4*)(prior + at)));
+        }
+    }
+}
+
+void transferPose(BuildGrid job, uint id, uint lane, uint* words) {
     Field field = poseField(job, words);
     bool partial = partialGrid(job, field, words);
     uint* prior = (uint*)job.previous;
@@ -260,12 +306,9 @@ void transferPose(BuildGrid job, uint id, uint* words) {
         }
     }
     if (!partial) return;
-    // The last vector may include unused queue words. The queue starts
-    // empty and is filled in a separate dispatch.
-    uint rows = (13u * job.total + 3u) >> 2u;
-    for (uint i = id; i < rows; i += 16384u) {
-        uint base = job.triangles + 4u * i;
-        storeAligned<16>((uint4*)(words + base), loadAligned<16>((uint4*)(prior + base)));
+    for (uint first = id - lane; first < job.total; first += 16384u) {
+        transferCharts(job, field, first, lane, words, prior);
+        GroupMemoryBarrierWithGroupSync();
     }
 }
 
@@ -391,12 +434,9 @@ void seedFace(BuildGrid job, uint id, uint* words, uint* queue, bool combine) {
     else field = poseField(job, words);
     float4* rows = (float4*)(words + job.triangles + 12u * id);
     uint rangeAt = job.triangles + 12u * job.total + id;
-    if (job.passIndex == 2u) {
-        uint* prior = (uint*)job.previous;
-        if (partialGrid(job, field, words) && !moved(job, id) &&
-            !pages(words, field, prior[rangeAt], flagOffset(job), false)) {
-            return;
-        }
+    if (job.passIndex == 2u && partialGrid(job, field, words)) {
+        uint priorRange = words[rangeAt];
+        if (priorRange != replayFace && (priorRange != 0u || !moved(job, id))) return;
     }
     float3 vertex, b, c;
     if (job.passIndex != 0u) {
@@ -578,7 +618,7 @@ void main(uint3 index : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
         return;
     }
     if (pc.passIndex == 7u) {
-        transferPose(job, id, words);
+        transferPose(job, id, lane, words);
         return;
     }
     uint* queue = words + job.triangles + (job.passIndex != 0u ? 13u : 12u) * job.total;

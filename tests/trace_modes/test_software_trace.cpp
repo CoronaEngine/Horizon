@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <utility>
 #include <variant>
 
 using namespace ocarina;
@@ -898,23 +899,27 @@ void check_surface() {
         };
         auto anchor = identity;
         anchor[3].z = -2.f; // Keep the same world-space grid and cell width.
-        const auto left = strip(1.25f, .75f), right = strip(2.25f, .875f);
-        const auto rods = upload(test::software_scene(meshes[0],
-            std::array{anchor, left, left, left, left, right}), meshes);
-        roll(rods, make_float3(0.f), -1);
         auto cast_strip = [&](float x) {
             return make_ray(voxel * make_float3(x, -6.5f, 1.f), make_float3(0.f, 0.f, -1.f), 1.25f * voxel);
         };
-        const std::vector<Ray> samples{cast_strip(1.9375f), cast_strip(1.71875f)};
-        changes.clear();
-        const auto removed = detail::detach_static_instances(rods, std::array{5u}, changes);
-        for (auto &change : changes) gpu << std::move(change);
-        gpu.commit().wait();
-        const auto narrow = trace(rods, samples, false);
-        require(narrow.hits[0].inst_id == 5u && narrow.hits[1].is_miss(),
-                "a subcell lost the thin strip or widened it into the gap");
-        require(trace(removed, samples, false).hits[0].is_miss(),
-                "a detached strip still occludes a subcell");
+        // Repeat at both X faces. At x=0, the chart must
+        // also cross the wrap from the last ring slot to the first.
+        for (const auto [edge, sign] : {std::pair{2.f, 1.f}, std::pair{0.f, 1.f}, std::pair{4.f, -1.f}}) {
+            const auto left = strip(edge - sign * .75f, .75f), right = strip(edge + sign * .25f, .875f);
+            const auto rods = upload(test::software_scene(meshes[0],
+                std::array{anchor, left, left, left, left, right}), meshes);
+            roll(rods, make_float3(0.f), -1);
+            const std::vector<Ray> samples{cast_strip(edge - sign * .0625f), cast_strip(edge - sign * .28125f)};
+            changes.clear();
+            const auto removed = detail::detach_static_instances(rods, std::array{5u}, changes);
+            for (auto &change : changes) gpu << std::move(change);
+            gpu.commit().wait();
+            const auto narrow = trace(rods, samples, false);
+            require(narrow.hits[0].inst_id == 5u && narrow.hits[1].is_miss(),
+                    "a subcell lost the thin strip or widened it into the gap");
+            require(trace(removed, samples, false).hits[0].is_miss(),
+                    "a detached strip still occludes a subcell");
+        }
 
         // Opposite sides of one thin shell, split along a shared diagonal.
         // Both interfaces are inside the ordinary 1/8-cell self-hit guard.

@@ -3,6 +3,7 @@
 #include "spirv_target.h"
 #include "spirv_cache.h"
 #include "sdf_wavefront.h"
+#include "sdf_wavefront_di.h"
 
 #include "ast_to_slang_source.h"
 #include "ast/function_requirements.h"
@@ -453,16 +454,18 @@ void load_libraries(slang::ISession *session, const ShaderLibraries &libraries) 
 // files, process-wide pipeline registry or public RuntimeShader extensions.
 vector<uint32_t> compile_wavefront(slang::ISession *session, slang::IModule *module,
                                    const sdf_wavefront::Program &program) {
-    std::array<Slang::ComPtr<slang::IEntryPoint>, 7> entries;
-    std::array<slang::IComponentType *, 8> components{module};
-    for (size_t i = 0; i < entries.size(); ++i) {
+    const auto count = program.entries.size() + 1;
+    std::array<Slang::ComPtr<slang::IEntryPoint>, 8> entries;
+    std::array<slang::IComponentType *, 9> components{module};
+    if (count > entries.size()) return {};
+    for (size_t i = 0; i < count; ++i) {
         const char *name = i ? program.entries[i - 1].c_str() : "main";
         if (SLANG_FAILED(module->findEntryPointByName(name, entries[i].writeRef())) || !entries[i]) return {};
         components[i + 1] = entries[i].get();
     }
     Slang::ComPtr<slang::IComponentType> linked;
     Slang::ComPtr<slang::IBlob> diagnostics, blob;
-    auto result = session->createCompositeComponentType(components.data(), components.size(),
+    auto result = session->createCompositeComponentType(components.data(), SlangInt(count + 1),
                                                         linked.writeRef(), diagnostics.writeRef());
     report_diagnostics(diagnostics.get());
     if (SLANG_FAILED(result) || !linked) return {};
@@ -631,8 +634,11 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
     const auto defines = shader_defines(config_, context.options, mode, workgroup_size);
     const auto cache_dir = config_.cache_directory / "slang_cache";
     const auto *wave_override = std::getenv("OC_SDF_WAVEFRONT");
+    const auto *di_override = std::getenv("OC_SDF_DI");
+    const bool di_candidate = context.description == "ReSTIR DI visibility and spatiotemporal reuse" &&
+                              (!di_override || string_view(di_override) != "0");
     const bool wave_candidate = mode == ShaderExecutionMode::ComputeSoftwareTrace &&
-        context.description == "ReSTIR GI shared PT initial candidates" && config_.supports_warp32 &&
+        (context.description == "ReSTIR GI shared PT initial candidates" || di_candidate) && config_.supports_warp32 &&
         (!wave_override || string_view(wave_override) != "0");
     const bool reuse = context.options.reuse_static_program && !native && requirements && !requirements->has_host_branches;
     uint64_t identity{};
@@ -657,7 +663,8 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
     OC_ERROR_IF(body.empty(), "Slang source missing for ", function_name);
     const FloatControls controls{config_, requires_half_rte};
     const string source = defines + device_builtins() + body;
-    auto wavefront = wave_candidate && libraries.empty() ? sdf_wavefront::lower(source) : std::nullopt;
+    auto wavefront = wave_candidate && libraries.empty()
+        ? (di_candidate ? sdf_wavefront::lower_di(source) : sdf_wavefront::lower(source)) : std::nullopt;
     const auto &compiled_source = wavefront ? wavefront->source : source;
     const auto stages = native ? span<const Stage>(native_stages) : span<const Stage>(compute_stages);
     auto key = hash64(controls.cache_key(builtins, global_for(libraries), libraries),

@@ -151,12 +151,19 @@ template struct ComputePipeline<void>;
 // SPIR-V module as main. Never depend on a second cache lookup at dispatch.
 struct ComputePipelineVulkan::Wavefront
 {
-    static constexpr uint32_t baseBytes = 32, pushBytes = 44, headerBytes = 16;
+    // Two queue counts, followed by one indirect command per queue.
+    static constexpr uint32_t baseBytes = 32, pushBytes = 44, headerBytes = 32;
+    static constexpr uint32_t maxPixels = 65535u * 32u; // Vulkan minimum maxComputeWorkGroupCount.x
     static constexpr uint32_t rounds = 16;
-    static constexpr std::array<std::string_view, 6> names{
-        "oc_sdf_v1_init_", "oc_sdf_v1_front", "oc_sdf_v1_shadow",
-        "oc_sdf_v1_back", "oc_sdf_v1_closest", "oc_sdf_v1_finish"};
-    std::array<VkPipeline, 6> pipelines{};
+    static constexpr std::array<std::string_view, 6> giNames{
+        "oc_sdf_v2_init_", "oc_sdf_v2_front", "oc_sdf_v2_shadow",
+        "oc_sdf_v2_back", "oc_sdf_v2_closest", "oc_sdf_v2_finish"};
+    static constexpr std::array<std::string_view, 7> diNames{
+        "oc_sdf_di_v2_init_", "oc_sdf_di_v2_front", "oc_sdf_di_v2_shadow0",
+        "oc_sdf_di_v2_body", "oc_sdf_di_v2_shadow1", "oc_sdf_di_v2_pair", "oc_sdf_di_v2_finish"};
+    using Stages = std::vector<VkPipeline>;
+    Stages pipelines, coveragePipelines;
+    bool directLight{};
     bool disabled{};
     std::string init;
     uint32_t stride{}, budget{};
@@ -169,7 +176,7 @@ struct ComputePipelineVulkan::Wavefront
         if (shader.pushBytes != baseBytes || shader.entryPoint != "main") return {};
         const auto& words = shader.spirv;
         std::string_view init;
-        unsigned mask = 0;
+        unsigned giMask = 0, diMask = 0;
         for (size_t offset = 5; offset < words.size();) {
             const auto size = words[offset] >> 16, op = words[offset] & 0xffffu;
             if (!size || size > words.size() - offset) return {};
@@ -179,17 +186,25 @@ struct ComputePipelineVulkan::Wavefront
                 auto end = static_cast<const char*>(std::memchr(begin, 0, (size-3)*4));
                 if (!end) return {};
                 std::string_view name(begin, end-begin);
-                if (name.starts_with(names[0])) { init = name; mask |= 1; }
-                for (size_t i = 1; i < names.size(); ++i)
-                    if (name == names[i]) mask |= 1u << i;
+                auto match = [&](const auto& names, unsigned& mask) {
+                    if (name.starts_with(names[0])) { init = name; mask |= 1; }
+                    for (size_t i = 1; i < names.size(); ++i)
+                        if (name == names[i]) mask |= 1u << i;
+                };
+                match(giNames, giMask);
+                match(diNames, diMask);
             }
             offset += size;
         }
-        if (mask != 63) return {};
+        if (!((giMask == ((1u << giNames.size()) - 1u) && !diMask) ||
+              (diMask == ((1u << diNames.size()) - 1u) && !giMask))) return {};
         auto result = std::make_unique<Wavefront>();
+        result->directLight = diMask != 0;
+        result->pipelines.resize(diMask ? diNames.size() : giNames.size());
         result->init = init;
         auto end = init.data()+init.size();
-        auto parsed = std::from_chars(init.data()+names[0].size(), end, result->stride);
+        auto prefix = diMask ? diNames[0] : giNames[0];
+        auto parsed = std::from_chars(init.data() + prefix.size(), end, result->stride);
         if (parsed.ec != std::errc{} || parsed.ptr != end || result->stride < 64 ||
             result->stride > 2048 || result->stride % 16) return {};
         auto caps = ComputePipeline<>::capabilities();
@@ -209,7 +224,7 @@ struct ComputePipelineVulkan::Wavefront
         const auto [width, height, depth, bx, by, bz] = dims;
         if (!width || !height || depth != 1 || bx || by || bz || groups.z != 1 ||
             groups.y != height || groups.x != 1 + (width - 1) / 32) return {};
-        rows = std::min(height, (budget - headerBytes) / stride / width);
+        rows = std::min(height, std::min(maxPixels, (budget - headerBytes) / stride) / width);
         if (!rows) return {};
         const auto bytes = headerBytes + rows * width * stride;
         std::lock_guard lock(mutex);
@@ -219,7 +234,7 @@ struct ComputePipelineVulkan::Wavefront
             reserved = 0;
             try {
                 storage = std::make_shared<HardwareBuffer>(HardwareBuffer::deviceLocal(
-                    bytes, 1, HardwareBuffer::Usage::StorageBuffer));
+                    bytes, 1, HardwareBuffer::Usage::RasterIndirect));
             } catch (const std::exception&) { return {}; }
             if (!*storage) return {};
             reserved = bytes;
@@ -227,8 +242,36 @@ struct ComputePipelineVulkan::Wavefront
         return storage;
     }
 
+    void build(ComputePipelineVulkan& owner, bool coverage)
+    {
+        auto& stages = coverage ? coveragePipelines : pipelines;
+        if (coverage) stages.resize(pipelines.size());
+        try {
+            for (size_t i = 0; i < stages.size(); ++i) {
+                const auto entry = !i ? init.c_str() : (directLight ? diNames[i] : giNames[i]).data();
+                stages[i] = owner.createVariant(coverage, entry);
+                if (!stages[i]) break;
+            }
+        } catch (const std::runtime_error&) {
+            // The corresponding original entry is always available.
+        }
+        if (!stages.back()) {
+            const auto device = getHardwareContext().getMainDevice()->deviceManager.getLogicalDevice();
+            for (auto& p : stages) {
+                if (p) vkDestroyPipeline(device, p, nullptr);
+                p = VK_NULL_HANDLE;
+            }
+            if (!coverage) {
+                std::lock_guard storageLock(mutex);
+                disabled = true;
+                storage.reset();
+                reserved = 0;
+            }
+        }
+    }
+
     void record(VkCommandBuffer cb, VkPipelineLayout layout, ktm::uvec3 groups, std::vector<uint8_t>& push,
-                uint32_t rows) const
+                uint32_t rows, VkBuffer scratch, const Stages& stages) const
     {
         uint32_t width;
         std::memcpy(&width, push.data()+8, sizeof(width));
@@ -238,24 +281,47 @@ struct ComputePipelineVulkan::Wavefront
             std::memcpy(push.data()+24, &base, sizeof(base));
             std::memcpy(push.data()+40, &count, sizeof(count));
             vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes, push.data());
-            auto run = [&](unsigned stage) {
-                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[stage]);
-                vkCmdDispatch(cb, groups.x, height, 1);
-                if (stage == 5 && base + height == groups.y) return;
+            auto run = [&](unsigned stage, int queue = -1, int produces = -1) {
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, stages[stage]);
+                if (queue >= 0)
+                    vkCmdDispatchIndirect(cb, scratch, 2 * sizeof(uint32_t) + queue * sizeof(VkDispatchIndirectCommand));
+                else if (directLight && stage == 0)
+                    vkCmdDispatch(cb, 1, 1, 1);
+                else
+                    vkCmdDispatch(cb, groups.x, height, 1);
+                if (stage + 1 == stages.size() && base + height == groups.y) return;
+                // Synchronize both the parameter read and the data itself.
+                // A consumed slot may be reset by the very next producer.
+                VkPipelineStageFlags src = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                VkPipelineStageFlags dst = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
                 VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
                 barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+                if (queue >= 0) src |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+                if (produces >= 0) {
+                    dst |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+                    barrier.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                }
+                vkCmdPipelineBarrier(cb, src, dst, 0, 1, &barrier, 0, nullptr, 0, nullptr);
             };
             run(0);
-            for (uint32_t n = 0; n < rounds; ++n) {
-                run(1);
-                run(2);
-                run(3);
-                if (n + 1 < rounds) run(4);
+            if (directLight) {
+                run(1, -1, 0);
+                run(2, 0);
+                run(3, -1, 1);
+                run(4, 1);
+                run(5, -1, 0);
+                run(2, 0);
+                run(6);
+            } else {
+                for (uint32_t n = 0; n < rounds; ++n) {
+                    run(1, -1, 1);
+                    run(2, 1);
+                    run(3, -1, 0);
+                    if (n + 1 < rounds) run(4, 0);
+                }
+                run(5); // resume any still-live path before the original epilogue
             }
-            run(5); // resumes any still-live path, then executes the original epilogue once
             base += height;
         }
     }
@@ -274,8 +340,10 @@ ComputePipelineVulkan::~ComputePipelineVulkan()
 
     if (device != VK_NULL_HANDLE)
     {
-        if (wavefront)
+        if (wavefront) {
             for (auto p : wavefront->pipelines) if (p) vkDestroyPipeline(device, p, nullptr);
+            for (auto p : wavefront->coveragePipelines) if (p) vkDestroyPipeline(device, p, nullptr);
+        }
         if (coveragePipeline) vkDestroyPipeline(device, coveragePipeline, nullptr);
         if (pipeline != VK_NULL_HANDLE)
         {
@@ -351,34 +419,17 @@ void ComputePipelineVulkan::createComputePipeline()
 
     // 创建计算管线
     pipeline = createVariant(false);
-    if (wavefront) {
-        try {
-            for (size_t i = 0; i < wavefront->pipelines.size(); ++i) {
-                const auto entry = i ? Wavefront::names[i].data() : wavefront->init.c_str();
-                wavefront->pipelines[i] = createVariant(false, entry);
-                if (!wavefront->pipelines[i]) break;
-            }
-        } catch (const std::runtime_error&) {
-            // The original entry point is still usable if an optional stage failed.
-        }
-        if (!wavefront->pipelines.back()) {
-            std::lock_guard storageLock(wavefront->mutex);
-            wavefront->disabled = true;
-            wavefront->storage.reset();
-            wavefront->reserved = 0;
-            for (auto& p : wavefront->pipelines) {
-                if (p) vkDestroyPipeline(device, p, nullptr);
-                p = VK_NULL_HANDLE;
-            }
-        }
-    }
+    if (wavefront) wavefront->build(*this, false);
 }
 
 VkPipeline ComputePipelineVulkan::selectPipeline(bool coverage)
 {
     prepare();
     if (!coverage) return pipeline;
-    std::call_once(coverageInitialization, [this] { coveragePipeline = createVariant(true); });
+    std::call_once(coverageInitialization, [this] {
+        coveragePipeline = createVariant(true);
+        if (wavefront) wavefront->build(*this, true);
+    });
     return coveragePipeline;
 }
 
@@ -430,7 +481,7 @@ HardwareExecutor::Command::Impl::Dispatch::Dispatch(
 
 auto HardwareExecutor::Command::Impl::Dispatch::queueEntry(std::shared_ptr<Impl> owner) -> Entry
 {
-    if (coverage || !backend->wavefront) return RecordedCommand(*this, std::move(owner));
+    if (!backend->wavefront) return RecordedCommand(*this, std::move(owner));
     // A command can be copied and enqueued on independent executors.
     // Lease scratch at enqueue, never in the shared command template.
     auto invocation = std::make_shared<Dispatch>(*this);
@@ -448,8 +499,9 @@ void HardwareExecutor::Command::Impl::Dispatch::resolveResourceUses(ResourceAcce
 {
     bindings->resolveResourceUses(result);
     if (waveStorage)
-        result.buffer(*ResourceManager::get(*waveStorage), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+        result.buffer(*ResourceManager::get(*waveStorage),
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
 }
 
 void HardwareExecutor::Command::Impl::Dispatch::commitCommand(HardwareExecutorVulkan& executor)
@@ -460,12 +512,17 @@ void HardwareExecutor::Command::Impl::Dispatch::commitCommand(HardwareExecutorVu
     if (!uniform) uniform = backend->uniformPool.acquire(uniformBytes, backend->uboDescriptorSetLayout);
     bindShaderTables(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipelineLayout,
                      uniform ? uniform->set : VK_NULL_HANDLE);
-    if (waveStorage && backend->wavefront->pipelines.back()) {
+    if (waveStorage) {
         const auto& wf = *backend->wavefront;
-        if (std::getenv("OC_SDF_REPORT"))
-            std::fprintf(stderr, "SDF wavefront stride=%u rows=%u rounds=%u\n", wf.stride, waveRows, wf.rounds);
-        wf.record(commandBuffer, backend->pipelineLayout, groupCount, pushConstant, waveRows);
-        return;
+        const auto& stages = coverage ? wf.coveragePipelines : wf.pipelines;
+        if (stages.back()) {
+            if (std::getenv("OC_SDF_REPORT"))
+                std::fprintf(stderr, "SDF %swavefront stride=%u rows=%u rounds=%u\n", wf.directLight ? "DI " : "",
+                             wf.stride, waveRows, wf.directLight ? 3u : wf.rounds);
+            wf.record(commandBuffer, backend->pipelineLayout, groupCount, pushConstant, waveRows,
+                      ResourceManager::get(*waveStorage)->bufferHandle, stages);
+            return;
+        }
     }
     if (!pushConstant.empty())
         vkCmdPushConstants(commandBuffer, backend->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
