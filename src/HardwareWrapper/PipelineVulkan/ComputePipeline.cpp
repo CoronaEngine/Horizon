@@ -161,9 +161,13 @@ struct ComputePipelineVulkan::Wavefront
     static constexpr std::array<std::string_view, 7> diNames{
         "oc_sdf_di_v2_init_", "oc_sdf_di_v2_front", "oc_sdf_di_v2_shadow0",
         "oc_sdf_di_v2_body", "oc_sdf_di_v2_shadow1", "oc_sdf_di_v2_pair", "oc_sdf_di_v2_finish"};
+    static constexpr std::array<std::string_view, 6> dualNames{
+        "oc_sdf_di_v3_init_", "oc_sdf_di_v3_front", "oc_sdf_di_v3_shadow0",
+        "oc_sdf_di_v3_body", "oc_sdf_di_v3_shadow1", "oc_sdf_di_v3_finish"};
     using Stages = std::vector<VkPipeline>;
     Stages pipelines, coveragePipelines;
     bool directLight{};
+    bool dual{};
     bool disabled{};
     std::string init;
     uint32_t stride{}, budget{};
@@ -176,7 +180,7 @@ struct ComputePipelineVulkan::Wavefront
         if (shader.pushBytes != baseBytes || shader.entryPoint != "main") return {};
         const auto& words = shader.spirv;
         std::string_view init;
-        unsigned giMask = 0, diMask = 0;
+        unsigned giMask = 0, diMask = 0, dualMask = 0;
         for (size_t offset = 5; offset < words.size();) {
             const auto size = words[offset] >> 16, op = words[offset] & 0xffffu;
             if (!size || size > words.size() - offset) return {};
@@ -193,17 +197,20 @@ struct ComputePipelineVulkan::Wavefront
                 };
                 match(giNames, giMask);
                 match(diNames, diMask);
+                match(dualNames, dualMask);
             }
             offset += size;
         }
-        if (!((giMask == ((1u << giNames.size()) - 1u) && !diMask) ||
-              (diMask == ((1u << diNames.size()) - 1u) && !giMask))) return {};
+        if (!((giMask == ((1u << giNames.size()) - 1u) && !diMask && !dualMask) ||
+              (diMask == ((1u << diNames.size()) - 1u) && !giMask && !dualMask) ||
+              (dualMask == ((1u << dualNames.size()) - 1u) && !giMask && !diMask))) return {};
         auto result = std::make_unique<Wavefront>();
-        result->directLight = diMask != 0;
-        result->pipelines.resize(diMask ? diNames.size() : giNames.size());
+        result->dual = dualMask != 0;
+        result->directLight = diMask || dualMask;
+        result->pipelines.resize(dualMask ? dualNames.size() : diMask ? diNames.size() : giNames.size());
         result->init = init;
         auto end = init.data()+init.size();
-        auto prefix = diMask ? diNames[0] : giNames[0];
+        auto prefix = dualMask ? dualNames[0] : diMask ? diNames[0] : giNames[0];
         auto parsed = std::from_chars(init.data() + prefix.size(), end, result->stride);
         if (parsed.ec != std::errc{} || parsed.ptr != end || result->stride < 64 ||
             result->stride > 2048 || result->stride % 16) return {};
@@ -224,7 +231,8 @@ struct ComputePipelineVulkan::Wavefront
         const auto [width, height, depth, bx, by, bz] = dims;
         if (!width || !height || depth != 1 || bx || by || bz || groups.z != 1 ||
             groups.y != height || groups.x != 1 + (width - 1) / 32) return {};
-        rows = std::min(height, std::min(maxPixels, (budget - headerBytes) / stride) / width);
+        // Paired visibility can generate two requests per pixel.
+        rows = std::min(height, std::min(dual ? maxPixels / 2 : maxPixels, (budget - headerBytes) / stride) / width);
         if (!rows) return {};
         const auto bytes = headerBytes + rows * width * stride;
         std::lock_guard lock(mutex);
@@ -248,7 +256,7 @@ struct ComputePipelineVulkan::Wavefront
         if (coverage) stages.resize(pipelines.size());
         try {
             for (size_t i = 0; i < stages.size(); ++i) {
-                const auto entry = !i ? init.c_str() : (directLight ? diNames[i] : giNames[i]).data();
+                const auto entry = !i ? init.c_str() : (dual ? dualNames[i] : directLight ? diNames[i] : giNames[i]).data();
                 stages[i] = owner.createVariant(coverage, entry);
                 if (!stages[i]) break;
             }
@@ -310,9 +318,12 @@ struct ComputePipelineVulkan::Wavefront
                 run(2, 0);
                 run(3, -1, 1);
                 run(4, 1);
-                run(5, -1, 0);
-                run(2, 0);
-                run(6);
+                if (dual) run(5);
+                else {
+                    run(5, -1, 0);
+                    run(2, 0);
+                    run(6);
+                }
             } else {
                 for (uint32_t n = 0; n < rounds; ++n) {
                     run(1, -1, 1);
@@ -518,7 +529,7 @@ void HardwareExecutor::Command::Impl::Dispatch::commitCommand(HardwareExecutorVu
         if (stages.back()) {
             if (std::getenv("OC_SDF_REPORT"))
                 std::fprintf(stderr, "SDF %swavefront stride=%u rows=%u rounds=%u\n", wf.directLight ? "DI " : "",
-                             wf.stride, waveRows, wf.directLight ? 3u : wf.rounds);
+                             wf.stride, waveRows, wf.dual ? 2u : wf.directLight ? 3u : wf.rounds);
             wf.record(commandBuffer, backend->pipelineLayout, groupCount, pushConstant, waveRows,
                       ResourceManager::get(*waveStorage)->bufferHandle, stages);
             return;

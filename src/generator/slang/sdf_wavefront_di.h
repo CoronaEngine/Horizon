@@ -3,6 +3,45 @@
 
 namespace ocarina::sdf_wavefront {
 namespace lowering {
+// Each lane can emit both rays. Prefix over the two predicates separately,
+// reserve once and address the two answers by pixel and pixel + wfCount.
+// The two result arrays and the owner array share one uint4 column, followed
+// by two columns each for origins and directions.
+inline Text enqueue_di_pair() {
+    return R"(
+GroupMemoryBarrierWithGroupSync();
+uint wfA=WaveActiveCountBits(wfOther), wfB=WaveActiveCountBits(wfIssued);
+uint wfOffsetA=WavePrefixCountBits(wfOther), wfOffsetB=WavePrefixCountBits(wfIssued);
+uint wfBase=0u;
+if(WaveIsFirstLane() && wfA+wfB!=0u){
+    InterlockedAdd(wfQueue[1],wfA+wfB,wfBase);
+    InterlockedMax(wfQueue[5],(wfBase+wfA+wfB+31u)>>5u);
+}
+wfBase=WaveReadLaneFirst(wfBase);
+if(wfOther){
+    uint i=wfBase+wfOffsetA;
+    wfData[2u*wfCount+i]=wfPixel;
+    ((float4*)wfData)[wfCount+i]=wfEarlier.org_min;
+    ((float4*)wfData)[3u*wfCount+i]=wfEarlier.dir_max;
+}
+if(wfIssued){
+    uint i=wfBase+wfA+wfOffsetB;
+    wfData[2u*wfCount+i]=wfCount+wfPixel;
+    ((float4*)wfData)[wfCount+i]=wfPending.org_min;
+    ((float4*)wfData)[3u*wfCount+i]=wfPending.dir_max;
+}
+)";
+}
+inline Text dequeue_di_pair() {
+    return R"(
+if(wfPixel>=wfQueue[1]) return;
+Ray wfRay;
+wfRay.org_min=((float4*)wfData)[wfCount+wfPixel];
+wfRay.dir_max=((float4*)wfData)[3u*wfCount+wfPixel];
+wfPixel=wfData[2u*wfCount+wfPixel];
+)";
+}
+
 // The direct-light kernel has three single-visit shadow sites. A continuation
 // re-enters the original nested ifs using saved predicates. This also handles
 // lanes that skipped a query, without executing the preceding code twice.
@@ -123,6 +162,61 @@ inline Program generate_di(const Text &source) {
 
     const std::regex decl(R"((\w+(?:\[\d+u?\])?|(?:matrix|vector)<[^>]+>) +(v\d+)(\[\d+u?\])? = (?:\{.*\}|matrix<.*\));)");
     const std::regex predicate(R"(if \((v\d+)\) \{)");
+    // The only visible effect of the first of the two sibling branches
+    // must be "weight = visible ? weight : 0". An issued ray may therefore
+    // tentatively leave its weight untouched. Apply the zero after the
+    // sibling closes, only if the sibling neither observes nor writes it.
+    // A skipped inner branch still executes its original select.
+    auto independent = [&]() -> Text {
+        const auto &a = cuts[1], &b = cuts[2];
+        if (source.find("#define OC_SDF_DI_SERIAL 1\n") != Text::npos ||
+            !std::regex_match(lines[a.scopes[3]], predicate) || !std::regex_match(lines[a.scopes[4]], predicate) ||
+            a.line + 7 >= b.scopes[3] || b.line + 7 >= lines.size() ||
+            lines[a.line + 7] != "};" || lines[b.line + 7] != "};") return {};
+        std::smatch visible, zero, select;
+        if (!std::regex_match(lines[a.line + 2], visible, std::regex(R"((v\d+) = v\d+;)")) ||
+            !std::regex_match(lines[a.line + 4], zero, std::regex(R"((v\d+) = float\(0\.f\);)")) ||
+            !std::regex_match(lines[a.line + 5], select, std::regex(R"((v\d+) = select\((v\d+),(v\d+),(v\d+)\);)")) ||
+            select[2] != visible[1] || select[4] != zero[1]) return {};
+        if (!std::regex_match(lines[b.line + 4], std::regex(R"(v\d+ = float\(0\.f\);)")) ||
+            !std::regex_match(lines[b.line + 5], std::regex(R"(v\d+ = select\(v\d+,v\d+,v\d+\);)")) ||
+            !std::regex_match(lines[b.line + 6], copy)) return {};
+        Text weight = select[3];
+        if (lines[a.line + 6] != weight + " = " + select[1].str() + ";") return {};
+        // Temporaries must be private to the first sibling. A subsequent
+        // read of any of them could observe the provisional answer.
+        auto local = [&](size_t start, size_t end, const Text &type, const Text &name) {
+            for (size_t i = start + 1; i < end; ++i)
+                if (lines[i] == type + " " + name + " = {};") return true;
+            return false;
+        };
+        std::smatch neg;
+        if (!std::regex_match(lines[a.line + 1], neg, negate) ||
+            !local(a.scopes[4], a.line, "bool", a.answer) ||
+            !local(a.scopes[4], a.line, "bool", neg[1]) ||
+            !local(a.scopes[3], a.scopes[4], "bool", visible[1]) ||
+            !local(a.scopes[3], a.scopes[4], "float", select[1]) ||
+            !local(a.scopes[3], a.scopes[4], "float", zero[1])) return {};
+        Use sibling;
+        for (size_t i = a.line + 8; i <= b.line + 7; ++i) {
+            if (lines[i].find("function_") != Text::npos) return {};
+            sibling.scan(lines[i]);
+        }
+        if (sibling.read.contains(weight) || sibling.written.contains(weight) ||
+            sibling.passed.contains(weight)) return {};
+        return weight;
+    };
+    const auto weight = independent();
+    const bool dual = !weight.empty();
+    if (dual) {
+        lines[cuts[1].line] = "wfOther=true; wfEarlier=" + cuts[1].ray + "; " + cuts[1].answer + "=false;";
+        lines[cuts[2].line + 7] += "\nif(wfData[wfPixel]!=0u) " + weight + "=float(0.f);";
+        for (size_t i = cuts[1].line + 1; i < cuts[2].line; ++i) segments[1].scan(lines[i]);
+        segments[2] = std::move(segments[3]);
+        segments[2].read.insert(weight);
+        segments[3] = {};
+        cuts.erase(cuts.begin() + 1);
+    }
     std::array<Text, 4> parts;
     Names assigned, resident;
     Types types;
@@ -221,20 +315,29 @@ inline Program generate_di(const Text &source) {
         const auto &layout = k == 0 ? first : (k == 1 ? left : right);
         parts[k] += "wfIssued=true; wfPending=" + cut.ray + ";\n";
         for (size_t j = scopes.size(); j-- > 0;) {
-            parts[k] += layout.transfer(stores[base + j], true);
+            // The producer may fill the entire 2N queue before other groups
+            // have loaded the first continuation. Keep *both* layouts past it.
+            parts[k] += layout.transfer(stores[base + j], true, dual);
             if (j) parts[k] += "}\n";
         }
         for (size_t j = 0; j < scopes.size(); ++j)
-            parts[k + 1] += reopen[base + j] + layout.transfer(loads[base + j], false);
+            parts[k + 1] += reopen[base + j] + layout.transfer(loads[base + j], false, dual);
         base += scopes.size();
-        parts[k + 1] += cut.answer + "=(wfData[wfPixel]!=0u);\n" +
+        parts[k + 1] += cut.answer + (dual && k == 1 ? "=(wfData[wfCount+wfPixel]!=0u);\n" :
+                                                     "=(wfData[wfPixel]!=0u);\n") +
                         join(cut.line + 1, k + 1 < cuts.size() ? cuts[k + 1].line : lines.size() - 1);
     }
     Program out;
-    const auto stride = std::max({first.stride(), left.stride(), right.stride()});
+    const auto stride = std::max({first.stride(), left.stride(), right.stride()}) + (dual ? 16u : 0u);
+    require(stride <= 2048 && (!dual || (types.contains(weight) && types.at(weight) == "float")));
     out.entries = {"oc_sdf_di_v2_init_" + std::to_string(stride), "oc_sdf_di_v2_front",
                    "oc_sdf_di_v2_shadow0", "oc_sdf_di_v2_body", "oc_sdf_di_v2_shadow1",
                    "oc_sdf_di_v2_pair", "oc_sdf_di_v2_finish"};
+    if (dual) {
+        out.entries = {"oc_sdf_di_v3_init_" + std::to_string(stride), "oc_sdf_di_v3_front",
+                       "oc_sdf_di_v3_shadow0", "oc_sdf_di_v3_body", "oc_sdf_di_v3_shadow1",
+                       "oc_sdf_di_v3_finish"};
+    }
     out.source = source;
     out.source.insert(push + Text("    uint group_base_z;\n").size(), "    uint64_t wfAddress;\n    uint wfCount;\n");
     // Dispatch order: init, front, shadow0, body, shadow1, pair, shadow0,
@@ -251,9 +354,14 @@ inline Program generate_di(const Text &source) {
             "uint wfPixel=oc_dispatch_thread_id.x+oc_dispatch_thread_id.y*d_dim.x;\n";
         if (stage == 0) out.source += reset_queue(0);
         else if (query)
-            out.source += params + dequeue(stage == 2 ? 0 : 1) +
+            out.source += params + (dual && stage == 4 ? dequeue_di_pair() : dequeue(stage == 2 ? 0 : 1)) +
                           "wfData[wfPixel]=uint(oc_trace_occlusion(" + cuts[0].accel + ",wfRay));\n";
-        else if (stage == 6) out.source += lines[7] + "\n" + params + parts[3];
+        else if (stage + 1 == out.entries.size()) out.source += lines[7] + "\n" + params + parts[cuts.size()];
+        else if (dual && stage == 3) {
+            out.source += "bool wfOther=false,wfIssued=false; Ray wfEarlier=(Ray)0,wfPending=(Ray)0;\n"
+                          "if(all(d_idx<d_dim)){\n" + params + parts[1] +
+                          "wfData[wfPixel]=0u;\n}\n" + enqueue_di_pair();
+        }
         else {
             const unsigned slot = stage == 3 ? 1 : 0;
             if (stage != 5) out.source += reset_queue(1 - slot);

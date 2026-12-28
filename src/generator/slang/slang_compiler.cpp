@@ -4,6 +4,7 @@
 #include "spirv_cache.h"
 #include "sdf_wavefront.h"
 #include "sdf_wavefront_di.h"
+#include "fma_squares.h"
 
 #include "ast_to_slang_source.h"
 #include "ast/function_requirements.h"
@@ -70,6 +71,10 @@ string shader_defines(const SlangCompilerConfig &config, const ShaderCompileOpti
                                    detail::software_sdf_resolution());
         if (detail::software_sdf_fast()) defines += "#define OC_SDF_FAST 1\n";
         if (config.supports_warp32) defines += "#define OC_SDF_WAVE_RESOLVE 1\n";
+        if (const auto *tail = std::getenv("OC_SDF_SHORT_TAIL"); tail && string_view(tail) == "1")
+            defines += "#define OC_SDF_SHORT_TAIL 1\n";
+        if (const auto *serial = std::getenv("OC_SDF_DI_SERIAL"); serial && string_view(serial) == "1")
+            defines += "#define OC_SDF_DI_SERIAL 1\n";
     }
     if (fma_mode == Float32FmaMode::Native ||
         (fma_mode == Float32FmaMode::Auto && config.supports_native_float32_fma))
@@ -336,6 +341,7 @@ void mark_physical_storage_loads_volatile(vector<uint32_t> &spirv) noexcept {
 // Captured per stage because the pruned linker can outlive its compiler.
 struct FloatControls {
     bool requires_half_rte{};
+    bool square_rte{};
     bool preserve_float16{};
     uint32_t rte_widths{};
     bool independent_float32_rounding{};
@@ -390,6 +396,10 @@ void finalize_spirv(vector<uint32_t> &spirv, ShaderExecutionMode mode, const Flo
                     bool has_libraries) {
     if (has_libraries) validate_library_stage(spirv, mode);
     if (mode == ShaderExecutionMode::ComputeRayQuery) normalize_ray_query_extensions(spirv);
+    if (controls.square_rte) {
+        set_float_control_mode(spirv, 4467u, 4462u, 2u);
+        set_float_control_mode(spirv, 4466u, 4461u, 2u);
+    }
     if (controls.requires_half_rte) {
         // Half fused operations use FP32 arithmetic internally.
         set_float_control_mode(spirv, 4466u, 4461u, 2u);
@@ -631,7 +641,14 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
     OC_ERROR_IF(native && !config_.has_ray_tracing_pipeline, "Slang native ray tracing pipeline unavailable on device");
     const char *label = mode_label(mode);
     const auto builtins = builtin_hash(config_.builtin_directory);
-    const auto defines = shader_defines(config_, context.options, mode, workgroup_size);
+    auto defines = shader_defines(config_, context.options, mode, workgroup_size);
+    // Optional throughput experiment for ordinary compute only. Keep explicit
+    // software/native modes, all trace kernels and default rounding strict.
+    if (mode == ShaderExecutionMode::Compute && !config_.supports_native_float32_fma &&
+        context.options.float32_fma_mode == Float32FmaMode::Auto) {
+        if (const auto *env = std::getenv("OC_ALLOW_UNFUSED_FMA"); env && string_view(env) == "1")
+            defines += "#define OC_ALLOW_UNFUSED_FMA 1\n";
+    }
     const auto cache_dir = config_.cache_directory / "slang_cache";
     const auto *wave_override = std::getenv("OC_SDF_WAVEFRONT");
     const auto *di_override = std::getenv("OC_SDF_DI");
@@ -661,7 +678,13 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
     auto [body, function_name, requires_half_rte, libraries] = AstToSlangSource::generate(
         function, context, config_.code_obfuscation, config_.supports_warp32);
     OC_ERROR_IF(body.empty(), "Slang source missing for ", function_name);
-    const FloatControls controls{config_, requires_half_rte};
+    FloatControls controls{config_, requires_half_rte};
+    if (config_.independent_float32_rounding && (config_.rte_widths & 2u) && config_.preserve_float32 &&
+        defines.find("OC_NATIVE_FLOAT32_FMA") == string::npos && defines.find("OC_ALLOW_UNFUSED_FMA") == string::npos &&
+        slang_fma::specialize(body)) {
+        controls.square_rte = true;
+        defines += "#define OC_FMA_SQUARES 1\n";
+    }
     const string source = defines + device_builtins() + body;
     auto wavefront = wave_candidate && libraries.empty()
         ? (di_candidate ? sdf_wavefront::lower_di(source) : sdf_wavefront::lower(source)) : std::nullopt;

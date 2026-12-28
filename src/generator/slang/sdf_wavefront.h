@@ -38,8 +38,9 @@ inline Names combine(Names a, const Names &b) {
     return a;
 }
 struct Calls {
+    enum class Ref { Ordinary, Forward, Output };
     Names byValue;
-    std::map<Text, std::vector<bool>> outputs;
+    std::map<Text, std::vector<Ref>> outputs;
     explicit Calls(std::string_view declarations) {
         for (size_t p = 0; (p = declarations.find("function_", p)) != Text::npos; ++p) {
             const auto begin = declarations.find('(', p);
@@ -58,11 +59,28 @@ struct Calls {
             // generate these hidden references for a callee's local results.
             // Parameters are separated by a newline, including matrix types.
             auto &slots = outputs[name];
+            const size_t stop = declarations.find("\n}", end + 2);
+            const auto body = declarations.substr(end + 2, stop - (end + 2));
             for (;;) {
                 const auto comma = params.find(",\n");
                 const auto param = params.substr(0, comma);
-                slots.push_back(param.starts_with("__ref ") &&
-                                (param.ends_with("_pass") || param.ends_with("_output")));
+                const bool ref = param.starts_with("__ref ");
+                Ref mode = Ref::Ordinary;
+                if (ref && param.ends_with("_pass")) mode = Ref::Forward;
+                if (ref && param.ends_with("_output")) {
+                    // Only Horizon's top-level terminal copy can kill a
+                    // carried value. Refuse an early return or prior use.
+                    Text var(param.substr(param.rfind(' ') + 1));
+                    auto pos = body.find(var);
+                    if (stop != Text::npos && pos != Text::npos && body.find("return") == Text::npos &&
+                        body.find(var, pos + var.size()) == Text::npos &&
+                        body.substr(pos + var.size()).starts_with(" = ")) {
+                        const auto prefix = body.substr(0, pos);
+                        if (std::count(prefix.begin(), prefix.end(), '{') == std::count(prefix.begin(), prefix.end(), '}') &&
+                            (prefix.ends_with("\n    ") || prefix.ends_with("\n"))) mode = Ref::Output;
+                    }
+                }
+                slots.push_back(mode);
                 if (comma == Text::npos) break;
                 params.remove_prefix(comma + 2);
             }
@@ -79,17 +97,27 @@ struct Use {
         const auto callee = begin == Text::npos ? Text{} : s.substr(fn, begin - fn);
         const bool call = fn != Text::npos && (!calls || s.find("function_", fn + 1) != Text::npos ||
                                               !calls->byValue.contains(callee));
+        std::map<size_t, Text> results;
         if (calls && call && fn == 0 && s.ends_with(");") && begin != Text::npos &&
             s.find('(', begin + 1) == Text::npos) {
             auto it = calls->outputs.find(callee);
             if (it != calls->outputs.end() &&
                 it->second.size() == 1u + static_cast<size_t>(std::count(s.begin(), s.end(), ','))) {
                 size_t pos = begin + 1;
-                for (bool output : it->second) {
+                for (auto output : it->second) {
                     auto end = s.find_first_of(",)", pos);
-                    if (output) {
+                    if (output != Calls::Ref::Ordinary) {
                         const auto arg = s.substr(pos, end - pos);
-                        if (!read.contains(arg) && !written.contains(arg)) generated.insert(arg);
+                        // An output copy kills the old value only where the
+                        // call dominates the read, never in a sibling arm or
+                        // for another argument of the same call.
+                        if (output == Calls::Ref::Forward && !read.contains(arg) && !written.contains(arg))
+                            generated.insert(arg);
+                        // append_output_argument appends an unconditional
+                        // copy-out. A forwarded reference is not such a copy.
+                        if (defined && output == Calls::Ref::Output && arg.size() > 1 && arg[0] == 'v' &&
+                            std::all_of(arg.begin() + 1, arg.end(), digit))
+                            results.emplace(pos, arg);
                     }
                     pos = end + 1;
                 }
@@ -104,12 +132,14 @@ struct Use {
             auto name = s.substr(i, end - i);
             if (defined && i == 0 && s.compare(end, 3, " = ") == 0)
                 assigned = name;
-            else if (!defined || !defined->contains(name))
+            else if (!defined || (!defined->contains(name) && !results.contains(i)))
                 read.insert(name);
             if (call && i > fn) passed.insert(name);
             if (i == 0 && (s[end] == '[' || s[end] == '.' || s.compare(end, 3, " = ") == 0))
                 written.insert(name);
         }
+        // Read all arguments first, including aliases of an output slot.
+        for (auto &[pos, arg] : results) defined->insert(arg);
         // Read the RHS first, including self-assignment.
         if (!assigned.empty()) defined->insert(assigned);
     }
@@ -118,7 +148,8 @@ struct Field { Text name, kind, expr; };
 struct Columns {
     std::vector<std::vector<Field>> rows;
     static constexpr size_t reserved = 4; // status, owner, shadow, hit and queued ray
-    explicit Columns(const Types &types, const std::vector<Names> &saves) {
+    size_t hitRow = Text::npos;
+    explicit Columns(const Types &types, const std::vector<Names> &saves, const Names &acrossShadow = {}) {
         std::map<unsigned, std::vector<Field>> bins;
         for (auto &[name, type] : types) {
             unsigned mask = 0;
@@ -157,15 +188,24 @@ struct Columns {
         for (auto &[mask, fields] : bins)
             for (size_t i = 0; i < fields.size(); i += 4)
                 rows.emplace_back(fields.begin() + i, fields.begin() + std::min(fields.size(), i + 4));
+        // A GI hit is consumed before this pixel saves its shadow continuation.
+        // The continuation is read before the next closest dispatch. Neither
+        // the owner list nor the shadow result uses this uint4 column.
+        for (size_t i = 0; !acrossShadow.empty() && i < rows.size(); ++i)
+            if (std::all_of(rows[i].begin(), rows[i].end(), [&](auto &f) { return acrossShadow.contains(f.name); })) {
+                hitRow = i;
+                break;
+            }
         require(stride() <= 2048);
     }
-    size_t stride() const { return 16 * (reserved + rows.size()); }
-    Text transfer(const Names &names, bool save) const {
+    size_t stride() const { return 16 * (reserved + rows.size() - size_t(hitRow != Text::npos)); }
+    Text transfer(const Names &names, bool save, size_t offset = 0) const {
         Text out;
         for (size_t i = 0; i < rows.size(); ++i) {
             auto &row = rows[i];
             if (std::none_of(row.begin(), row.end(), [&](auto &f) { return names.contains(f.name); })) continue;
-            Text ptr = "((uint4*)wfData)+" + std::to_string(i + reserved) + "u*wfCount+wfPixel";
+            const size_t column = i == hitRow ? 1 : i + reserved - size_t(i > hitRow);
+            Text ptr = "((uint4*)wfData)+" + std::to_string(column + offset) + "u*wfCount+wfPixel";
             if (save) {
                 out += "storeAligned<16>(" + ptr + ",uint4(";
                 for (size_t k = 0; k < 4; ++k) {
@@ -355,13 +395,19 @@ inline Program generate(const Text &source) {
     auto reuse = match(closest-8, R"(if \((v\d+)\) \{)")[1].str();
     require(lines[closest-6] == reuse + " = false;" && lines[closest+1].starts_with("v") &&
             lines[closest+2] == "};" && types[reuse] == "bool");
+    // Both the cached and the freshly traced branch define the same hit.
+    const auto cached = match(closest-7, R"((v\d+) = (v\d+);)");
+    const Text selected = cached[1];
+    require(lines[closest+1] == selected + " = " + hit + ";" && types[selected] == "TriangleHit");
     Use before, front, back, post, preTrace;
     const Calls calls(std::string_view(source).substr(0, label));
     // Definitions can dominate reads inside one branch without escaping it.
     // Never propagate them out of a conditional, a case or a possibly empty loop.
     std::vector<Names> defined(1);
-    Names frontDefined, backDefined;
-    int reuseWrites = 0;
+    Names frontDefined, backDefined, frontEnd, backEnd;
+    const std::regex reuseToken("\\b" + reuse + "\\b");
+    bool reuseInitialized = false;
+    int initDepth = 0;
     for (size_t i = init; i < lines.size(); ++i) {
         auto &s = lines[i];
         require(s.find("return") == Text::npos && s.find("oc_dispatch_thread_id") == Text::npos);
@@ -370,9 +416,18 @@ inline Program generate(const Text &source) {
         if (s[0] == 'v' && digit(s[1])) require(s.find(" = ") != Text::npos);
         require(s.find("++") == Text::npos && s.find("--") == Text::npos);
         if (s.starts_with("} else")) require(s == "} else {");
-        if (s.starts_with(reuse + " = ")) {
-            require((i < loop && s == reuse + " = true;") || i == closest - 6);
-            ++reuseWrites;
+        // No closest query precedes the first front dispatch. Every pixel
+        // must select the cached hit, even if scratch still holds old data.
+        // Allow only its unconditional seed and the matched test/reset,
+        // so a reference argument cannot silently change that decision.
+        if (i < loop) {
+            if (s == "};" || s == "}") --initDepth;
+            else if (s.ends_with("{") && !s.starts_with("} else")) ++initDepth;
+        }
+        if (i != closest - 8 && i != closest - 6 && s.find(reuse) != Text::npos &&
+            std::regex_search(s, reuseToken)) {
+            require(i < loop && initDepth == 0 && !reuseInitialized && s == reuse + " = true;");
+            reuseInitialized = true;
         }
         if (i < loop) before.scan(s, &calls);
         else if (i == loop) front.scan(s);
@@ -390,15 +445,17 @@ inline Program generate(const Text &source) {
             if (i == exits[2]) backDefined = defined.front();
             auto &region = i < cut ? front : i < end ? back : post;
             region.scan(s, &calls, &defined.back());
+            if (i == closest + 2) defined.back().insert(selected);
             if (s.ends_with("{")) defined.push_back(defined.back());
             if (i + 1 == cut || i + 1 == end) {
                 require(defined.size() == 1);
+                (i + 1 == cut ? frontEnd : backEnd) = defined.front();
                 defined.front().clear();
             }
         }
         if (inner <= i && i < closest) preTrace.scan(s);
     }
-    require(reuseWrites == 2 && !preTrace.read.contains(ray));
+    require(reuseInitialized && !preTrace.read.contains(ray));
     before.written = combine(before.written, before.passed);
 
     Names live = intersect(outer, combine(combine(front.read, back.read), post.read));
@@ -416,19 +473,37 @@ inline Program generate(const Text &source) {
     auto cross = intersect(local, intersect(front.written, back.read));
     require(live.contains(counter) && live.contains(limit) && live.contains(ray) && live.contains(reuse));
     require(cross.erase(occluded) == 1 && types[occluded] == "bool" && types[ray] == "Ray");
+    // A value assigned on every fall-through path of the front half, with
+    // no upwards-exposed front or epilogue use, cannot be loop-carried.
+    // A break only runs the epilogue; a continue restarts at the front.
+    // Keep such values only between the producer and its shadow consumer.
+    for (const auto &v : frontEnd) {
+        if (v == counter || v == limit || v == ray || v == reuse ||
+            front.read.contains(v) || post.read.contains(v) || !live.erase(v)) continue;
+        if (back.read.contains(v)) cross.insert(v);
+    }
     Names frontOut = intersect(live, front.written), backOut = intersect(live, back.written);
     backOut.insert(counter);
     const Names finishIn = intersect(post.read, live);
+    const Names restart = combine(frontOut, {counter});
+    // Back may first break before defining a value. Unless the epilogue
+    // observes it, only the normal fall-through needs its replacement.
+    // A front continue bypasses this replacement and still saves restart.
+    for (const auto &v : backEnd)
+        if (v != counter && v != limit && !back.read.contains(v) && !finishIn.contains(v)) {
+            frontOut.erase(v);
+            backDefined.insert(v);
+        }
     auto inputs = [&](const Use &part, const Names &outputs, const Names &unconditional) {
         Names need = intersect(live, part.read);
         for (auto &v : outputs) if (!unconditional.contains(v)) need.insert(v);
         return need;
     };
-    const Names frontIn = inputs(front, frontOut, frontDefined);
-    const Names backIn = combine(inputs(back, backOut, backDefined), {counter, limit, ray});
+    const Names frontIn = inputs(front, restart, frontDefined);
+    Names backIn = combine(inputs(back, backOut, backDefined), {counter, limit});
+    if (!backEnd.contains(ray)) backIn.insert(ray);
     const Names frontBreak = intersect(frontOut, finishIn), backBreak = intersect(backOut, finishIn);
-    const Names restart = combine(frontOut, {counter});
-    Columns layout(types, {live, frontOut, cross, backOut, frontBreak, backBreak, restart});
+    Columns layout(types, {live, frontOut, cross, backOut, frontBreak, backBreak, restart}, cross);
     auto load = [&](const Names &n) { return layout.transfer(n, false); };
     auto store = [&](const Names &n) { return layout.transfer(n, true); };
     Text more = "(" + counter + "<" + limit + ")";
@@ -457,12 +532,22 @@ inline Program generate(const Text &source) {
                    "oc_sdf_v2_back", "oc_sdf_v2_closest", "oc_sdf_v2_finish"};
     out.source = source;
     out.source.insert(push + Text("    uint group_base_z;\n").size(), "    uint64_t wfAddress;\n    uint wfCount;\n");
+    const bool shortTail = source.find("#define OC_SDF_SHORT_TAIL 1\n") != Text::npos;
+    if (shortTail) {
+        // All other generated thread and group references must see the
+        // original pixel, including the flattened ID in the header.
+        const Text user = join(8, lines.size());
+        for (auto key : {"oc_group_id_in", "oc_group_thread_id_in", "oc_dispatch_thread_id"})
+            require(user.find(key) == Text::npos);
+    }
     auto emit = [&](size_t stage, const Text &body) {
         const bool query = stage == 2 || stage == 4;
         const bool producer = stage == 1 || stage == 3;
+        const bool remap = shortTail && stage == 5;
         // Query dispatches are one-dimensional. Producer exits leave only
         // this synthetic loop, so inactive threads still reach the ballot.
-        Text prefix = join(0, 7) + (producer || query ? Text{} : lines[7] + "\n") + join(8, header);
+        Text prefix = join(0, 7) + (producer || query ? Text{} : lines[7] + "\n");
+        if (!remap) prefix += join(8, header);
         prefix.replace(prefix.find("void main("), 10, "void " + out.entries[stage] + "(");
         out.source += "\n" + prefix +
             "uint* wfQueue=(uint*)oc_push.wfAddress;\n"
@@ -470,6 +555,19 @@ inline Program generate(const Text &source) {
             "uint wfCount=oc_push.wfCount;\n";
         out.source += query ? "uint wfPixel=oc_dispatch_thread_id.x;\n" :
             "uint wfPixel=oc_dispatch_thread_id.x+oc_dispatch_thread_id.y*d_dim.x;\n";
+        if (remap) {
+            out.source += "uint wfMapped=wfData[3u*wfCount+wfPixel]&0x7fffffffu;\n"
+                          "if(wfMapped!=wfPixel){\n"
+                          "wfPixel=wfMapped;\n"
+                          "d_idx.xy=uint2(wfPixel%d_dim.x,wfPixel/d_dim.x+oc_group_base.y);\n"
+                          "oc_group_id=uint3(d_idx.x>>5u,d_idx.y,0u);\n"
+                          "oc_group_thread_id=uint3(d_idx.x&31u,0u,0u);}\n" + join(8, header);
+        }
+        // This dispatch-uniform test precedes the producer ballot. Clear
+        // the consumed queue just as a producer with no active lanes would.
+        if (shortTail && producer)
+            out.source += "if((wfData[3u*wfCount]&0x80000000u)!=0u){\n" + reset_queue(stage == 1 ? 0 : 1) +
+                          "return;}\n";
         if (producer)
             out.source += "bool wfIssued=false; Ray wfPending=(Ray)0;\ndo {\nif(any(d_idx>=d_dim)) break;\n";
         out.source += body;
@@ -477,7 +575,8 @@ inline Program generate(const Text &source) {
             out.source += "} while(false);\n" + enqueue(stage == 1 ? 1 : 0, "wfPending");
         out.source += "}\n";
     };
-    emit(0, join(header, loop) + store(live) + "wfData[wfPixel]=uint(" + more + ");\n" + reset_queue(1));
+    emit(0, join(header, loop) + store(live) + "wfData[wfPixel]=uint(" + more + ");\n" + reset_queue(1) +
+            (shortTail ? "wfData[3u*wfCount+wfPixel]=wfPixel;\n" : ""));
     // A producer may only clear the counter of the opposite queue after
     // consumption. No workgroup can assume that another group ran first.
     emit(1, reset_queue(0) + "if(wfData[wfPixel]!=1u) break;\n" +
@@ -492,7 +591,23 @@ inline Program generate(const Text &source) {
         occluded + "=wfPart==5u || (wfPart==3u && wfData[2u*wfCount+wfPixel]!=0u);\n" +
         section(cut, end, backBreak) + advance + store(backOut) +
         "wfData[wfPixel]=uint(" + more + ");\nwfIssued=" + more + "; wfPending=" + ray + ";\n");
-    emit(4, dequeue(0) + "TriangleHit wfAnswer=oc_trace_closest(" + accel + ",wfRay);\n"
+    // Only the closest queue enumerates *all* surviving paths, including
+    // transparent continues. Hand a sparse queue to the original tail at
+    // its loop header, before issuing any closest query. Exchange each
+    // out-of-prefix survivor with its queue rank only if that rank is idle.
+    // All swaps are disjoint (rank < count <= owner); collisions keep both
+    // identities. The spare uint plane after the shadow results holds the
+    // permutation and its first high bit suspends subsequent producers.
+    const Text defer = shortTail ?
+        "uint wfLive=wfQueue[0];\n"
+        "if(wfLive<=min(4096u,wfCount>>4u)){\n"
+        "if(wfPixel>=wfLive)return;\n"
+        "uint wfOther=wfData[wfCount+wfPixel];\n"
+        "bool wfSwap=wfOther>=wfLive && wfData[wfPixel]==0u;\n"
+        "wfData[3u*wfCount+wfPixel]=(wfSwap?wfOther:wfPixel)|(wfPixel==0u?0x80000000u:0u);\n"
+        "if(wfSwap)wfData[3u*wfCount+wfOther]=wfPixel;\n"
+        "return;}\n" : "";
+    emit(4, defer + dequeue(0) + "TriangleHit wfAnswer=oc_trace_closest(" + accel + ",wfRay);\n"
         "((uint4*)wfData)[wfCount+wfPixel]=uint4(wfAnswer.inst_id,wfAnswer.prim_id,asuint(wfAnswer.bary));\n");
     // The number of split iterations is only a scheduling budget. Continue
     // arbitrary remaining depth from the loop header (not the prologue).

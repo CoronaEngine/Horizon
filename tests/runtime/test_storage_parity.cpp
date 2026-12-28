@@ -361,6 +361,16 @@ void test_fma32_rounding() {
     vector<uint4> inputs;
     auto append = [&](uint a, uint b, uint c) { inputs.push_back(make_uint4(a, b, c, 0u)); };
     for (uint a : edges) for (uint b : edges) for (uint c : edges) append(a, b, c);
+    append(0x4672dc00u, 0x3f800000u, 0u); // -3 * 15543 = -46629, aligned low bits carry
+    append(0x41f1a751u, 0x3f800000u, 0u); // negative square at exponent 6
+    // Exact squares on both sides of the fast-path precision and exponent
+    // bounds, and carries at the ends of the nonpositive-square range.
+    for (uint exponent = 1; exponent < 255; ++exponent)
+        for (uint fraction : {0u, 0x1000u, 0x1001u, 0x7ff000u, 0x7fffffu}) {
+            const uint x = (exponent << 23u) | fraction;
+            append(x, x, 0u);
+            append(x | 0x80000000u, x, 0x3f800001u);
+        }
     append(0x7f7fffffu, 0x40000000u, 0xff7fffffu); // finite result after overflowing product
     append(0x3f800001u, 0x3f7ffffeu, 0xbf800000u);
     append(0x2b800001u, 0x2afffffeu, 0x97000000u); // deep cancellation needs a left shift
@@ -412,7 +422,7 @@ void test_fma32_rounding() {
             append(a ^ 0x80000000u, b ^ 0x80000000u, c);
         }
     }
-    static constexpr uint rows = 3u;
+    static constexpr uint rows = 4u;
     HardwareBuffer source(inputs, storage);
     HardwareBuffer destination(static_cast<uint>(inputs.size() * rows), sizeof(uint4), storage);
     Kernel kernel = [](BufferVar<uint4> in, BufferVar<uint4> out) {
@@ -429,6 +439,10 @@ void test_fma32_rounding() {
         Float2x2 matrix_c = make_float2x2(addend.x, addend.y, addend.z, addend.w);
         auto result = fma(matrix_a, matrix_b, matrix_c);
         out.write(i * rows + 2u, as<uint4>(make_float4(result[0u], result[1u])));
+        Float neg = -3.f * abs(a);
+        Uint square = as<uint>(fma(a, a, c));
+        Uint add = as<uint>(fma(neg, neg, -neg));
+        out.write(i * rows + 3u, make_uint4(square, add, as<uint>(neg), 0u));
     };
     auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "storage-parity-fma32-rne",
                                  {.float32_fma_mode = Float32FmaMode::Software});
@@ -452,6 +466,9 @@ void test_fma32_rounding() {
     for (uint i = 0u; i < inputs.size(); ++i) {
         const auto v = inputs[i];
         check(actual[i * rows].x, v.x, v.y, v.z, i, "scalar");
+        const auto extra = actual[i * rows + 3u];
+        check(extra.x, v.x, v.x, v.z, i, "square");
+        check(extra.y, extra.z, extra.z, extra.z ^ 0x80000000u, i, "negative square");
         const uint4 a = make_uint4(v.x, v.y, v.z, v.x ^ 0x80000000u);
         const uint4 b = make_uint4(v.y, v.z, v.x, v.y), c = make_uint4(v.z, v.x, v.y, v.z);
         for (uint j = 0u; j < 4u; ++j) {
@@ -459,7 +476,7 @@ void test_fma32_rounding() {
             check(actual[i * rows + 2u][j], a[j], b[j], c[j], i, "matrix");
         }
     }
-    std::cout << "FMA32_RNE inputs=" << inputs.size() << " comparisons=" << inputs.size() * 9u << " mismatches=" << failures << std::endl;
+    std::cout << "FMA32_RNE inputs=" << inputs.size() << " comparisons=" << inputs.size() * 11u << " mismatches=" << failures << std::endl;
     require(failures == 0u, "binary32 fma must round the exact product and sum once");
 }
 

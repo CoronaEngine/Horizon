@@ -225,6 +225,8 @@ float oc_fma(float a, float b, float c) {
         result : $$float = OpFmaKHR $a $b $c;
     };
 }
+#elif defined(OC_ALLOW_UNFUSED_FMA)
+float oc_fma(float a, float b, float c) { return mad(a, b, c); }
 #else
 // Binary32 round-to-nearest-even FMA. GLSL.std.450 Fma is not guaranteed to be
 // fused by the target, even with NoContraction. Integer significands retain the
@@ -305,6 +307,56 @@ uint oc_fma32_bits(uint a, uint b, uint c) {
     return sign | (uint(result_exponent + 127) << 23u) | (uint(significand) & 0x7fffffu);
 }
 float oc_fma(float a, float b, float c) { return asfloat(oc_fma32_bits(asuint(a), asuint(b), asuint(c))); }
+#endif
+
+#if defined(OC_FMA_SQUARES)
+// The compiler has proved x <= 0 (or NaN) and the third operand is -x.
+// Round |x|^2 + |x| with a 31-bit aligned significand. Both terms have the
+// same sign: no cancellation, so the jammed low bit cannot become significant.
+float oc_fma_negative_square(float x) {
+    uint m = asuint(x) & 0x7fffffffu;
+    int e = int(m >> 23u) - 127;
+    if (e < -25) return asfloat(m); // square is smaller than half an ulp
+    if (e > 63) return asfloat(m > 0x7f800000u ? 0x7fc00000u : 0x7f800000u);
+    uint sig = (m & 0x7fffffu) | 0x800000u;
+    uint64_t product = uint64_t(sig) * uint64_t(sig);
+    int top = max(e, 2 * e + int(product >> 47u));
+    uint shift = uint(16 + top - 2 * e); // [16,41]
+    // Add before jamming. Separately rounding the two operands to sticky
+    // bits could manufacture a carry into an exact midpoint.
+    uint64_t aligned = uint64_t(sig) << 23u;
+    uint distance = uint(max(e, 0));
+    uint64_t combined = product + (e < 0 ? uint64_t(0) : (aligned >> distance));
+    bool sticky = (aligned & ((uint64_t(1) << distance) - 1u)) != 0u ||
+                  (combined << (64u - shift)) != 0u;
+    uint sum = (uint(combined >> shift) + (e < 0 ? sig << 7u : 0u)) | uint(sticky);
+    uint carry = sum >> 31u, bits = 7u + carry;
+    uint whole = sum >> bits;
+    uint tail = sum & ((1u << bits) - 1u);
+    uint midpoint = 1u << (bits - 1u);
+    uint increment = uint(tail > midpoint || (tail == midpoint && (whole & 1u) != 0u));
+    return asfloat((uint(top + 126 + int(carry)) << 23u) + whole + increment);
+}
+
+// Only use ordinary arithmetic when the square is exact in FP32 and
+// the positive sum cannot underflow. The test is on the actual value,
+// independent of the format of any texture or shared-memory alias.
+float oc_fma_square(float x, float c) {
+    uint m = asuint(x) & 0x7fffffffu;
+    uint b = asuint(c);
+    if (m == 0u && b < 0x7f800000u) return c;
+    if ((m & 0xfffu) == 0u && m >= 0x20000000u && m < 0x5f000000u &&
+        (b == 0u || (b >= 0x00800000u && b < 0x7e000000u))) {
+        return spirv_asm {
+            %square : $$float = OpFMul $x $x;
+            OpDecorate %square NoContraction;
+            %sum : $$float = OpFAdd %square $c;
+            OpDecorate %sum NoContraction;
+            result : $$float = OpCopyObject %sum;
+        };
+    }
+    return oc_fma(x, x, c);
+}
 #endif
 
 // A binary16 product is exact in float32. The existing Half helper retains the

@@ -183,22 +183,36 @@ uint pageRange(float3 a, float3 ab, float3 ac, uint3 dims) {
            (last.x << 15u) | (last.y << 20u) | (last.z << 25u);
 }
 
+bool pageMask(uint* words, uint at, uint mask, bool mark, inout uint fresh) {
+    if (!mark) return (words[at] & mask) != 0u;
+    uint before;
+    InterlockedOr(words[at], mask, before);
+    fresh += countbits(mask & ~before);
+    return false;
+}
+
 bool pages(uint* words, Field field, uint range, uint flags, bool mark) {
     if (range == 0u) return false;
     uint3 lo = uint3(range, range >> 5u, range >> 10u) & 31u;
     uint3 hi = uint3(range >> 15u, range >> 20u, range >> 25u) & 31u;
     uint3 dims = (field.dims + 3u) >> 2u;
+    // One contiguous x-run fits in at most two flag words. Fold the
+    // exact same masks for old/new pose invalidation and competitor replay.
+    uint span = hi.x - lo.x;
+    uint run = 0xffffffffu >> (31u - span);
+    uint fresh = 0u;
     [loop] for (uint z = lo.z; z <= hi.z; ++z)
-    [loop] for (uint y = lo.y; y <= hi.y; ++y)
-    [loop] for (uint x = lo.x; x <= hi.x; ++x) {
-        uint brick = x + dims.x * (y + dims.y * z);
-        uint at = flags + (brick >> 5u), mask = 1u << (brick & 31u);
-        if (mark) {
-            uint before;
-            InterlockedOr(words[at], mask, before);
-            if ((before & mask) == 0u) InterlockedAdd(words[15], 1u);
-        } else if ((words[at] & mask) != 0u) return true;
+    [loop] for (uint y = lo.y; y <= hi.y; ++y) {
+        uint brick = lo.x + dims.x * (y + dims.y * z);
+        uint at = flags + (brick >> 5u), shift = brick & 31u;
+        if (pageMask(words, at, run << shift, mark, fresh)) return true;
+        if (shift + span >= 32u) {
+            if (pageMask(words, at + 1u, run >> (32u - shift), mark, fresh)) return true;
+        }
     }
+    // Only the thread that first claimed a bit counts it. The next
+    // dispatch reads the total, so one atomic per range suffices.
+    if (mark && fresh != 0u) InterlockedAdd(words[15], fresh);
     return false;
 }
 

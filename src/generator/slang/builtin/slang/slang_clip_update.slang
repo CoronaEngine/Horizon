@@ -1,5 +1,12 @@
 // Seed one 4^3 brick per group. The halo extends beyond the requested
 // window so results depend on the world sample, not the camera history.
+#ifndef OC_SDF_EXTRA_INTERIOR
+#define OC_SDF_EXTRA_INTERIOR 1
+#endif
+#ifndef OC_SDF_CROSS_SHELL
+#define OC_SDF_CROSS_SHELL 1
+#endif
+
 struct ClipPush {
     uint64_t grid, triangles, jobs, pages, surfaces, scratch;
     int3 lower;
@@ -120,7 +127,8 @@ bool interiorOccluder(uint token, float3 n, float3 p, float radius, float d) {
 // opposing walls before folding their normals. The signed L1 distances
 // cancel the sample offset for parallel walls, even at a brick center.
 // The first token's top bits belong to the distance seed. In the second
-// token bit 27 marks a shell and bit 28 certifies the primary footprint.
+// token bit 27 marks a shell. For other pairs bits 28 and 29 certify
+// the first and second footprints independently, in unsorted order.
 // Preserve the absent ID sentinel, using its unused payload in that case.
 uint4 encodePair(uint a, float3 ga, uint b, float3 gb, float3 p, float radius) {
     float da, db;
@@ -132,12 +140,60 @@ uint4 encodePair(uint a, float3 ga, uint b, float3 gb, float3 p, float radius) {
         opposite * opposite >= .99f * dot(ga, ga) * dot(gb, gb) &&
         gap >= .00390625f && gap <= .25f)
         second.x |= 0x08000000u;
-    else if (radius > 0.f && interiorOccluder(a, ga, p, radius, da)) {
-        if (b == 0xffffffffu) second.y = 1u;
-        else second.x |= 0x10000000u;
+    else {
+#if OC_SDF_EXTRA_INTERIOR
+        // Supplemental samples use exactly the parent's anchor and
+        // support. Use the same conservative ball for both packets.
+        if (radius == 0.f) radius = 2.75f;
+        if (b != 0xffffffffu && interiorOccluder(b, gb, p, radius, db))
+            second.x |= 0x20000000u;
+#endif
+        if (radius > 0.f && interiorOccluder(a, ga, p, radius, da)) {
+            if (b == 0xffffffffu) second.y = 1u;
+            else second.x |= 0x10000000u;
+        }
     }
     return uint4(first, second);
 }
+
+#if OC_SDF_CROSS_SHELL
+// Check both footprints at a common point in the child octant. The
+// signed edge tests are invariant to displacement along the chart normal.
+bool insideSheet(Triangle tri, float3 p, float3 n) {
+    float3 ab = tri.b - tri.a, ac = tri.c - tri.a;
+    float3 v = cross(p - tri.a, n);
+    float b = -dot(ac, v), c = dot(ab, v);
+    return b > 0.f && c > 0.f && b + c < dot(n, n);
+}
+
+// A thin wall can straddle the ordinary and supplemental pairs. Use
+// original orientations here, before the octahedral hemisphere fold.
+// Only the two proven partners receive the short self-hit margin.
+uint crossShellMask(Triangle* source, uint2 parent, uint2 child, float3 p) {
+    uint mask = 0u;
+    if (child.x == 0xffffffffu) return mask;
+    [loop] for (uint i = 0u; i < 2u; ++i) {
+        if (parent[i] == 0xffffffffu) continue;
+        Triangle a = source[parent[i]];
+        float3 n = cross(a.b - a.a, a.c - a.a);
+        if (!insideSheet(a, p, n)) continue;
+        float3 projected = p - n * (dot(n, p - a.a) / dot(n, n));
+        [loop] for (uint j = 0u; j < 2u; ++j) {
+            if (child[j] == 0xffffffffu) continue;
+            Triangle b = source[child[j]];
+            if (a.instance != b.instance) continue;
+            float3 g = cross(b.b - b.a, b.c - b.a);
+            float cosine = dot(n, g);
+            if (!(cosine < 0.f && cosine * cosine >= .999f * dot(n,n) * dot(g,g))) continue;
+            float gap = abs(dot(g, projected - b.a));
+            float unit = clip.cellSize * dot(abs(g), float3(1.f));
+            if (gap >= .00390625f * unit && gap <= .25f * unit && insideSheet(b, projected, g))
+                mask |= (1u << i) | (4u << j);
+        }
+    }
+    return mask;
+}
+#endif
 
 bool excluded(uint id) {
     if (clip.removedCount == 0u || id == 0xffffffffu) return false;
@@ -589,7 +645,14 @@ void recordBrick(uint4* headers, uint slot, uint page, uint lane, int3 brick, Su
                 }
             }
         }
-        ((uint4*)clip.surfaces)[base + 64u + index] = encodePair(x.id, x.gradient, y.id, y.gradient, center, 0.f);
+        uint4 packet = encodePair(x.id, x.gradient, y.id, y.gradient, center, 0.f);
+#if OC_SDF_CROSS_SHELL
+        // Children never seed the distance sweep. Their first token's
+        // bits 27..30 can describe the four individual shell guards
+        // without changing the parent or any of the other seven octants.
+        packet.x |= crossShellMask(source, ignore, uint2(x.id, y.id), pos) << 27u;
+#endif
+        ((uint4*)clip.surfaces)[base + 64u + index] = packet;
     }
     if (lane == 0u) {
         // A removal can turn an occupied brick into an empty one. It is

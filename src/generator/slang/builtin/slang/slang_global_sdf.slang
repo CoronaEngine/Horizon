@@ -1,4 +1,4 @@
-// The three decisions are independent. Disabling a query optimization
+// The decisions are independent. Disabling a query optimization
 // never changes the page format or the meaning of a retained allocation.
 #ifndef OC_SDF_PAIR_MASK
 #define OC_SDF_PAIR_MASK 1
@@ -8,6 +8,12 @@
 #endif
 #ifndef OC_SDF_ORDER_OVERLAP
 #define OC_SDF_ORDER_OVERLAP 1
+#endif
+#ifndef OC_SDF_EXTRA_INTERIOR
+#define OC_SDF_EXTRA_INTERIOR 1
+#endif
+#ifndef OC_SDF_CROSS_SHELL
+#define OC_SDF_CROSS_SHELL 1
 #endif
 
 // Three consecutive 64-byte records, finest first, plus an optional world
@@ -118,7 +124,7 @@ float oc_clip_crossing(uint encoded, uint id, uint detail, float3 local, float3 
 
 // Return only isolated roots in this sample's support and this ray
 // segment, in increasing t. The primary packet wins ties.
-void oc_clip_pair(uint4 samples, uint detail, float3 local, float3 dir, float low, float high,
+void oc_clip_pair(uint4 samples, uint detail, uint crossMask, float3 local, float3 dir, float low, float high,
                   float anchor, float dt, float nearT, float tmax, bool last, float intervalEnd,
                   out float2 roots, out uint2 ids) {
     float a = oc_clip_crossing(samples.y, samples.x, detail, local, dir, low, high);
@@ -128,7 +134,13 @@ void oc_clip_pair(uint4 samples, uint detail, float3 local, float3 dir, float lo
     // Only a confirmed, opposing pair may enter that margin. Check all
     // spare bits so the absent second token (all ones) never qualifies.
     bool shell = (samples.z & 0xf8000000u) == 0x08000000u;
-    float guard = shell ? (detail != 0u ? .0078125f : .03125f) : .125f;
+    float shortGuard = detail != 0u ? .0078125f : .03125f;
+#if OC_SDF_CROSS_SHELL
+    uint mask = shell ? 3u : crossMask;
+    float2 guard = select((mask & uint2(1u, 2u)) != 0u, float2(shortGuard), float2(.125f));
+#else
+    float guard = shell ? shortGuard : .125f;
+#endif
     bool2 eligible = abs(time) >= guard * dt;
     eligible &= time >= nearT;
     eligible &= (time <= tmax) & (last | (time < intervalEnd));
@@ -136,6 +148,14 @@ void oc_clip_pair(uint4 samples, uint detail, float3 local, float3 dir, float lo
     b = eligible.y ? b : 3.402823466e38f;
     bool swap = b < a;
     roots = swap ? float2(b,a) : float2(a,b);
+#if OC_SDF_INTERIOR_SHADOW && OC_SDF_EXTRA_INTERIOR
+    // Attach each proof to its own valid candidate before any exchanges.
+    // The seed and child guard bits are dead after root evaluation. Use
+    // the high bit locally so even a four-way sort needs no extra state.
+    uint flags = samples.z == 0xffffffffu ? uint(samples.w == 1u) << 28u : samples.z;
+    samples.x = (samples.x & 0x7fffffffu) | ((flags & 0x10000000u) << 3u);
+    samples.z = (samples.z & 0x7fffffffu) | ((flags & 0x20000000u) << 2u);
+#endif
     ids = swap ? samples.zx : samples.xz;
 }
 
@@ -261,10 +281,15 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
                 local = origin - (floor(p * .25f) * 4.f + 2.f);
             }
             float low = start - (behind + .00001f), high = start + stride + (ahead + .00001f);
-            oc_clip_pair(voxels, level.ring.w, local, dir, low, high, anchor, dt, nearT, tmax,
+            uint crossMask = 0u;
+#if OC_SDF_CROSS_SHELL
+            // Zero for ordinary packets and for an absent first child.
+            crossMask = more.x == 0xffffffffu ? 0u : more.x >> 27u;
+#endif
+            oc_clip_pair(voxels, level.ring.w, crossMask, local, dir, low, high, anchor, dt, nearT, tmax,
                          last, interval.y, roots, ids);
             [branch] if (hasExtra) {
-                oc_clip_pair(more, level.ring.w, local, dir, low, high, anchor, dt, nearT, tmax,
+                oc_clip_pair(more, level.ring.w, crossMask >> 2u, local, dir, low, high, anchor, dt, nearT, tmax,
                              last, interval.y, extraRoots, extraIds);
                 // Use adjacent compare-exchanges to preserve primary-first
                 // tie ordering even if the first footprint is rejected.
@@ -284,8 +309,13 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
                 // plus roundoff. For an inline brick add at most one
                 // lattice spacing of overshoot to 2*sqrt(3)+.6875+1.125.
                 // Bound the ray parameter and reject clamped texels.
-                bool proof = voxels.z == 0xffffffffu ? voxels.w == 1u : (voxels.z & 0x10000000u) != 0u;
-                interior = proof && ids.x == voxels.x && abs(roots.x) <= 2048.f &&
+#if OC_SDF_EXTRA_INTERIOR
+                bool proof = (ids.x & 0x80000000u) != 0u;
+#else
+                bool primary = voxels.z == 0xffffffffu ? voxels.w == 1u : (voxels.z & 0x10000000u) != 0u;
+                bool proof = primary && ids.x == voxels.x;
+#endif
+                interior = proof && abs(roots.x) <= 2048.f &&
                            all(p >= 0.f) && all(p < float(n));
 #endif
                 break;

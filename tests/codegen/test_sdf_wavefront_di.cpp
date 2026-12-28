@@ -162,6 +162,97 @@ void check_stages() {
           "conditional assignment or output lost");
 }
 
+void replace_once(string &source, string_view from, string_view to) {
+    auto pos = source.find(from);
+    check(pos != string::npos, "missing paired fixture edit");
+    source.replace(pos, from.size(), to);
+}
+
+// The two sibling candidates have distinct weights. Either, both or
+// neither may request a shadow ray, including within the same subgroup.
+string independent_kernel() {
+    string source(kernel);
+    replace_once(source, "bool v21 = {};", "bool v21 = {};\nfloat v25 = {};\nfloat v26 = {};");
+    replace_once(source, "bool v31 = {};", "bool v31 = {};\nfloat v35 = {};\nfloat v36 = {};");
+    replace_once(source, "if (v21) {\n                    v15 = v15 + 1.f;\n                };",
+                 "v25 = float(0.f);\nv26 = select(v21,v14,v25);\nv14 = v26;");
+    replace_once(source, "v5 = v5 + uint(v31);",
+                 "v35 = float(0.f);\nv36 = select(v31,v15,v35);\nv15 = v36;");
+    return source;
+}
+
+void check_paired_queries() {
+    auto source = independent_kernel();
+    auto program = lower_di(source);
+    check(program && program->entries.size() == 6 && program->entries[0].starts_with("oc_sdf_di_v3_init_"),
+          "independent shadow queries were not paired");
+    auto &text = program->source;
+    check(text.find(source.substr(source.find("[shader("))) != string::npos, "direct paired fallback changed");
+    std::array<string_view, 6> stages;
+    string_view rest = text;
+    for (size_t i = stages.size(); i-- > 0;) {
+        auto start = rest.find("void " + program->entries[i] + "(");
+        check(start != string_view::npos, "missing paired stage");
+        stages[i] = rest.substr(start);
+        rest = rest.substr(0, start);
+    }
+    const auto &[init, front, first, body, both, finish] = stages;
+    auto has = [](string_view s, string_view needle) { return s.find(needle) != string_view::npos; };
+    check(has(init, "wfQueue[0]=0u") && has(front, "wfQueue[1]=0u") &&
+          has(first, "wfPixel>=wfQueue[0]") && has(both, "wfPixel>=wfQueue[1]"),
+          "paired dispatch counters crossed");
+    check(has(body, "wfOther=true; wfEarlier=v22; v23=false;") &&
+          has(body, "wfIssued=true; wfPending=v32;") && has(body, "v26 = select(v21,v14,v25);") &&
+          has(body, "wfData[wfPixel]=0u;\n}\n\nGroupMemoryBarrierWithGroupSync();") &&
+          body.find("v9=(wfData[wfPixel]!=0u);") < body.find("wfData[wfPixel]=0u;"),
+          "skipped query lost its original select or reused the first result");
+    check(has(body, "InterlockedAdd(wfQueue[1],wfA+wfB,wfBase)") &&
+          has(body, "InterlockedMax(wfQueue[5],(wfBase+wfA+wfB+31u)>>5u)") &&
+          has(body, "if(wfOther){\n    uint i=wfBase+wfOffsetA;") &&
+          has(body, "if(wfIssued){\n    uint i=wfBase+wfA+wfOffsetB;") &&
+          has(body, "wfData[2u*wfCount+i]=wfPixel;") && has(body, "wfData[2u*wfCount+i]=wfCount+wfPixel;"),
+          "two active candidates must reserve different queue and result slots");
+    check(has(both, "wfPixel=wfData[2u*wfCount+wfPixel];") &&
+          has(both, "wfData[wfPixel]=uint(oc_trace_occlusion(acc90,wfRay))") &&
+          has(finish, "v33=(wfData[wfCount+wfPixel]!=0u);") &&
+          has(finish, "v15 = v36;\n};\nif(wfData[wfPixel]!=0u) v14=float(0.f);\nfunction_merge("),
+          "wrong shadow owner or deferred weight applied outside the common scope");
+    // With two rays per pixel the payload ends at vector column 5N. Even
+    // the first continuation must be out of range of later workgroups.
+    const auto stride = std::stoul(program->entries[0].substr(string_view("oc_sdf_di_v3_init_").size()));
+    constexpr string_view column = "((uint4*)wfData)+";
+    for (auto stage : {front, body, finish}) {
+        auto pos = stage.find(column);
+        check(pos != string_view::npos, "paired continuation missing");
+        while (pos != string_view::npos) {
+            pos += column.size();
+            const auto slot = std::stoul(string(stage.substr(pos, 6)));
+            check(slot >= 5 && (slot + 1) * 16 <= stride, "state overlaps the paired queue or exceeds stride");
+            pos = stage.find(column, pos);
+        }
+    }
+    auto serial = [&](string_view from, string_view to) {
+        auto changed = source;
+        replace_once(changed, from, to);
+        auto fallback = lower_di(changed);
+        check(fallback && fallback->entries.size() == 7 &&
+              fallback->entries[0].starts_with("oc_sdf_di_v2_init_"), "unsafe pairing did not select v2");
+    };
+    serial("#define OC_SOFTWARE_TRACE 1", "#define OC_SOFTWARE_TRACE 1\n#define OC_SDF_DI_SERIAL 1");
+    serial("v30 = v15 > 2.f;", "v30 = v14 > 2.f;");
+    serial("v32.org_min.y = v15;", "v32.org_min.y = v14;");
+    serial("v30 = v15 > 2.f;", "v30 = v15 > 2.f;\nv14 = v15;");
+    serial("v30 = v15 > 2.f;", "v30 = v15 > 2.f;\nfunction_modify(v14);");
+    serial("v25 = float(0.f);", "v25 = float(0xf);");
+    serial("v35 = float(0.f);\nv36 = select(v31,v15,v35);\nv15 = v36;",
+           "if (v31) {\nv36 = v15;\nv15 = v36;\n};");
+    for (string_view guard : {"v12", "v20"}) {
+        auto repeated = source;
+        replace_once(repeated, "if (" + string(guard) + ") {", "while (" + string(guard) + ") {");
+        check(!lower_di(repeated), "repeated first sibling was folded into one query");
+    }
+}
+
 void reject(string_view original, string_view replacement) {
     string modified(kernel);
     auto pos = modified.find(original);
@@ -173,6 +264,7 @@ void reject(string_view original, string_view replacement) {
 
 int main() {
     check_stages();
+    check_paired_queries();
     string copy(kernel);
     copy.insert(copy.find("bool v1 = {};"), "uint v77 = oc_param<uint >(44u);\nuint v78 = {};\n");
     copy.insert(copy.find("v1 = d_idx.x"), "v78 = v77;\nv77 = v78;\n");

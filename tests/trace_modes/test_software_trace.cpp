@@ -727,6 +727,58 @@ void check_dynamic() {
     check_local_ownership();
 }
 
+void check_split_shell(float cell) {
+    // The two outward extremes have the same orientation. The ordinary
+    // pair therefore cannot grant a short guard on its own. The octant
+    // supplies the reversed middle sheet, close only to the small top.
+    const auto p = cell * make_float3(-7.5f, -7.5f, .0625f);
+    std::vector<float3> points{
+        p + cell * make_float3(-.25f, -.25f, 0.f),
+        p + cell * make_float3(1.25f, -.25f, 0.f),
+        p + cell * make_float3(-.25f, 1.25f, 0.f)};
+    for (float z : {0.f, -.5f * cell}) {
+        points.push_back(make_float3(-3.f, -3.f, z));
+        points.push_back(make_float3(3.f, -3.f, z));
+        points.push_back(make_float3(-3.f, 3.f, z));
+    }
+    const std::array faces{Triangle{0, 1, 2}, Triangle{3, 5, 4}, Triangle{6, 7, 8}};
+    const std::vector<SoftwareMeshData> meshes{build_software_mesh(points, faces)};
+    const auto scene = upload(test::software_scene(meshes[0], std::array{make_float4x4(1.f)}), meshes);
+    roll(scene, make_float3(0.f), -1);
+    auto cast = [&](float z, float dir, float end, float x = -7.4375f) {
+        return make_ray(cell * make_float3(x, -7.4375f, z), make_float3(0.f, 0.f, dir), cell * end);
+    };
+    const std::vector<Ray> rays{
+        cast(.109375f, -1.f, .1171875f), cast(-.046875f, 1.f, .1171875f),
+        cast(-.5625f, 1.f, .1171875f), cast(-.6875f, 1.f, .25f),
+        cast(.5f, -1.f, .46875f, -7.96875f), cast(.5f, -1.f, .46875f),
+        cast(.109375f, -1.f, .03125f)};
+    const auto result = trace(scene, rays, false);
+    auto expect = [&](const Results &r, uint i, uint face, float t) {
+        require(r.hits[i].inst_id == 0u && r.hits[i].prim_id == face &&
+                    std::abs(r.distances[i] - t * cell) < .002f * cell,
+                "split shell changed owner or crossing distance");
+    };
+    expect(result, 0, 0, .046875f);
+    expect(result, 1, 1, .046875f);
+    require(result.hits[2].is_miss(), "short shell guard leaked to the unpaired bottom");
+    expect(result, 3, 2, .1875f);
+    // The bottom chart's interior proof must not cover a point just
+    // outside the top patch. Results::read checks opaque visibility too.
+    require(result.hits[4].is_miss(), "a secondary proof escaped its footprint");
+    expect(result, 5, 0, .4375f);
+    require(result.hits[6].is_miss(), "split shell exceeded the shadow endpoint");
+
+    detail::AlphaCoverage coverage;
+    const auto masked = coverage_probe(scene, coverage);
+    mask_faces(coverage, 0u, {0u, 1u, 1u});
+    const auto through_top = masked(rays);
+    expect(through_top, 0, 1, .109375f);
+    require(through_top.hits[5].is_miss(), "alpha retry passed a clipped split shell");
+    mask_faces(coverage, 0u, {1u, 0u, 1u});
+    expect(masked(rays), 1, 0, .109375f);
+}
+
 void check_surface() {
     const auto identity = make_float4x4(1.f);
     test::Scene fixture;
@@ -814,6 +866,7 @@ void check_surface() {
     }
 
     if (detail::software_clipmap_enabled()) {
+        check_split_shell(voxel);
         // At x=.125 the four slanted charts cross z=-.1875, behind the
         // horizontal surface at z=-.0625 (all units in cells). Around
         // x=.5, z=.5 the slanted charts fill all four sample slots. The
