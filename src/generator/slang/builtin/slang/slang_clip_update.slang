@@ -86,12 +86,43 @@ uint2 encodeHermite(uint token, float3 normal, float3 p, out float d) {
     return packSample(token, d, normal);
 }
 
+// Certify a ball around the sampled point for opaque visibility. Its
+// projection must be strictly inside all three chart edges. The local
+// root is already computed from a quantized scalar + derivative, so a
+// large interior margin alone does not guarantee the height check.
+bool interiorOccluder(uint token, float3 n, float3 p, float radius, float d) {
+    float cell = clip.cellSize;
+    // Reject small patches before fetching the vertices. A triangle
+    // containing a disk of radius r has double area >= 6*sqrt(3)*r^2.
+    float minArea = 10.f * (radius * cell) * (radius * cell);
+    float area2 = dot(n,n);
+    if (token == 0xffffffffu || !(abs(d) < 3.5f && area2 > minArea * minArea)) return false;
+    // Rounding the octahedron perturbs x,y by at most .5/q and z by
+    // 1/q. Converting from L1 back to unit length costs at most sqrt(3).
+    // With q=127 and radius 2.75, the height error is < .047 cells,
+    // including the 1/16384 scalar error. The larger inline brick ball
+    // requires the q=1016 encoding. Keep .018 for float roundoff.
+    if (radius > 2.75f && (clip.invalidate & 4u) == 0u) return false;
+    Triangle t = ((Triangle*)clip.triangles)[token];
+    float3 extent = max(max(abs(t.a), abs(t.b)), max(abs(t.c), abs(p)));
+    if (!(cell >= 1.e-7f && cell <= 1.e5f && all(extent <= 2048.f * cell))) return false;
+    float3 ab = t.b - t.a, ac = t.c - t.a;
+    float area = sqrt(area2);
+    float3 normal = n / area;
+    float3 gb = cross(ac, normal), gc = cross(normal, ab);
+    float3 q = p - t.a;
+    float b = dot(q, gb), c = dot(q, gc);
+    float3 widths = float3(length(gb+gc), length(gb), length(gc));
+    return all(float3(area-b-c, b, c) > (radius+.0625f) * cell * widths);
+}
+
 // The canonical hemisphere loses the original facing. Classify thin
 // opposing walls before folding their normals. The signed L1 distances
 // cancel the sample offset for parallel walls, even at a brick center.
-// Store the pair hint in the second token's unused bits 27..31. The
-// first token's corresponding bits still belong to the distance seed.
-uint4 encodePair(uint a, float3 ga, uint b, float3 gb, float3 p) {
+// The first token's top bits belong to the distance seed. In the second
+// token bit 27 marks a shell and bit 28 certifies the primary footprint.
+// Preserve the absent ID sentinel, using its unused payload in that case.
+uint4 encodePair(uint a, float3 ga, uint b, float3 gb, float3 p, float radius) {
     float da, db;
     uint2 first = encodeHermite(a, ga, p, da);
     uint2 second = encodeHermite(b, gb, p, db);
@@ -101,6 +132,10 @@ uint4 encodePair(uint a, float3 ga, uint b, float3 gb, float3 p) {
         opposite * opposite >= .99f * dot(ga, ga) * dot(gb, gb) &&
         gap >= .00390625f && gap <= .25f)
         second.x |= 0x08000000u;
+    else if (radius > 0.f && interiorOccluder(a, ga, p, radius, da)) {
+        if (b == 0xffffffffu) second.y = 1u;
+        else second.x |= 0x10000000u;
+    }
     return uint4(first, second);
 }
 
@@ -377,7 +412,7 @@ void selectSheets(float3 p, inout Surface a, inout Surface b, Surface c, Surface
 
 // Classify bricks by the number of independent sheets in the narrow band.
 // With at most two, a single coarse Hermite sample per sheet is sufficient.
-groupshared uint lowest, highest, mixed;
+groupshared uint lowest, highest, mixed, occupiedPairs;
 // Coarse records remain the conservative source for the distance sweep.
 // Only selected cells own octants. Match the page budget in software_clipmap.cpp.
 static const uint maxParents = 18u;
@@ -414,6 +449,7 @@ void recordBrick(uint4* headers, uint slot, uint page, uint lane, int3 brick, ui
         lowest = 0xffffffffu;
         highest = 0u;
         mixed = 0u;
+        occupiedPairs = 0u;
         urgent[0] = urgent[1] = fallback[0] = fallback[1] = admitted[0] = admitted[1] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -425,6 +461,10 @@ void recordBrick(uint4* headers, uint slot, uint page, uint lane, int3 brick, ui
         if (c.d2 <= .5625f * clip.cellSize * clip.cellSize) InterlockedOr(urgent[word], bit);
         else InterlockedOr(fallback[word], bit);
     }
+    // One bit per adjacent x pair. Include any potential child, even
+    // when it ultimately loses the second-stage allocation competition.
+    if (a != 0xffffffffu || b != 0xffffffffu || risk)
+        InterlockedOr(occupiedPairs, 1u << (lane >> 1u));
     if (a != 0xffffffffu) {
         InterlockedMin(lowest, min(a,b));
         InterlockedMax(highest, b == 0xffffffffu ? a : max(a,b));
@@ -476,19 +516,20 @@ void recordBrick(uint4* headers, uint slot, uint page, uint lane, int3 brick, ui
                 }
             }
         }
-        ((uint4*)clip.surfaces)[base + 64u + index] = encodePair(x.id, x.gradient, y.id, y.gradient, center);
+        ((uint4*)clip.surfaces)[base + 64u + index] = encodePair(x.id, x.gradient, y.id, y.gradient, center, 0.f);
     }
     if (lane == 0u) {
         // A removal can turn an occupied brick into an empty one. It is
         // safe to skip this brick alone until the next directional sweep.
         uint4 code = uint4(0xffffffffu, 0x11111111u, 0x11111111u, 0x11111111u);
-        if (mixed != 0u || any(extra != 0u)) code = uint4(0x80000000u | base, extra, 0u);
+        // Negative polarity keeps an older zero-filled header conservative.
+        if (mixed != 0u || any(extra != 0u)) code = uint4(0x80000000u | base, extra, ~occupiedPairs);
         else if (lowest != 0xffffffffu) {
             uint second = highest != lowest ? highest : 0xffffffffu;
             float3 center = float3(brick * 4 + 2) * clip.cellSize;
             Triangle* triangles = (Triangle*)clip.triangles;
             code = encodePair(lowest, coarseGradient(triangles, lowest),
-                              second, coarseGradient(triangles, second), center);
+                              second, coarseGradient(triangles, second), center, 7.f);
         }
         headers[slot] = code;
     }
@@ -677,7 +718,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : 
             reserveSheet(fourth, picked, c, d);
         }
         recordBrick(headers, slot, page, lane, brick, nearest.id, other.id, c, d, p);
-        uint4 value = encodePair(nearest.id, nearest.gradient, other.id, other.gradient, p);
+        uint4 value = encodePair(nearest.id, nearest.gradient, other.id, other.gradient, p, 2.75f);
         value.x |= q << 27u;
         ((uint4*)clip.surfaces)[pageBase(page) + lane] = value;
     }

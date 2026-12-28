@@ -349,7 +349,10 @@ TriangleHit oc_grid_trace(uint64_t handle, Ray ray, out float distance, bool sha
         return oc_trace_miss();
     OCGridScene scene = *((OCGridScene*)handle);
     TriangleHit hit = oc_trace_miss();
-    if (scene.background != 0) hit = oc_static_trace(scene.background, ray, distance);
+    // Unfiltered visibility only. Retries need the original hit identity
+    // and a non-identity slot map must be checked even for opaque hits.
+    bool opaqueShadow = shadow && scene.slotCount == 0u && ray.org_min.w == 0.f;
+    if (scene.background != 0) hit = oc_static_trace(scene.background, ray, shadow, opaqueShadow, distance);
     // Both clipmap pages and the exterior field store the bake-time slot.
     // Resolve it before comparing ties against the current dynamic table.
     if (scene.slotCount != 0u && hit.inst_id != 0xffffffffu) {

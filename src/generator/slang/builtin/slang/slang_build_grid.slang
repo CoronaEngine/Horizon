@@ -309,7 +309,39 @@ float edgeDistance(float3 p, float3 edge, float invLength2) {
     return dot(v, v);
 }
 
-void splat(uint* words, Field field, Seed s, uint id, uint3 cell) {
+// One 128-thread group often has many faces competing for the same cells.
+// Accumulate two distinct winners per cell before folding the secondary
+// layer. Hash collisions fall back to the original device atomics.
+static const uint groupSlots = 256u;
+groupshared uint sampleKeys[groupSlots];
+groupshared uint primarySamples[groupSlots];
+groupshared uint secondarySamples[groupSlots];
+
+void publishSample(uint* words, uint offset, uint layers, uint key, uint record, uint runner) {
+    uint brick = key >> 6u, slot = key & 63u;
+    uint page = offset + brick * 64u;
+    uint prior;
+    InterlockedExchange(publishedPages[brick & 127u], page, prior);
+    if (prior != page) InterlockedOr(words[16u + brick], page);
+    uint old;
+    InterlockedMax(words[page + slot], record, old);
+    // The best loser is either the runner-up in this group or the lower
+    // of the two device competitors. An unchanged page can already hold
+    // an identical winner, which must not displace a different runner-up.
+    uint other = max(runner, old == record ? 0u : min(old, record));
+    uint rank = other >> 25u;
+    if (rank < 79u) return; // second layer only within 0.75 cells
+    // Fold 4^3 cells onto 16 lanes *after* resolving the exact cell. The
+    // Z tag disambiguates the four sources. The surface supplies the sign.
+    uint z = slot >> 4u;
+    uint folded = (slot & 15u) ^ (z | (z << 2u));
+    uint address = layers + brick * 16u + folded;
+    uint second = ((rank - 64u) << 26u) | (((other >> 1u) & 0xffffffu) << 2u) | z;
+    InterlockedMax(words[address], second, old);
+    if (old == 0u) InterlockedOr(words[16u + brick], 0x80000000u);
+}
+
+void splat(uint* words, Field field, Seed s, uint id, uint3 cell, bool combine) {
     float3 p = float3(cell) - s.a;
     float height = dot(p, s.normal);
     if (abs(height) > band) return;
@@ -333,36 +365,25 @@ void splat(uint* words, Field field, Seed s, uint id, uint3 cell) {
     // addresses let small and wide splats publish the same page without
     // allocating, clearing, or waiting for another thread.
     uint brick = bpos.x + dims.x * (bpos.y + dims.y * bpos.z);
-    uint page = field.offset + brick * 64u;
-    // A prior equal value means another lane in this workgroup will
-    // publish the directory entry. Hash collisions only repeat that OR.
-    uint prior;
-    InterlockedExchange(publishedPages[brick & 127u], page, prior);
-    if (prior != page) InterlockedOr(words[16u + brick], page);
     uint slot = (cell.x & 3u) + 4u*(cell.y & 3u) + 16u*(cell.z & 3u);
-    uint old;
-    InterlockedMax(words[page + slot], record, old);
-    // The atomic loser is either this sample or the displaced winner.
-    // Each distinct non-winner enters the same reduction regardless of
-    // splat order. A retained page may see its original winner again.
-    if (old == 0u || old == record) return;
-    uint other = min(old, record);
-    uint rank = other >> 25u;
-    if (rank < 79u) return; // second layer only within 0.75 cells
-    // Fold the 4^3 brick onto 16 lanes. Every axis-aligned slice is
-    // injective. The z tag disambiguates the four possible source cells.
-    // Preserve the original 1/64-cell magnitude and 24-bit owner. Its
-    // sign comes from the stored gradient at the chosen cell center.
-    uint2 key = (cell.xy ^ cell.zz) & 3u;
-    uint address = field.layers + brick * 16u + key.x + 4u * key.y;
-    uint second = ((rank - 64u) << 26u) | (((other >> 1u) & 0xffffffu) << 2u) | (cell.z & 3u);
-    InterlockedMax(words[address], second, old);
-    if (old == 0u) InterlockedOr(words[16u + brick], 0x80000000u);
+    uint key = brick * 64u + slot;
+    if (combine) {
+        uint at = (key ^ (key >> 8u) ^ (key >> 15u)) & (groupSlots - 1u);
+        uint owner;
+        InterlockedCompareExchange(sampleKeys[at], 0xffffffffu, key, owner);
+        if (owner == 0xffffffffu || owner == key) {
+            uint old;
+            InterlockedMax(primarySamples[at], record, old);
+            if (old != 0u && old != record) InterlockedMax(secondarySamples[at], min(old, record));
+            return;
+        }
+    }
+    publishSample(words, field.offset, field.layers, key, record, 0u);
 }
 
 // A single thread usually touches only a handful of samples. Large faces
 // are queued once for group-parallel processing in the next dispatch.
-void seedFace(BuildGrid job, uint id, uint* words, uint* queue) {
+void seedFace(BuildGrid job, uint id, uint* words, uint* queue, bool combine) {
     uint localId = id;
     id += job.first;
     Field field;
@@ -396,7 +417,9 @@ void seedFace(BuildGrid job, uint id, uint* words, uint* queue) {
     uint3 first = uint3(max(0.f, ceil(lo - band)));
     uint3 last = uint3(min(float3(field.dims - 1u), floor(hi + band)));
     uint3 width = last - first + 1u;
-    if (width.x * width.y * width.z > 128u) {
+    // Bound the serial tail of a group. The projected pass below tests
+    // the same band and owns the same face ID, regardless of queue order.
+    if (width.x * width.y * width.z > 96u) {
         if (job.passIndex != 0u) {
             storeAligned<16>(rows, float4(vertex, 0.f));
             storeAligned<16>(rows + 1u, float4(b, 0.f));
@@ -411,7 +434,7 @@ void seedFace(BuildGrid job, uint id, uint* words, uint* queue) {
     // One loop keeps lanes with differently shaped footprints together.
     uint3 cell = first;
     [loop] for (uint i = 0u; i < width.x * width.y * width.z; ++i) {
-        splat(words, field, s, id, cell);
+        splat(words, field, s, id, cell, combine);
         bool row = cell.x == last.x;
         bool slice = row && cell.y == last.y;
         cell = uint3(row ? first.x : cell.x + 1u, slice ? first.y : cell.y + uint(row), cell.z + uint(slice));
@@ -456,7 +479,7 @@ void seedLarge(BuildGrid job, uint lane, uint group, uint* words, uint* queue) {
             int z1 = min(int(last[w]), int(floor(h + radius + .0001f)));
             [loop] for (int z = z0; z <= z1; ++z) {
                 cell[w] = uint(z);
-                splat(words, field, s, id, cell);
+                splat(words, field, s, id, cell, false);
             }
         }
     }
@@ -559,10 +582,32 @@ void main(uint3 index : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
         return;
     }
     uint* queue = words + job.triangles + (job.passIndex != 0u ? 13u : 12u) * job.total;
+    // All barriers below are group-uniform, including the last partial
+    // group and the padding rows when meshes in a batch vary in size.
+    uint first = id - lane;
+    if (pc.passIndex == 1u && first >= job.count) return;
+    bool combine = pc.passIndex == 1u && first + 128u <= job.count;
     publishedPages[lane] = 0u;
+    if (combine) {
+        [unroll] for (uint i = lane; i < groupSlots; i += 128u) {
+            sampleKeys[i] = 0xffffffffu;
+            primarySamples[i] = 0u;
+            secondarySamples[i] = 0u;
+        }
+    }
     GroupMemoryBarrierWithGroupSync();
     if (pc.passIndex == 1u) {
-        if (id < job.count) seedFace(job, id, words, queue);
+        if (id < job.count) seedFace(job, id, words, queue, combine);
+        if (combine) {
+            GroupMemoryBarrierWithGroupSync();
+            uint offset = pageOffset(job);
+            uint layers = layerOffset(job, offset);
+            [unroll] for (uint i = lane; i < groupSlots; i += 128u) {
+                uint key = sampleKeys[i];
+                if (key != 0xffffffffu)
+                    publishSample(words, offset, layers, key, primarySamples[i], secondarySamples[i]);
+            }
+        }
     } else if (pc.passIndex == 2u) {
         // Every non-empty job runs this pass, even with an empty wide queue.
         // The snapshot's upper bound (words 11..13) has been consumed by

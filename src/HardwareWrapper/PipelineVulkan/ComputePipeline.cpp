@@ -6,6 +6,10 @@
 #include <span>
 #include <array>
 #include <stdexcept>
+#include <charconv>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
 
 template<class CS>
 struct ComputePipeline<CS>::Impl
@@ -143,8 +147,122 @@ ComputePipeline<CS>& ComputePipeline<CS>::operator=(ComputePipeline&&) noexcept 
 
 template struct ComputePipeline<void>;
 
+// The private stage ABI is described by the entry points in the same
+// SPIR-V module as main. Never depend on a second cache lookup at dispatch.
+struct ComputePipelineVulkan::Wavefront
+{
+    static constexpr uint32_t baseBytes = 32, pushBytes = 44, headerBytes = 16;
+    static constexpr uint32_t rounds = 16;
+    static constexpr std::array<std::string_view, 6> names{
+        "oc_sdf_v1_init_", "oc_sdf_v1_front", "oc_sdf_v1_shadow",
+        "oc_sdf_v1_back", "oc_sdf_v1_closest", "oc_sdf_v1_finish"};
+    std::array<VkPipeline, 6> pipelines{};
+    bool disabled{};
+    std::string init;
+    uint32_t stride{}, budget{};
+    std::mutex mutex;
+    std::shared_ptr<HardwareBuffer> storage;
+    uint32_t reserved{};
+
+    static std::unique_ptr<Wavefront> inspect(const ComputePipeline<>::RuntimeShader& shader)
+    {
+        if (shader.pushBytes != baseBytes || shader.entryPoint != "main") return {};
+        const auto& words = shader.spirv;
+        std::string_view init;
+        unsigned mask = 0;
+        for (size_t offset = 5; offset < words.size();) {
+            const auto size = words[offset] >> 16, op = words[offset] & 0xffffu;
+            if (!size || size > words.size() - offset) return {};
+            if (op == 16 || op == 331) break; // Execution modes follow all OpEntryPoint records.
+            if (op == 15 && size >= 4 && words[offset+1] == 5) {
+                auto begin = reinterpret_cast<const char*>(words.data()+offset+3);
+                auto end = static_cast<const char*>(std::memchr(begin, 0, (size-3)*4));
+                if (!end) return {};
+                std::string_view name(begin, end-begin);
+                if (name.starts_with(names[0])) { init = name; mask |= 1; }
+                for (size_t i = 1; i < names.size(); ++i)
+                    if (name == names[i]) mask |= 1u << i;
+            }
+            offset += size;
+        }
+        if (mask != 63) return {};
+        auto result = std::make_unique<Wavefront>();
+        result->init = init;
+        auto end = init.data()+init.size();
+        auto parsed = std::from_chars(init.data()+names[0].size(), end, result->stride);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || result->stride < 64 ||
+            result->stride > 2048 || result->stride % 16) return {};
+        auto caps = ComputePipeline<>::capabilities();
+        if (caps.maxPushBytes < pushBytes || !caps.subgroupBallot || caps.subgroupSize != 32) return {};
+        result->budget = static_cast<uint32_t>(std::min<uint64_t>(256ull << 20, caps.deviceLocalMemoryBytes / 32));
+        if (result->budget < headerBytes + result->stride) return {};
+        return result;
+    }
+
+    // A queued command owns a lease until it retires. Additional views can
+    // use the direct entry instead of aliasing an in-flight allocation.
+    std::shared_ptr<HardwareBuffer> acquire(const std::vector<uint8_t>& push, ktm::uvec3 groups, uint32_t& rows)
+    {
+        if (push.size() < baseBytes) return {};
+        std::array<uint32_t, 6> dims;
+        std::memcpy(dims.data(), push.data() + 8, sizeof(dims));
+        const auto [width, height, depth, bx, by, bz] = dims;
+        if (!width || !height || depth != 1 || bx || by || bz || groups.z != 1 ||
+            groups.y != height || groups.x != 1 + (width - 1) / 32) return {};
+        rows = std::min(height, (budget - headerBytes) / stride / width);
+        if (!rows) return {};
+        const auto bytes = headerBytes + rows * width * stride;
+        std::lock_guard lock(mutex);
+        if (disabled || (storage && storage.use_count() > 1)) return {};
+        if (reserved < bytes) {
+            storage.reset();
+            reserved = 0;
+            try {
+                storage = std::make_shared<HardwareBuffer>(HardwareBuffer::deviceLocal(
+                    bytes, 1, HardwareBuffer::Usage::StorageBuffer));
+            } catch (const std::exception&) { return {}; }
+            if (!*storage) return {};
+            reserved = bytes;
+        }
+        return storage;
+    }
+
+    void record(VkCommandBuffer cb, VkPipelineLayout layout, ktm::uvec3 groups, std::vector<uint8_t>& push,
+                uint32_t rows) const
+    {
+        uint32_t width;
+        std::memcpy(&width, push.data()+8, sizeof(width));
+        for (uint32_t base = 0; base < groups.y;) {
+            auto height = std::min(rows, groups.y-base);
+            auto count = width * height;
+            std::memcpy(push.data()+24, &base, sizeof(base));
+            std::memcpy(push.data()+40, &count, sizeof(count));
+            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes, push.data());
+            auto run = [&](unsigned stage) {
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[stage]);
+                vkCmdDispatch(cb, groups.x, height, 1);
+                if (stage == 5 && base + height == groups.y) return;
+                VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+            };
+            run(0);
+            for (uint32_t n = 0; n < rounds; ++n) {
+                run(1);
+                run(2);
+                run(3);
+                if (n + 1 < rounds) run(4);
+            }
+            run(5); // resumes any still-live path, then executes the original epilogue once
+            base += height;
+        }
+    }
+};
+
 ComputePipelineVulkan::ComputePipelineVulkan(ComputePipeline<>::RuntimeShader shader)
-    : shader(std::move(shader)) {}
+    : wavefront(Wavefront::inspect(shader)), shader(std::move(shader)) {}
 ComputePipelineVulkan::~ComputePipelineVulkan()
 {
     if (!pipeline && !pipelineLayout && !uboDescriptorSetLayout) return;
@@ -156,6 +274,8 @@ ComputePipelineVulkan::~ComputePipelineVulkan()
 
     if (device != VK_NULL_HANDLE)
     {
+        if (wavefront)
+            for (auto p : wavefront->pipelines) if (p) vkDestroyPipeline(device, p, nullptr);
         if (coveragePipeline) vkDestroyPipeline(device, coveragePipeline, nullptr);
         if (pipeline != VK_NULL_HANDLE)
         {
@@ -197,7 +317,7 @@ void ComputePipelineVulkan::createComputePipeline()
     VkPushConstantRange pushConstantRange{};
     pushConstantRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pushConstantRange.offset = 0;
-    pushConstantRange.size = shader.pushBytes;
+    pushConstantRange.size = wavefront ? Wavefront::pushBytes : shader.pushBytes;
 
     // 获取描述符集布局
     // 创建 per-pipeline UBO 描述符（如果有 UBO）
@@ -231,6 +351,27 @@ void ComputePipelineVulkan::createComputePipeline()
 
     // 创建计算管线
     pipeline = createVariant(false);
+    if (wavefront) {
+        try {
+            for (size_t i = 0; i < wavefront->pipelines.size(); ++i) {
+                const auto entry = i ? Wavefront::names[i].data() : wavefront->init.c_str();
+                wavefront->pipelines[i] = createVariant(false, entry);
+                if (!wavefront->pipelines[i]) break;
+            }
+        } catch (const std::runtime_error&) {
+            // The original entry point is still usable if an optional stage failed.
+        }
+        if (!wavefront->pipelines.back()) {
+            std::lock_guard storageLock(wavefront->mutex);
+            wavefront->disabled = true;
+            wavefront->storage.reset();
+            wavefront->reserved = 0;
+            for (auto& p : wavefront->pipelines) {
+                if (p) vkDestroyPipeline(device, p, nullptr);
+                p = VK_NULL_HANDLE;
+            }
+        }
+    }
 }
 
 VkPipeline ComputePipelineVulkan::selectPipeline(bool coverage)
@@ -241,7 +382,7 @@ VkPipeline ComputePipelineVulkan::selectPipeline(bool coverage)
     return coveragePipeline;
 }
 
-VkPipeline ComputePipelineVulkan::createVariant(bool coverage) const
+VkPipeline ComputePipelineVulkan::createVariant(bool coverage, const char* entryName) const
 {
     const auto mainDevice = getHardwareContext().getMainDevice();
     const auto device = mainDevice->deviceManager.getLogicalDevice();
@@ -254,7 +395,7 @@ VkPipeline ComputePipelineVulkan::createVariant(bool coverage) const
     VkPipelineShaderStageCreateInfo shaderStageInfo{};
     shaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     shaderStageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    shaderStageInfo.pName = shader.entryPoint.c_str();
+    shaderStageInfo.pName = entryName ? entryName : shader.entryPoint.c_str();
     shaderStageInfo.pSpecializationInfo = coverage ? &options : nullptr;
     VkComputePipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -265,6 +406,7 @@ VkPipeline ComputePipelineVulkan::createVariant(bool coverage) const
     VkPipeline variant = VK_NULL_HANDLE;
     const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &variant);
     vkDestroyShaderModule(device, pipelineInfo.stage.module, nullptr);
+    if (entryName && result != VK_SUCCESS) return VK_NULL_HANDLE;
     coronaHardwareCheck(result);
     return variant;
 }
@@ -286,9 +428,28 @@ HardwareExecutor::Command::Impl::Dispatch::Dispatch(
                              resources, arguments, argumentAddressOffset, pointers);
 }
 
+auto HardwareExecutor::Command::Impl::Dispatch::queueEntry(std::shared_ptr<Impl> owner) -> Entry
+{
+    if (coverage || !backend->wavefront) return RecordedCommand(*this, std::move(owner));
+    // A command can be copied and enqueued on independent executors.
+    // Lease scratch at enqueue, never in the shared command template.
+    auto invocation = std::make_shared<Dispatch>(*this);
+    auto& wf = *backend->wavefront;
+    invocation->waveStorage = wf.acquire(pushConstant, groupCount, invocation->waveRows);
+    if (invocation->waveStorage) {
+        invocation->pushConstant.resize(wf.pushBytes);
+        const auto address = ResourceManager::addressOf(*invocation->waveStorage);
+        std::memcpy(invocation->pushConstant.data() + wf.baseBytes, &address, sizeof(address));
+    }
+    return RecordedCommand(*invocation, invocation);
+}
+
 void HardwareExecutor::Command::Impl::Dispatch::resolveResourceUses(ResourceAccessList& result)
 {
     bindings->resolveResourceUses(result);
+    if (waveStorage)
+        result.buffer(*ResourceManager::get(*waveStorage), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 }
 
 void HardwareExecutor::Command::Impl::Dispatch::commitCommand(HardwareExecutorVulkan& executor)
@@ -299,6 +460,13 @@ void HardwareExecutor::Command::Impl::Dispatch::commitCommand(HardwareExecutorVu
     if (!uniform) uniform = backend->uniformPool.acquire(uniformBytes, backend->uboDescriptorSetLayout);
     bindShaderTables(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->pipelineLayout,
                      uniform ? uniform->set : VK_NULL_HANDLE);
+    if (waveStorage && backend->wavefront->pipelines.back()) {
+        const auto& wf = *backend->wavefront;
+        if (std::getenv("OC_SDF_REPORT"))
+            std::fprintf(stderr, "SDF wavefront stride=%u rows=%u rounds=%u\n", wf.stride, waveRows, wf.rounds);
+        wf.record(commandBuffer, backend->pipelineLayout, groupCount, pushConstant, waveRows);
+        return;
+    }
     if (!pushConstant.empty())
         vkCmdPushConstants(commandBuffer, backend->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                            0, static_cast<uint32_t>(pushConstant.size()), pushConstant.data());

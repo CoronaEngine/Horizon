@@ -2,6 +2,7 @@
 #include "software_trace_config.h"
 #include "spirv_target.h"
 #include "spirv_cache.h"
+#include "sdf_wavefront.h"
 
 #include "ast_to_slang_source.h"
 #include "ast/function_requirements.h"
@@ -448,6 +449,30 @@ void load_libraries(slang::ISession *session, const ShaderLibraries &libraries) 
     }
 }
 
+// Keep the ordinary kernel and its continuations together. No companion
+// files, process-wide pipeline registry or public RuntimeShader extensions.
+vector<uint32_t> compile_wavefront(slang::ISession *session, slang::IModule *module,
+                                   const sdf_wavefront::Program &program) {
+    std::array<Slang::ComPtr<slang::IEntryPoint>, 7> entries;
+    std::array<slang::IComponentType *, 8> components{module};
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const char *name = i ? program.entries[i - 1].c_str() : "main";
+        if (SLANG_FAILED(module->findEntryPointByName(name, entries[i].writeRef())) || !entries[i]) return {};
+        components[i + 1] = entries[i].get();
+    }
+    Slang::ComPtr<slang::IComponentType> linked;
+    Slang::ComPtr<slang::IBlob> diagnostics, blob;
+    auto result = session->createCompositeComponentType(components.data(), components.size(),
+                                                        linked.writeRef(), diagnostics.writeRef());
+    report_diagnostics(diagnostics.get());
+    if (SLANG_FAILED(result) || !linked) return {};
+    result = linked->getTargetCode(0, blob.writeRef(), diagnostics.writeRef());
+    report_diagnostics(diagnostics.get());
+    if (SLANG_FAILED(result) || !blob || blob->getBufferSize() % sizeof(uint32_t)) return {};
+    const auto *words = static_cast<const uint32_t *>(blob->getBufferPointer());
+    return {words, words + blob->getBufferSize() / sizeof(uint32_t)};
+}
+
 vector<uint32_t> compile_entry(slang::ISession *session, slang::IModule *module, const Stage &stage,
                                bool has_imports) {
     Slang::ComPtr<slang::IEntryPoint> entry;
@@ -605,6 +630,10 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
     const auto builtins = builtin_hash(config_.builtin_directory);
     const auto defines = shader_defines(config_, context.options, mode, workgroup_size);
     const auto cache_dir = config_.cache_directory / "slang_cache";
+    const auto *wave_override = std::getenv("OC_SDF_WAVEFRONT");
+    const bool wave_candidate = mode == ShaderExecutionMode::ComputeSoftwareTrace &&
+        context.description == "ReSTIR GI shared PT initial candidates" && config_.supports_warp32 &&
+        (!wave_override || string_view(wave_override) != "0");
     const bool reuse = context.options.reuse_static_program && !native && requirements && !requirements->has_host_branches;
     uint64_t identity{};
     if (reuse) {
@@ -613,7 +642,7 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
         const auto &libs = requirements->libraries;
         const auto dependencies = FloatControls{config_, false}.cache_key(builtins, global_for(libs), libs);
         identity = hash64(function.hash(), requirements->expression_types, function.grid_dim(),
-                          context.argument_uniform_bytes, context.description, mode, defines, dependencies);
+                          context.argument_uniform_bytes, context.description, mode, defines, dependencies, wave_candidate);
         if (auto it = compute_files_.find(identity); it != compute_files_.end()) {
             auto spirv = read_spirv(cache_dir / (it->second + ".spv"));
             if (!spirv.empty()) {
@@ -628,9 +657,11 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
     OC_ERROR_IF(body.empty(), "Slang source missing for ", function_name);
     const FloatControls controls{config_, requires_half_rte};
     const string source = defines + device_builtins() + body;
+    auto wavefront = wave_candidate && libraries.empty() ? sdf_wavefront::lower(source) : std::nullopt;
+    const auto &compiled_source = wavefront ? wavefront->source : source;
     const auto stages = native ? span<const Stage>(native_stages) : span<const Stage>(compute_stages);
     auto key = hash64(controls.cache_key(builtins, global_for(libraries), libraries),
-                      source, context.description, string_view(label));
+                      compiled_source, context.description, string_view(label));
     for (const auto &stage : stages) key = hash64(key, stage.stage, string_view(stage.entry));
     const string program_key = ocarina::format("{}_{}_{:x}", function_name, label, key);
     fs::create_directories(cache_dir);
@@ -641,7 +672,7 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
         const string name = ocarina::format("{}_{}_{}", program_key, stage.label, stage.entry);
         const auto path = cache_dir / (name + ".spv");
         const auto diagnostic = cache_dir / (name + ".slang");
-        if (!fs::exists(diagnostic)) write_cache_file(diagnostic, source.data(), source.size());
+        if (!fs::exists(diagnostic)) write_cache_file(diagnostic, compiled_source.data(), compiled_source.size());
         auto spirv = read_spirv(path);
         if (spirv.empty()) {
             OC_INFO_FORMAT("shader SPIR-V cache miss: {}.spv", name);
@@ -649,11 +680,20 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
             if (!module) {
                 session.attach(acquire_session(mode, libraries));
                 Slang::ComPtr<slang::IBlob> diagnostics;
-                module = session->loadModuleFromSourceString(program_key.c_str(), nullptr, source.c_str(), diagnostics.writeRef());
+                module = session->loadModuleFromSourceString(program_key.c_str(), nullptr, compiled_source.c_str(), diagnostics.writeRef());
                 report_diagnostics(diagnostics.get());
+                if (wavefront) {
+                    if (module) spirv = compile_wavefront(session.get(), module.get(), *wavefront);
+                    if (spirv.empty()) {
+                        OC_WARNING("SDF staging unavailable, compiling the synchronous entry");
+                        module = session->loadModuleFromSourceString((program_key + "_direct").c_str(), nullptr,
+                                                                     source.c_str(), diagnostics.writeRef());
+                        report_diagnostics(diagnostics.get());
+                    }
+                }
                 OC_ERROR_IF(!module, "Slang source failed for ", diagnostic.string());
             }
-            spirv = compile_entry(session.get(), module.get(), stage, !libraries.empty());
+            if (spirv.empty()) spirv = compile_entry(session.get(), module.get(), stage, !libraries.empty());
             finalize_spirv(spirv, mode, controls, !libraries.empty());
             write_cache_file(path, spirv.data(), spirv.size() * sizeof(uint32_t));
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();

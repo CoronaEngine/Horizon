@@ -88,7 +88,7 @@ std::vector<DynamicGrid> update_pose_grids(std::vector<HardwareExecutor::Command
         HardwareBuffer storage;
     };
     struct Layout {
-        uint32_t side, triangles, bytes, faces;
+        uint32_t side, sample_base, triangles, bytes, faces;
         Allocation *allocation{};
     };
     std::map<const void *, Allocation> owners;
@@ -130,14 +130,15 @@ std::vector<DynamicGrid> update_pose_grids(std::vector<HardwareExecutor::Command
         const uint32_t flags = pose.bounded ? ((volume / 64 + 127u) / 128u) * 4u : 0u;
         // Every 4^3 page has 64 primary samples and a 16-word sparse
         // second layer. Keep the primary volume budget and lattice intact.
-        const uint32_t triangles = (16 + volume / 64 + flags + capacity + capacity / 4u + 3) & ~3u;
+        const uint32_t sample_base = 16 + volume / 64 + flags;
+        const uint32_t triangles = (sample_base + capacity + capacity / 4u + 3) & ~3u;
         // Surface gradients (12 words) double as the build snapshot. An
         // extra word per face bounds the queue for parallel wide splats.
         // A posed grid also retains the narrow-band page range per face.
         const auto stride = pose.bounded ? 14u : 13u;
         const auto bytes = checked_dimension(((size_t(triangles) + size_t(n) * stride + 3) & ~size_t(3)) * 4);
         auto &layout = layouts[i];
-        layout = {side, triangles, bytes, n};
+        layout = {side, sample_base, triangles, bytes, n};
         if (src.owner) {
             // Every range is 16-byte aligned. Keep exceptional large parts
             // independent to bound storage retained by a paused accessory.
@@ -165,11 +166,11 @@ std::vector<DynamicGrid> update_pose_grids(std::vector<HardwareExecutor::Command
             bindings.reserve(count);
             inputs.reserve(3 * count);
             const bool batch_clear = mode != 0u || count >= 4;
-            uint32_t width = 0, source_width = 0, splats = 0, clear_width = 0;
+            uint32_t width = 0, source_width = 0, splats = 0, clear_width = 0, transfer_width = 0;
             for (size_t j = first; j < first + count; ++j) {
                 const auto i = indices[j];
                 const auto &src = sources[i];
-                const auto [side, triangles, bytes, n, pack] = layouts[i];
+                const auto [side, sample_base, triangles, bytes, n, pack] = layouts[i];
                 auto &grid = results[i];
                 grid.face_count = n;
                 auto &storage = pack ? pack->storage : grid.data;
@@ -177,7 +178,17 @@ std::vector<DynamicGrid> update_pose_grids(std::vector<HardwareExecutor::Command
                                                                      HardwareBuffer::Usage::StorageBuffer);
                 if (pack) grid.data = storage;
                 grid.builder = builder;
-                const auto clear_words = triangles;
+                // Incremental builds only clear the directory and dirty mask.
+                // transferPose initializes every fitted sample, even if a
+                // lattice change or too many dirty pages force a full reseed.
+                const auto clear_words = mode == 2u ? sample_base : triangles;
+                if (mode == 2u) {
+                    // One lane copies four primary samples plus the matching
+                    // folded layer, and one uint4 of chart/range data.
+                    const auto samples = (triangles - sample_base) / 5u;
+                    const auto rows = (13u * n + 3u) / 4u;
+                    transfer_width = std::max(transfer_width, std::max(samples, rows));
+                }
                 if (!batch_clear) commands.emplace_back(grid.data.fill(0, grid.byte_offset, clear_words * 4u));
                 const auto record = uint32_t(jobs.size() * sizeof(GridPush));
                 bindings.push_back({grid.data.storeReadWriteDescriptor(), Target::Arguments,
@@ -265,7 +276,9 @@ std::vector<DynamicGrid> update_pose_grids(std::vector<HardwareExecutor::Command
                 // Mark both old and new coverage, then copy untouched
                 // sparse pages. No readback or in-place mutation.
                 dispatch(4u, source_width, true);
-                dispatch(7u, 128u, false);
+                // The shader loops at 128 groups x 128 lanes only when a
+                // single dispatch cannot cover the complete allocation.
+                dispatch(7u, std::min(128u, (transfer_width + 127u) / 128u), false);
             }
             dispatch(1u, mode ? source_width : width, mode != 0u);
             dispatch(2u, splats, false);

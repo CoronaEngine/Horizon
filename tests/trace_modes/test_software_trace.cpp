@@ -583,6 +583,47 @@ void check_dynamic() {
         require(staging.copyToData(words), "local grid readback failed");
         return words;
     };
+    // Four sheets, two complete groups and a one-face tail. The first
+    // 128 faces cover more than 256 distinct cells, so the group table
+    // must spill without losing the secondary sample. Split the exact
+    // same ordered faces into short parts to force direct device writes.
+    {
+        constexpr uint count = 257u;
+        std::vector<float3> vertices;
+        std::vector<Triangle> indices;
+        for (uint i = 0; i < count; ++i) {
+            const uint p = i % 64u;
+            auto base = make_float3(2.f + 3.f * (p % 8u), 2.f + 3.f * (p / 8u), 3.f + .125f * ((i / 64u) % 4u));
+            // Exactly 96 and 105 candidate cells, with a one-unit lattice.
+            if (i == 254u || i == 255u) base = make_float3(1.f, 1.f, 3.f);
+            vertices.push_back(base);
+            vertices.push_back(base + make_float3(i == 254u ? 1.f : i == 255u ? 2.f : .5f, 0.f, 0.f));
+            vertices.push_back(base + make_float3(0.f, i == 254u ? 5.f : i == 255u ? 4.f : .5f, 0.f));
+            indices.emplace_back(3u*i, 3u*i+1u, 3u*i+2u);
+        }
+        const HardwareBuffer input(vertices, test::storage);
+        auto build = [&](uint chunk) {
+            std::vector<detail::DynamicGridSource> pieces;
+            for (uint i = 0; i < count; i += chunk) {
+                const uint n = std::min(chunk, count - i);
+                const HardwareBuffer ids(std::span{indices}.subspan(i, n), test::storage);
+                pieces.push_back({input, ids, count * 3u, n, sizeof(float3), 0, sizeof(Triangle)});
+            }
+            pieces.front().parts = std::span{pieces}.subspan(1);
+            const detail::PoseGridUpdate update{true, {0.f, 0.f, 0.f}, {29.f, 29.f, 8.f}};
+            jobs.clear();
+            auto grid = detail::update_pose_grids(jobs, std::span{pieces}.first(1), std::span{&update, 1}).front();
+            for (auto &job : jobs) gpu << std::move(job);
+            gpu.commit().wait();
+            return read_pose(grid);
+        };
+        const auto grouped = build(count), direct = build(64u);
+        const auto end = grouped[7] + 13u * count;
+        require(grouped[14] == 1u && grouped[12] < grouped[7] && end <= grouped.size() && end <= direct.size() &&
+                std::any_of(grouped.begin() + grouped[12], grouped.begin() + grouped[7], [](uint x) { return x != 0u; }) &&
+                std::equal(grouped.begin(), grouped.begin() + end, direct.begin()),
+                "grouped splats changed wide-face assignment or the two-layer grid");
+    }
     auto still = build_pose(0.f, nullptr, false);
     auto original_pose = read_pose(still);
     for (bool widespread : {false, true}) {
@@ -772,6 +813,43 @@ void check_surface() {
     }
 
     if (detail::software_clipmap_enabled()) {
+        // At x=.125 the four slanted charts cross z=-.1875, behind the
+        // horizontal surface at z=-.0625 (all units in cells). Around
+        // x=.5, z=.5 the slanted charts fill all four sample slots. The
+        // earlier horizontal root only appears in the next brick, in the
+        // overlap of two successive sampling intervals.
+        auto horizontal = identity, slope = identity;
+        horizontal[3].z = -.0625f * voxel;
+        slope[0].x = 1.f / 3.f;
+        slope[0].z = 2.f / 3.f;
+        slope[3].z = -.4375f * voxel;
+        const auto overlap = upload(test::software_scene(meshes[0],
+            std::array{horizontal, slope, slope, slope, slope}), meshes);
+        roll(overlap, make_float3(0.f), -1);
+        std::vector<Ray> crossing;
+        for (float z : {1.5f, 1.5625f}) {
+            auto p = voxel * make_float3(.125f, -6.5f, z);
+            crossing.push_back(make_ray(p, down, (z + .25f) * voxel * .5f));
+            crossing.push_back(make_ray(p, down, (z + .125f) * voxel * .5f));
+        }
+        const auto ordered = trace(overlap, crossing, false);
+        detail::AlphaCoverage cutout;
+        const auto through_hole = coverage_probe(overlap, cutout);
+        mask_faces(cutout, 0u, {0u, 0u});
+        const auto filtered = through_hole(crossing);
+        for (uint i = 0; i < crossing.size(); ++i) {
+            const float z = crossing[i].org_min.z;
+            require(ordered.hits[i].inst_id == 0u &&
+                        std::abs(2.f * ordered.distances[i] - z - .0625f * voxel) < .002f * voxel,
+                    "overlapping packets returned the later root first");
+            if (i & 1u)
+                require(filtered.hits[i].is_miss(), "filtered shadow passed a clipped endpoint");
+            else
+                require(filtered.hits[i].inst_id > 0u && filtered.hits[i].inst_id <= 4u &&
+                            std::abs(2.f * filtered.distances[i] - z - .1875f * voxel) < .01f * voxel,
+                        "alpha retry lost the overlapping packet's second surface");
+        }
+
         // Four parallel sheets compete for the same narrow-band samples.
         // The exposed pair alone cannot answer either of these short rays.
         auto upper = identity, lower = identity;

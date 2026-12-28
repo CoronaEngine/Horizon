@@ -1,3 +1,15 @@
+// The three decisions are independent. Disabling a query optimization
+// never changes the page format or the meaning of a retained allocation.
+#ifndef OC_SDF_PAIR_MASK
+#define OC_SDF_PAIR_MASK 1
+#endif
+#ifndef OC_SDF_INTERIOR_SHADOW
+#define OC_SDF_INTERIOR_SHADOW 1
+#endif
+#ifndef OC_SDF_ORDER_OVERLAP
+#define OC_SDF_ORDER_OVERLAP 1
+#endif
+
 // Three consecutive 64-byte records, finest first, plus an optional world
 // field. The minimum is the logical volume's lower face. Physical texel
 // zero moves around the ring.
@@ -134,7 +146,7 @@ void oc_clip_order(inout float a, inout float b, inout uint i, inout uint j) {
 }
 
 TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invSpeed, float2 interval,
-                          bool last, out float distance) {
+                          bool last, bool shadow, bool opaqueShadow, out float distance) {
     distance = 0.f;
     float tmin = max(ray.org_min.w, interval.x);
     float tmax = min(ray.dir_max.w, interval.y);
@@ -185,9 +197,13 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
     const uint window = 1u;
 #endif
     uint step = 0u;
+    TriangleHit nearest = oc_trace_miss();
+    uint nearestChart = 0xffffffffu;
     [loop] while (step < 4u * n && s <= stop) {
         float2 roots = 3.402823466e38f, extraRoots = 3.402823466e38f;
         uint2 ids = 0u, extraIds = 0u;
+        bool competing = false;
+        bool interior = false;
         uint limit = min(step + window, 4u * n);
         [loop] while (step < limit && s <= stop) {
             ++step;
@@ -205,7 +221,15 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
             float3 exit = (float3(run) + select(dir >= 0.f, 1.f-f, f)) * inv;
             float stride = spacing * max(1.f, ceil(min(exit.x, min(exit.y, exit.z)) / spacing - .0001f));
             float advance = spacing * floor((bound + clearance) / spacing);
-            if (voxels.x == 0xffffffffu || (voxels.x >= 0x80000000u && bound >= nearBand)) {
+            bool paged = voxels.x >= 0x80000000u;
+            uint offset = (cell.x & 3u) + 4u * (cell.y & 3u) + 16u * (cell.z & 3u);
+            bool skip = bound >= nearBand;
+#if OC_SDF_PAIR_MASK
+            // For a near sample advance <= spacing. Empty pair bits can
+            // join the distance skip without moving the sampling lattice.
+            skip = skip || ((voxels.w >> (offset >> 1u)) & 1u) != 0u;
+#endif
+            if (voxels.x == 0xffffffffu || (paged && skip)) {
                 s += max(voxels.x == 0xffffffffu ? stride : spacing, advance);
                 continue;
             }
@@ -213,9 +237,8 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
             float3 local;
             bool hasExtra = false;
             uint4 more = 0u;
-            [branch] if (voxels.x >= 0x80000000u) {
+            [branch] if (paged) {
                 uint page = voxels.x & 0x7fffffffu;
-                uint offset = (cell.x & 3u) + 4u * (cell.y & 3u) + 16u * (cell.z & 3u);
                 uint4 record = loadAligned<16>((uint4*)level.surfaces + page + offset);
                 uint bit = 1u << (offset & 31u);
                 uint mask = offset < 32u ? voxels.y : voxels.z;
@@ -251,7 +274,28 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
                 oc_clip_order(roots.y, extraRoots.x, ids.y, extraIds.x);
             }
             s += stride;
-            if (roots.x < 3.402823466e38f) break;
+            if (roots.x < 3.402823466e38f) {
+                // A confirmed shell, several roots or a late root from
+                // a refined cell can change owners across packets.
+                competing = (voxels.z & 0xf8000000u) == 0x08000000u || roots.y < 3.402823466e38f ||
+                            (hasExtra && roots.x >= s - .5f * spacing);
+#if OC_SDF_INTERIOR_SHADOW
+                // In a cell, |root-center| <= sqrt(3)/2 + .6875 + 1.125
+                // plus roundoff. For an inline brick add at most one
+                // lattice spacing of overshoot to 2*sqrt(3)+.6875+1.125.
+                // Bound the ray parameter and reject clamped texels.
+                bool proof = voxels.z == 0xffffffffu ? voxels.w == 1u : (voxels.z & 0x10000000u) != 0u;
+                interior = proof && ids.x == voxels.x && abs(roots.x) <= 2048.f &&
+                           all(p >= 0.f) && all(p < float(n));
+#endif
+                break;
+            }
+        }
+        if (opaqueShadow && interior) {
+            // No consumer of this path reads anything except is_miss().
+            TriangleHit blocked = oc_trace_miss();
+            blocked.inst_id = 0u;
+            return blocked;
         }
         // Walk seams and ordered roots. A redirect keeps the sampled
         // t, including on the second pair and during an alpha retry.
@@ -276,9 +320,39 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
                     repeat = repeat || (delta > 1u && any(edges == delta));
                 }
                 if (t < tmin) rejected = resolved;
-                else if (!repeat) {
-                    distance = t;
-                    return hit;
+                else {
+#if OC_SDF_ORDER_OVERLAP
+                    // A packet covers [start-behind, start+stride+ahead].
+                    // Once a competing crossing is found, cap the search at
+                    // the last sample whose support can still precede it.
+                    // Several packets can overlap, even on the fine lattice.
+                    // Preserve the first representative of a chart and
+                    // its smooth seam. If a later packet replaced it with
+                    // a slightly earlier seam estimate, an alpha retry
+                    // would encounter the first estimate *before* seeing
+                    // the retry marker. Never collapse unrelated sheets.
+                    if (!shadow && nearestChart != 0xffffffffu) {
+                        if (t >= distance) break;
+                        uint delta = nearestChart + 513u - resolved;
+                        uint3 edges = uint3(links, links >> 10u, links >> 20u) & 1023u;
+                        repeat = repeat || resolved == nearestChart ||
+                                 (distance - t < .015625f * dt && delta > 1u && any(edges == delta));
+                        competing = true;
+                    }
+                    float cutoff = candidate + .5f * spacing + behind + .0001f;
+                    if (!shadow && !repeat && competing && s <= cutoff) {
+                        nearest = hit;
+                        nearestChart = resolved;
+                        distance = t;
+                        tmax = t;
+                        stop = min(stop, cutoff);
+                        break;
+                    }
+#endif
+                    if (!repeat) {
+                        distance = t;
+                        return hit;
+                    }
                 }
             }
             roots = float2(roots.y, extraRoots.x);
@@ -289,7 +363,7 @@ TriangleHit oc_clip_march(OCClipLevel level, float4* charts, Ray ray, float invS
             seam = 0u;
         }
     }
-    return oc_trace_miss();
+    return nearest;
 }
 
 // Sparse exterior bins retain several independent sheets where the world
@@ -419,7 +493,7 @@ TriangleHit oc_clip_sparse(uint64_t handle, Ray ray, float3 invDir, bool3 parall
     return best;
 }
 
-TriangleHit oc_static_trace(uint64_t handle, Ray ray, out float distance) {
+TriangleHit oc_static_trace(uint64_t handle, Ray ray, bool shadow, bool opaqueShadow, out float distance) {
     distance = 0.f;
     float3 origin = ray.org_min.xyz, direction = ray.dir_max.xyz;
     float speed2 = dot(direction, direction);
@@ -478,7 +552,7 @@ TriangleHit oc_static_trace(uint64_t handle, Ray ray, out float distance) {
             hit = oc_clip_sparse(handle, ray, invDir, parallel, rsqrt(speed2), interval, distance);
         else
             hit = oc_clip_march(levels[index], (float4*)data.charts, ray, rsqrt(speed2), interval,
-                                interval.y == c.y || index == 3, distance);
+                                interval.y == c.y || index == 3, shadow, opaqueShadow, distance);
         if (hit.inst_id != 0xffffffffu) return hit;
     }
     return oc_trace_miss();

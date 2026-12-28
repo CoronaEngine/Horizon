@@ -23,12 +23,14 @@ private:
     std::once_flag initialization;
     std::once_flag coverageInitialization;
     void createComputePipeline();
-    VkPipeline createVariant(bool coverage) const;
+    VkPipeline createVariant(bool coverage, const char* entryName = nullptr) const;
     VkPipeline selectPipeline(bool coverage);
 
     VkPipelineLayout pipelineLayout{VK_NULL_HANDLE};
     VkPipeline pipeline{VK_NULL_HANDLE};
     VkPipeline coveragePipeline{VK_NULL_HANDLE};
+    struct Wavefront;
+    std::unique_ptr<Wavefront> wavefront;
 
     ComputePipeline<>::RuntimeShader shader;
     VkDescriptorSetLayout uboDescriptorSetLayout{VK_NULL_HANDLE};
@@ -45,7 +47,7 @@ struct HardwareExecutor::Command::Impl::Dispatch final : HardwareExecutor::Comma
              std::span<const std::byte> push, std::span<const Compute::Binding> resources,
              std::span<const std::byte> uniforms, std::span<const std::byte> arguments,
              uint32_t argumentAddressOffset, std::span<const Compute::ArgumentPointer> pointers);
-    Entry queueEntry(std::shared_ptr<Impl> owner) override { return RecordedCommand(*this, std::move(owner)); }
+    Entry queueEntry(std::shared_ptr<Impl> owner) override;
     ExecutorType getExecutorType() override { return ExecutorType::Compute; }
     void resolveResourceUses(ResourceAccessList& result) override;
     void commitCommand(HardwareExecutorVulkan& executor) override;
@@ -57,4 +59,6 @@ struct HardwareExecutor::Command::Impl::Dispatch final : HardwareExecutor::Comma
     std::vector<uint8_t> uniformBytes;
     std::shared_ptr<BindingSnapshot> bindings;
     std::shared_ptr<UniformSnapshot> uniform;
+    std::shared_ptr<HardwareBuffer> waveStorage;
+    uint32_t waveRows{};
 };
