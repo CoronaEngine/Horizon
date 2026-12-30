@@ -270,6 +270,37 @@ void check_bound_fields() {
     check(dst.data.copyToData(pixels), "bound field readback");
     for (uint i = 0; i < count; ++i)
         check(pixels[i].x == i % extent.x && pixels[i].y == i / extent.x, "bound field coordinates");
+
+    TestDevice images;
+    auto image = Field2D<uint2>::create(images, extent, Storage::Texture);
+    check(image.texture().pixel_storage() == PixelStorage::UINT2, "spatial field format");
+    Kernel fill = [&] {
+        image.write(dispatch_idx().xy(), make_uint2(~dispatch_id(), dispatch_id() | 0x80000000u));
+    };
+    dispatch(gpu, fill, "field2d_uint2_fill");
+    Kernel load = [](Texture2DVar a, BufferVar<uint2> b) {
+        b.write(dispatch_id(), field2d_view<uint2>(a).read(dispatch_idx().xy()));
+    };
+    Kernel hand = [](Texture2DVar a, BufferVar<uint2> b) {
+        b.write(dispatch_id(), a.read<uint2>(dispatch_idx().xy()));
+    };
+    check(load.function()->hash() == hand.function()->hash(), "field texture changed the kernel");
+    auto readback = compile_kernel(load, caps, "field2d_bound_texture");
+    check(readback.variant().compute.spirv == compile_kernel(hand, caps, "field2d_texture_hand").variant().compute.spirv,
+          "bound texture SPIR-V");
+    execute(gpu, readback, image.texture(), output.buffer());
+    check(dst.data.copyToData(pixels), "bound image readback");
+    for (uint i = 0; i < count; ++i)
+        check(pixels[i].x == ~i && pixels[i].y == (i | 0x80000000u), "bound image bits");
+    Kernel store = [](Texture2DVar a) {
+        field2d_view<uint2>(a).write(dispatch_idx().xy(), make_uint2(dispatch_id(), ~dispatch_id()));
+    };
+    execute(gpu, compile_kernel(store, caps, "field2d_bound_store"), image.texture());
+    Kernel copy = [&] { output.write(dispatch_idx().xy(), image.read(dispatch_idx().xy())); };
+    dispatch(gpu, copy, "field2d_uint2_copy");
+    check(dst.data.copyToData(pixels), "bound image write");
+    for (uint i = 0; i < count; ++i)
+        check(pixels[i].x == i && pixels[i].y == ~i, "bound image stored bits");
 }
 
 struct SampleCodec {

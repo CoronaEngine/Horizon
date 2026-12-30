@@ -93,6 +93,10 @@ inline constexpr bool field_word_layout = [] {
 }();
 
 template<class T>
+inline constexpr bool field_uint_texel =
+    std::is_same_v<T, uint> || std::is_same_v<T, uint2> || std::is_same_v<T, uint4>;
+
+template<class T>
 struct FieldStorage {
     static constexpr uint count = sizeof(T) / 4;
     using Bits = std::array<const Expression *, count>;
@@ -103,6 +107,7 @@ struct FieldStorage {
     };
     uint2 extent;
     std::shared_ptr<Buffer<T>> native;
+    std::shared_ptr<Texture2D> native_image;
     std::vector<Group> groups;
     struct Location {
         uint group, lane;
@@ -130,6 +135,12 @@ struct FieldStorage {
                 return;
             }
             if (layout != Storage::Texture) throw std::invalid_argument("Invalid Field2D storage");
+            if constexpr (field_uint_texel<T>) {
+                constexpr auto format = count == 4 ? PixelStorage::UINT4 : count == 2 ? PixelStorage::UINT2 : PixelStorage::UINT1;
+                auto image = factory.create_texture2d(extent, format, label);
+                native_image = std::make_shared<decltype(image)>(std::move(image));
+                return;
+            }
         }
         if constexpr (field_word_layout<T>) create_groups(factory, std::forward<Layout>(layout), records, label);
         else throw std::invalid_argument("Field2D splitting requires tightly packed 32-bit scalar fields");
@@ -337,6 +348,24 @@ template<class View>
     return {resource};
 }
 
+// A bound storage image already has integer texel addressing. Keep the
+// expression typed and forward it without a sampler or coordinate conversion.
+template<class T>
+struct TextureField2DView {
+    const Texture2DVar &resource;
+    [[nodiscard]] auto read(const auto &pixel) const {
+        return resource.template read<T>(pixel);
+    }
+    void write(const auto &pixel, const Var<T> &value) const {
+        resource.write(pixel, value);
+    }
+};
+
+template<class T>
+[[nodiscard]] TextureField2DView<T> field2d_view(Texture2DVar &resource) {
+    return {resource};
+}
+
 // Layout and resource ownership live entirely on the host. Each access emits
 // ordinary Buffer, ByteBuffer or Texture2D operations into the current Function.
 template<class T, class Codec = FieldCodec<T>>
@@ -363,6 +392,15 @@ public:
     using storage_type = Stored;
 
     Field2D() : Base(nullptr) {}
+
+    [[nodiscard]] const Texture2D &texture() const requires detail::field_uint_texel<Stored> {
+        if (!this->state || !this->state->native_image) throw std::logic_error("Field2D has no native texture");
+        return *this->state->native_image;
+    }
+
+    [[nodiscard]] uint2 extent() const noexcept {
+        return this->state ? this->state->extent : make_uint2(0u);
+    }
 
     // Export the native descriptor for fixed shader arguments, without capturing it.
     [[nodiscard]] const Buffer<Stored> &buffer() const {
@@ -425,7 +463,8 @@ private:
             const Uint index = address.index();
             return state.native->read(index, false);
         }
-        if constexpr (detail::field_word_layout<Stored>) return load_groups(address);
+        if constexpr (detail::field_uint_texel<Stored>) return texture().template read<Stored>(address.texel());
+        else if constexpr (detail::field_word_layout<Stored>) return load_groups(address);
         else throw std::logic_error("Field2D has no native buffer");
     }
 
@@ -449,7 +488,8 @@ private:
             state.native->write(index, value, false);
             return;
         }
-        if constexpr (detail::field_word_layout<Stored>) store_groups(address, value);
+        if constexpr (detail::field_uint_texel<Stored>) texture().write(address.texel(), value);
+        else if constexpr (detail::field_word_layout<Stored>) store_groups(address, value);
         else throw std::logic_error("Field2D has no native buffer");
     }
 
