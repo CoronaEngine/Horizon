@@ -173,7 +173,7 @@ ocarina_add_test(test-bindless-array GPU CATEGORY resources SOURCES resources/te
 ocarina_add_test(test-buffer-access-modes GPU CATEGORY resources SOURCES resources/test_buffer_access_modes.cpp)
 ocarina_add_test(test-bytebuffer-access-modes GPU CATEGORY resources SOURCES resources/test_bytebuffer_access_modes.cpp)
 ocarina_add_test(test-field2d GPU CATEGORY resources SOURCES resources/test_field2d.cpp
-    CASES validation buffer mixed texture borrowed array
+    CASES validation buffer mixed texture borrowed array bound
           codec-buffer codec-mixed codec-texture codec-borrowed codec-same)
 ocarina_add_test(test-texture-access-modes GPU CATEGORY resources SOURCES resources/test_texture_access_modes.cpp)
 ocarina_add_test(test-texture-readwrite GPU CATEGORY resources SOURCES resources/test_texture_readwrite.cpp)

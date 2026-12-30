@@ -79,15 +79,21 @@ void buffer(FieldWord first, Rest... rest) {
     add_field_group(Storage::Buffer, {first, rest...});
 }
 
+// Only splitting a record needs reflected, tightly packed scalar words.
+// Native buffers also accept vectors and structured elements with padding.
+template<class T>
+inline constexpr bool field_word_layout = [] {
+    if constexpr (!requires { struct_member_tuple<T>::offset_array; }) return false;
+    else return []<class... M>(tuple<M...> *) {
+        return (sizeof(M) + ...) == sizeof(T) &&
+               ((std::is_same_v<array_element_t<M>, uint> ||
+                 std::is_same_v<array_element_t<M>, int> ||
+                 std::is_same_v<array_element_t<M>, float>) && ...);
+    }(static_cast<struct_member_tuple_t<T> *>(nullptr));
+}();
+
 template<class T>
 struct FieldStorage {
-    static_assert([]<class... Members>(tuple<Members...> *) {
-        static_assert(((std::is_same_v<array_element_t<Members>, uint> ||
-                        std::is_same_v<array_element_t<Members>, int> ||
-                        std::is_same_v<array_element_t<Members>, float>) && ...),
-                      "Field2D requires 32-bit scalars or fixed arrays of 32-bit scalars");
-        return (sizeof(Members) + ...) == sizeof(T);
-    }(static_cast<struct_member_tuple_t<T> *>(nullptr)), "Field2D requires tightly packed 32-bit members");
     static constexpr uint count = sizeof(T) / 4;
     using Bits = std::array<const Expression *, count>;
     struct Group {
@@ -117,7 +123,6 @@ struct FieldStorage {
 
     template<class ResourceFactory, class Layout>
     void create(const ResourceFactory &factory, Layout &&layout, size_t records, const string &label) {
-        FieldLayout plan;
         if constexpr (std::is_same_v<std::remove_cvref_t<Layout>, Storage>) {
             if (layout == Storage::Buffer) {
                 auto b = factory.template create_buffer<T>(records, label);
@@ -125,6 +130,15 @@ struct FieldStorage {
                 return;
             }
             if (layout != Storage::Texture) throw std::invalid_argument("Invalid Field2D storage");
+        }
+        if constexpr (field_word_layout<T>) create_groups(factory, std::forward<Layout>(layout), records, label);
+        else throw std::invalid_argument("Field2D splitting requires tightly packed 32-bit scalar fields");
+    }
+
+    template<class ResourceFactory, class Layout>
+    void create_groups(const ResourceFactory &factory, Layout &&layout, size_t records, const string &label) {
+        FieldLayout plan;
+        if constexpr (std::is_same_v<std::remove_cvref_t<Layout>, Storage>) {
             for (uint i = 0; i < count;) {
                 const uint n = count - i >= 4 ? 4 : count - i >= 2 ? 2 : 1;
                 auto &g = plan.groups.emplace_back(FieldGroup{Storage::Texture, {}});
@@ -290,10 +304,38 @@ inline constexpr bool identity_field_codec =
     std::is_same_v<Codec, FieldCodec<T>> && requires { requires Codec::identity; };
 
 template<class T, class Codec>
-using FieldBase = std::conditional_t<identity_field_codec<T, Codec>,
+using FieldBase = std::conditional_t<identity_field_codec<T, Codec> && field_word_layout<T>,
                                      NamedMembers<T, FieldAccess<T>>,
                                      FieldAccess<typename Codec::storage_type>>;
 } // namespace detail
+
+// Non-owning kernel view of an already bound parameter or an AOS/SOA column.
+// Forward the original expression (including Eval and boundary checking) directly.
+template<class View>
+struct Field2DView {
+    View &resource;
+
+    [[nodiscard]] decltype(auto) at(auto &&index) const {
+        return resource.at(OC_FORWARD(index));
+    }
+    [[nodiscard]] decltype(auto) read_at(auto &&index) const {
+        return resource.read(OC_FORWARD(index));
+    }
+    void write_at(auto &&index, auto &&value) const {
+        resource.write(OC_FORWARD(index), OC_FORWARD(value));
+    }
+    [[nodiscard]] decltype(auto) read(const Uint2 &pixel, const Uint2 &extent) const {
+        return read_at(pixel.y * extent.x + pixel.x);
+    }
+    void write(const Uint2 &pixel, const Uint2 &extent, auto &&value) const {
+        write_at(pixel.y * extent.x + pixel.x, OC_FORWARD(value));
+    }
+};
+
+template<class View>
+[[nodiscard]] Field2DView<View> field2d_view(View &resource) {
+    return {resource};
+}
 
 // Layout and resource ownership live entirely on the host. Each access emits
 // ordinary Buffer, ByteBuffer or Texture2D operations into the current Function.
@@ -321,6 +363,16 @@ public:
     using storage_type = Stored;
 
     Field2D() : Base(nullptr) {}
+
+    // Export the native descriptor for fixed shader arguments, without capturing it.
+    [[nodiscard]] const Buffer<Stored> &buffer() const {
+        if (!this->state) {
+            static const Buffer<Stored> empty{};
+            return empty;
+        }
+        if (!this->state->native) throw std::logic_error("Field2D has no native buffer");
+        return *this->state->native;
+    }
 
     template<class ResourceFactory, class Layout>
     static Field2D create(const ResourceFactory &factory, uint2 size, Layout &&layout,
@@ -373,7 +425,12 @@ private:
             const Uint index = address.index();
             return state.native->read(index, false);
         }
-        const auto bits = state.load(address);
+        if constexpr (detail::field_word_layout<Stored>) return load_groups(address);
+        else throw std::logic_error("Field2D has no native buffer");
+    }
+
+    [[nodiscard]] Eval<Stored> load_groups(const auto &address) const {
+        const auto bits = this->state->load(address);
         Var<Stored> result{Function::current()->local(Type::of<Stored>())};
         uint i = 0;
         for_each_word(result, [&](auto &member) {
@@ -392,6 +449,11 @@ private:
             state.native->write(index, value, false);
             return;
         }
+        if constexpr (detail::field_word_layout<Stored>) store_groups(address, value);
+        else throw std::logic_error("Field2D has no native buffer");
+    }
+
+    void store_groups(const auto &address, const Var<Stored> &value) const {
         typename State::Bits bits{};
         uint i = 0;
         for_each_word(value, [&](const auto &member) {
@@ -399,7 +461,7 @@ private:
             if constexpr (std::is_same_v<M, uint>) bits[i++] = member.expression();
             else bits[i++] = as<uint>(member).expression();
         });
-        state.store(address, bits);
+        this->state->store(address, bits);
     }
 };
 

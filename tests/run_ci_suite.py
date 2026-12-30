@@ -19,7 +19,7 @@ import xml.etree.ElementTree as ET
 
 
 EXPECTED_TARGETS = 64
-EXPECTED_CASES = 94
+EXPECTED_CASES = 95
 OUTPUT_LIMIT = 16 * 1024 * 1024
 HIDDEN_SKIP = re.compile(r"\bSKIPPED\b|\bSKIP:", re.IGNORECASE)
 TRUNCATED_OUTPUT = "This part of the test output was removed since it exceeds the threshold"

@@ -90,14 +90,15 @@ void validate_layouts() {
             Field::create(device, extent, [&](auto &s) { buffer(r.id, s.tag); });
         });
     }, "different records");
+    reject([&] { Field2D<float4>::create(device, extent, Storage::Texture); }, "splitting");
     reject([&] { Field::create(device, extent, Storage::Buffer, {}, count - 1u); }, "capacity");
     reject([&] { Field::create(device, make_uint2(0u), Storage::Texture); }, "extent");
     reject([&] { Field::from_buffer(extent, Buffer<Record>{}); }, "too small");
 }
 
-void execute(HardwareExecutor &gpu, const auto &shader) {
+void execute(HardwareExecutor &gpu, const auto &shader, const auto &...bindings) {
     const ComputePipeline<> pipeline{shader.variant().compute};
-    const auto args = shader.encode(extent);
+    const auto args = shader.encode(extent, bindings...);
     for (const auto &part : args.parts)
         gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
                                  args.arguments, args.address_offset, args.pointers);
@@ -235,6 +236,40 @@ void check_array() {
     vector<uint> result(count * 8);
     check(dst.copyToData(result), "array readback failed");
     for (uint i = 0; i < result.size(); ++i) check(result[i] == i, "packed array bit mismatch");
+}
+
+void check_bound_fields() {
+    HardwareExecutor gpu;
+    TestDevice src, dst;
+    check(Field2D<float4>{}.buffer().size() == 0, "empty field descriptor");
+    auto input = Field2D<float4>::create(src, extent, Storage::Buffer);
+    auto output = Field2D<uint2>::create(dst, extent, Storage::Buffer);
+    Kernel init = [&] {
+        const Uint2 xy = dispatch_idx().xy();
+        input.write(xy, make_float4(cast<float>(xy.x), cast<float>(xy.y), 0.f, 1.f));
+    };
+    dispatch(gpu, init, "field2d_float4");
+    Kernel direct = [](BufferVar<float4> a, BufferVar<uint2> b, Uint2 size) {
+        const Uint2 xy = dispatch_idx().xy();
+        auto value = a.read(xy.y * size.x + xy.x);
+        b.write(dispatch_id(), make_uint2(value.xy()));
+    };
+    Kernel wrapped = [](BufferVar<float4> a, BufferVar<uint2> b, Uint2 size) {
+        const Uint2 xy = dispatch_idx().xy();
+        auto value = field2d_view(a).read(xy, size);
+        field2d_view(b).write_at(dispatch_id(), make_uint2(value.xy()));
+    };
+    check(wrapped.function()->captured_resources().empty(), "bound fields captured a resource");
+    check(wrapped.function()->hash() == direct.function()->hash(), "bound fields changed the kernel");
+    auto caps = ComputePipeline<>::capabilities();
+    auto shader = compile_kernel(wrapped, caps, "field2d_bound");
+    auto reference = compile_kernel(direct, caps, "field2d_direct");
+    check(shader.variant().compute.spirv == reference.variant().compute.spirv, "bound field SPIR-V");
+    execute(gpu, shader, input.buffer(), output.buffer(), extent);
+    vector<uint2> pixels(count);
+    check(dst.data.copyToData(pixels), "bound field readback");
+    for (uint i = 0; i < count; ++i)
+        check(pixels[i].x == i % extent.x && pixels[i].y == i / extent.x, "bound field coordinates");
 }
 
 struct SampleCodec {
@@ -388,6 +423,7 @@ int main(int argc, char **argv) {
         check(argc == 3 && std::string_view(argv[1]) == "--case", "expected --case NAME");
         const std::string_view mode = argv[2];
         if (mode == "validation") validate_layouts();
+        else if (mode == "bound") check_bound_fields();
         else if (mode == "array") check_array();
         else if (mode == "codec-same") check_same_type_codec();
         else if (mode == "codec-buffer" || mode == "codec-texture" || mode == "codec-mixed" ||
