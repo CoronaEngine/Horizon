@@ -5,7 +5,9 @@
 #include "generator/slang/shader_parameters.h"
 #include "generator/slang/software_trace_config.h"
 
+#include <atomic>
 #include <map>
+#include <thread>
 
 namespace ocarina {
 TraceCapabilities trace_capabilities(const TargetCapabilities &caps) {
@@ -68,6 +70,24 @@ void Parameters::capture(const Type *type, Target target, uint32_t offset, Usage
     block.resource->bind(*this, target, offset, usage);
 }
 
+namespace {
+struct CompilerSlot {
+    SlangCompilerConfig config;
+    std::shared_ptr<SlangShaderCompiler> compiler;
+
+    std::shared_ptr<SlangShaderCompiler> get(SlangCompilerConfig next) {
+        if (!compiler || config != next) {
+            compiler = std::make_shared<SlangShaderCompiler>(next);
+            config = std::move(next);
+        }
+        return compiler;
+    }
+};
+// Keep ordinary callers on the shared compiler. Only dedicated workers own
+// private global Slang sessions, released before the worker thread exits.
+thread_local CompilerSlot *worker_slot = nullptr;
+} // namespace
+
 std::shared_ptr<SlangShaderCompiler> shader_compiler(const TargetCapabilities &caps) {
     auto &files = ShaderFiles::instance();
     SlangCompilerConfig config;
@@ -85,16 +105,11 @@ std::shared_ptr<SlangShaderCompiler> shader_compiler(const TargetCapabilities &c
                       | (uint32_t(caps.roundingModeRTEFloat64) << 2u);
     config.independent_float32_rounding = caps.independentFloat32Rounding;
     config.code_obfuscation = Env::code_obfuscation();
-    // A compiler owns its Slang sessions, including the modules for runtime variants.
+    if (worker_slot) return worker_slot->get(std::move(config));
     static std::mutex mutex;
-    static SlangCompilerConfig previous;
-    static std::shared_ptr<SlangShaderCompiler> compiler;
+    static CompilerSlot slot;
     std::lock_guard lock(mutex);
-    if (!compiler || previous != config) {
-        compiler = std::make_shared<SlangShaderCompiler>(config);
-        previous = std::move(config);
-    }
-    return compiler;
+    return slot.get(std::move(config));
 }
 
 struct KernelCode {
@@ -285,4 +300,40 @@ DispatchArguments encode_dispatches(const KernelCode &code, ShaderArgumentPack &
     return result;
 }
 }// namespace detail
+
+void compile_independent_kernels(std::span<const std::function<void()>> jobs, unsigned workers) {
+    if (jobs.empty()) return;
+    workers = std::min(workers, std::max(1u, std::thread::hardware_concurrency()));
+    if (workers <= 1 || jobs.size() == 1 || detail::worker_slot) {
+        for (const auto &job : jobs) job();
+        return;
+    }
+
+    std::atomic_size_t next{0};
+    auto drain = [&] {
+        for (;;) {
+            const auto i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= jobs.size()) return;
+            jobs[i]();
+        }
+    };
+    // Futures join on unwinding too, so a failed compilation cannot leave
+    // background work referencing a destroyed graph or output shader.
+    std::vector<std::future<void>> pending;
+    for (size_t i = 1; i < std::min<size_t>(workers, jobs.size()); ++i) {
+        try {
+            pending.emplace_back(std::async(std::launch::async, [&] {
+                detail::CompilerSlot slot;
+                struct ResetSlot { ~ResetSlot() { detail::worker_slot = nullptr; } } reset;
+                detail::worker_slot = &slot;
+                ShaderCompilationBatch batch;
+                drain();
+            }));
+        } catch (const std::system_error &) {
+            break; // The caller and any workers already started drain the queue.
+        }
+    }
+    drain();
+    for (auto &worker : pending) worker.get();
+}
 }// namespace ocarina

@@ -10,7 +10,9 @@
 #include "generator/slang/slang_compiler.h"
 #include "generator/uniforms.h"
 #include "core/concurrency/thread_pool.h"
+#include <functional>
 #include <future>
+#include <span>
 
 namespace ocarina {
 
@@ -210,6 +212,11 @@ template<class T>
                                              const string &name, ShaderCompileOptions options) {
     return KernelProgram<T>{kernel, caps, name, options};
 }
+
+// Build the EDSL graphs on the owner thread first. Each task may compile an
+// independent graph into a distinct destination. All jobs finish before return.
+// The worker limit includes the caller. One worker preserves serial compilation.
+void compile_independent_kernels(std::span<const std::function<void()>> jobs, unsigned workers);
 
 template<class T>
 [[nodiscard]] auto async_compile_kernel(Kernel<T> &&kernel, TargetCapabilities caps,
