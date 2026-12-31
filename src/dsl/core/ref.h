@@ -313,7 +313,7 @@ public:
     requires concepts::integral<expr_value_t<Index>>
     [[nodiscard]] Var<T> read(Index index) const noexcept {
         if constexpr (is_dsl_v<Index>) {
-            index = detail::correct_index(index, size(), typeid(*this).name(), traceback_string());
+            index = detail::correct_index(index, size(), typeid(*this).name(), detail::index_traceback());
         }
         const CallExpr *expr = Function::current()->call_builtin(Type::of<T>(), CallOp::BINDLESS_ARRAY_BUFFER_READ,
                                                                  {bindless_array_, index_, OC_EXPR(index)});
@@ -337,7 +337,7 @@ public:
     requires concepts::integral<expr_value_t<Index>> && ocarina::is_same_v<T, expr_value_t<Val>>
     void write(Index index, Val &&elm) {
         if constexpr (is_dsl_v<Index>) {
-            index = detail::correct_index(index, size(), typeid(*this).name(), traceback_string());
+            index = detail::correct_index(index, size(), typeid(*this).name(), detail::index_traceback());
         }
         const CallExpr *expr = Function::current()->call_builtin(nullptr, CallOp::BINDLESS_ARRAY_BUFFER_WRITE,
                                                                  {bindless_array_, index_, OC_EXPR(index), OC_EXPR(elm)});
@@ -358,7 +358,7 @@ public:
     requires concepts::integral<expr_value_t<Offset>>
     [[nodiscard]] Var<T> load_as(Offset &&offset, bool check_boundary = true) const noexcept {
         if (check_boundary) {
-            offset = detail::correct_index(offset, size_in_byte<Size>(), typeid(*this).name(), traceback_string());
+            offset = detail::correct_index(offset, size_in_byte<Size>(), typeid(*this).name(), detail::index_traceback());
         }
         const CallExpr *expr = Function::current()->call_builtin(Type::of<T>(), CallOp::BINDLESS_ARRAY_BYTE_BUFFER_READ,
                                                                  {bindless_array_, index_, OC_EXPR(offset)});
@@ -369,7 +369,7 @@ public:
     requires concepts::integral<expr_value_t<Offset>>
     [[nodiscard]] Var<T> &load_as(Offset &&offset, bool check_boundary = true) noexcept {
         if (check_boundary) {
-            offset = detail::correct_index(offset, size_in_byte<Size>(), typeid(*this).name(), traceback_string());
+            offset = detail::correct_index(offset, size_in_byte<Size>(), typeid(*this).name(), detail::index_traceback());
         }
         const CallExpr *expr = Function::current()->call_builtin(Type::of<T>(), CallOp::BINDLESS_ARRAY_BYTE_BUFFER_READ,
                                                                  {bindless_array_, index_, OC_EXPR(offset)});
@@ -381,7 +381,7 @@ public:
     requires is_integral_expr_v<Offset>
     void store(Offset &&offset, const Elm &val, bool check_boundary = true) noexcept {
         if (check_boundary) {
-            offset = detail::correct_index(offset, size_in_byte<Size>(), typeid(*this).name(), traceback_string());
+            offset = detail::correct_index(offset, size_in_byte<Size>(), typeid(*this).name(), detail::index_traceback());
         }
         const CallExpr *expr = Function::current()->call_builtin(nullptr, CallOp::BINDLESS_ARRAY_BYTE_BUFFER_WRITE,
                                                                  {bindless_array_, index_,
@@ -464,7 +464,7 @@ public:
             if constexpr (is_integral_v<Index>) {
                 OC_ASSERT(index < buffer_num);
             } else {
-                index = correct_index(index, buffer_num, desc, traceback_string(1));
+                index = correct_index(index, buffer_num, desc, detail::index_traceback(1));
             }
         }
         return BindlessArrayBuffer<T>(expression(), OC_EXPR(index));
@@ -478,7 +478,7 @@ public:
             if constexpr (is_integral_v<Index>) {
                 OC_ASSERT(index < tex_num);
             } else {
-                index = correct_index(index, tex_num, desc, traceback_string(1));
+                index = correct_index(index, tex_num, desc, detail::index_traceback(1));
             }
         }
         return BindlessArrayTexture<3>(expression(), OC_EXPR(index));
@@ -492,7 +492,7 @@ public:
             if constexpr (is_integral_v<Index>) {
                 OC_ASSERT(index < tex_num);
             } else {
-                index = correct_index(index, tex_num, desc, traceback_string(1));
+                index = correct_index(index, tex_num, desc, detail::index_traceback(1));
             }
         }
         return BindlessArrayTexture<2>(expression(), OC_EXPR(index));
@@ -506,7 +506,7 @@ public:
             if constexpr (is_integral_v<Index>) {
                 OC_ASSERT(index < buffer_num);
             } else {
-                index = correct_index(index, buffer_num, desc, traceback_string(1));
+                index = correct_index(index, buffer_num, desc, detail::index_traceback(1));
             }
         }
         return BindlessArrayByteBuffer(expression(), OC_EXPR(index));
