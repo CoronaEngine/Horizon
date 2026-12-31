@@ -19,7 +19,12 @@ TraceCapabilities trace_capabilities(const TargetCapabilities &caps) {
     return {.software = caps.bufferDeviceAddress && caps.shaderInt64};
 }
 static ShaderExecutionMode select_mode(const FunctionRequirements &requirements, ShaderCompileOptions options,
-                                       const TargetCapabilities &caps, const string &name) {
+                                       const TargetCapabilities &caps, const string &name, bool callable) {
+    if (callable) {
+        if (!requirements.uses_trace || !caps.rayPipelineLibrary || !trace_capabilities(caps).ray_query)
+            throw std::invalid_argument("Callable ray generation requires RayQuery and pipeline libraries");
+        options.trace_mode = TraceMode::RayTracingPipeline;
+    }
     if (requirements.uses_subgroup && (!caps.subgroupBasic ||
         (requirements.uses_subgroup_arithmetic && !caps.subgroupArithmetic) ||
         (requirements.uses_subgroup_ballot && !caps.subgroupBallot)))
@@ -54,7 +59,7 @@ static ShaderExecutionMode select_mode(const FunctionRequirements &requirements,
 
 ShaderExecutionMode select_mode(const Function &function, ShaderCompileOptions options,
                                 const TargetCapabilities &caps, const string &name) {
-    return select_mode(analyze_function_requirements(function), options, caps, name);
+    return select_mode(analyze_function_requirements(function), options, caps, name, !function.ray_callable().empty());
 }
 
 namespace detail {
@@ -145,6 +150,7 @@ struct KernelCode {
                     case ShaderStage::RayGen: take(shader.raygen, shader.raygenEntry); break;
                     case ShaderStage::Miss: take(shader.miss, shader.missEntry); break;
                     case ShaderStage::ClosestHit: take(shader.closestHit, shader.closestHitEntry); break;
+                    case ShaderStage::Callable: take(shader.callable, shader.callableEntry); break;
                     default: throw std::runtime_error("Unexpected ray tracing stage");
                 }
             }
@@ -168,7 +174,7 @@ shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabil
     if (!fn || fn->has_raster_interface()) throw std::invalid_argument("Expected a compute kernel");
     auto kernel = std::make_shared<KernelCode>(fn);
     const auto requirements = analyze_function_requirements(*fn, options.reuse_static_program);
-    kernel->mode = select_mode(requirements, options, caps, name);
+    kernel->mode = select_mode(requirements, options, caps, name, !fn->ray_callable().empty());
     kernel->limits = caps.maxGroupCount;
     auto compiler = shader_compiler(caps);
     const bool native = kernel->mode == ShaderExecutionMode::RayTracingPipeline;

@@ -147,4 +147,10 @@ OC_NODISCARD Var<float3> offset_ray_origin(const Pos &p_in, const Normal &n_in) 
     return eval<float3>(expr);
 }
 
+[[nodiscard]] inline Var<float4> invoke_ray_callable(const Var<float4> &data) noexcept {
+    auto *fn = Function::current();
+    OC_ERROR_IF(fn->ray_callable().empty(), "Missing callable shader on ray generation kernel");
+    return eval<float4>(fn->call_builtin(Type::of<float4>(), CallOp::RAY_CALLABLE, {OC_EXPR(data)}));
+}
+
 }// namespace ocarina

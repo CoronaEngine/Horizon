@@ -598,7 +598,10 @@ slang::ISession *SlangShaderCompiler::create_session(ShaderExecutionMode mode,
         "spvSparseResidency", "spvMinLod", "spvFragmentFullyCoveredEXT",
         "spvGroupNonUniform", "spvGroupNonUniformBallot", "spvGroupNonUniformArithmetic"};
     if (mode == ShaderExecutionMode::ComputeRayQuery) capabilities.push_back("spvRayQueryKHR");
-    if (mode == ShaderExecutionMode::RayTracingPipeline) capabilities.push_back("spvRayTracingKHR");
+    if (mode == ShaderExecutionMode::RayTracingPipeline) {
+        capabilities.push_back("spvRayTracingKHR");
+        if (config_.has_ray_query) capabilities.push_back("spvRayQueryKHR");
+    }
     vector<slang::CompilerOptionEntry> options;
     for (const auto *name : capabilities) {
         auto cap = global->findCapability(name);
@@ -698,11 +701,28 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
         controls.square_rte = true;
         defines += "#define OC_FMA_SQUARES 1\n";
     }
+    const bool callable = !function.ray_callable().empty();
+    OC_ERROR_IF(callable && (!native || !config_.has_ray_query), "Callable requires inline ray queries in raygen");
+    // Both modules agree on a 16-byte value ABI. Never import the material
+    // implementation into the raygen module or include it in its key.
+    constexpr auto abi = "struct OCCallData { float4 value; };\n";
+    if (callable) {
+        defines += "#undef OC_RAY_QUERY\n#define OC_RAY_QUERY 1\n";
+        defines += abi;
+        defines += R"(
+float4 oc_invoke_callable(float4 v) {
+    OCCallData payload = {v};
+    CallShader(0u, payload);
+    return payload.value;
+}
+)";
+    }
     const string source = defines + device_builtins() + body;
     auto wavefront = wave_candidate && libraries.empty()
         ? (di_candidate ? sdf_wavefront::lower_di(source) : sdf_wavefront::lower(source)) : std::nullopt;
     const auto &compiled_source = wavefront ? wavefront->source : source;
-    const auto stages = native ? span<const Stage>(native_stages) : span<const Stage>(compute_stages);
+    const auto stages = callable ? span<const Stage>(native_stages, 1) :
+                        native ? span<const Stage>(native_stages) : span<const Stage>(compute_stages);
     auto key = hash64(controls.cache_key(builtins, global_for(libraries), libraries),
                       compiled_source, context.description, string_view(label));
     for (const auto &stage : stages) key = hash64(key, stage.stage, string_view(stage.entry));
@@ -748,6 +768,36 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
             if (compute_files_.size() >= 64u) compute_files_.clear();
             compute_files_.emplace(identity, name);
         }
+        program.modules.push_back({stage.stage, stage.entry, std::move(spirv)});
+    }
+    if (callable) {
+        constexpr Stage stage{ShaderStage::Callable, "callable", "ocCallable"};
+        const string code = string(abi) + function.ray_callable() + R"(
+[shader("callable")]
+void ocCallable(inout OCCallData payload) {
+    payload.value = ocEvaluate(payload.value);
+}
+)";
+        const string name = ocarina::format("callable__{:016x}", hash64(slang_source_cache_version, code));
+        const auto path = cache_dir / (name + ".spv");
+        auto spirv = read_compute_program(path);
+        if (spirv.empty()) {
+            OC_INFO_FORMAT("shader SPIR-V cache miss: {}.spv", name);
+            const auto start = std::chrono::steady_clock::now();
+            write_cache_file(cache_dir / (name + ".slang"), code.data(), code.size());
+            Slang::ComPtr<slang::ISession> independent;
+            independent.attach(acquire_session(mode, {}));
+            Slang::ComPtr<slang::IBlob> diagnostics;
+            Slang::ComPtr<slang::IModule> material;
+            material = independent->loadModuleFromSourceString(name.c_str(), nullptr, code.c_str(), diagnostics.writeRef());
+            report_diagnostics(diagnostics.get());
+            OC_ERROR_IF(!material, "Callable compilation failed for ", name);
+            spirv = compile_entry(independent.get(), material.get(), stage, false);
+            finalize_spirv(spirv, mode, FloatControls{config_, false}, false);
+            write_cache_file(path, spirv.data(), spirv.size() * sizeof(uint32_t));
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            OC_INFO_FORMAT("task Slang compile {}.slang is take {} ms", name, ms);
+        } else OC_INFO_FORMAT("shader SPIR-V cache hit: {}.spv", name);
         program.modules.push_back({stage.stage, stage.entry, std::move(spirv)});
     }
     return program;

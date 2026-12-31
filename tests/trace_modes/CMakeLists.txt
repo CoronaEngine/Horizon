@@ -20,6 +20,7 @@ function(trace_mode_test case)
         SKIP_REGULAR_EXPRESSION "TRACE_MODE_UNAVAILABLE")
 endfunction()
 
+ocarina_add_test(test-callable-pipeline GPU LOCAL_TRACE CATEGORY runtime SOURCES ../runtime/test_callable_pipeline.cpp)
 ocarina_add_test(test-render-parity GPU LOCAL_TRACE CATEGORY runtime SOURCES ../runtime/test_render_parity.cpp)
 ocarina_add_test(test-accel-update GPU LOCAL_TRACE CATEGORY runtime SOURCES ../runtime/test_accel_update.cpp)
 ocarina_add_test(test-backend-capability-probe GPU LOCAL_TRACE CATEGORY runtime

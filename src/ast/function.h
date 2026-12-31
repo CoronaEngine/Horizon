@@ -115,6 +115,7 @@ private:
     // Requires a native compute pipeline supporting inline ray queries. This
     // does not change logical tracing, argument packing, or dispatch semantics.
     bool ray_query_compute_workgroups_{false};
+    string ray_callable_;
     mutable uint3 block_dim_{make_uint3(0)};
     mutable uint3 grid_dim_{make_uint3(0)};
     StoragePrecisionPolicy storage_policy_{};
@@ -346,6 +347,10 @@ public:
     [[nodiscard]] const RefExpr *local(const Type *type, VarClass var_class, OC_APPEND_SRC_LOCATION) noexcept;
     [[nodiscard]] const RefExpr *uniform(const Type *type, string name) noexcept;
     [[nodiscard]] const RefExpr *shared(const Type *type, OC_APPEND_SRC_LOCATION) noexcept;
+    // One independent Slang library implementing float4 ocEvaluate(float4).
+    // Kept out of the caller's AST hash. The compiler keys the library separately.
+    void set_ray_callable(string source) { ray_callable_ = std::move(source); }
+    [[nodiscard]] const string &ray_callable() const noexcept { return ray_callable_; }
     void require_ray_query_compute_workgroups() noexcept;
     [[nodiscard]] bool requires_ray_query_compute_workgroups() const noexcept {
         return ray_query_compute_workgroups_;
