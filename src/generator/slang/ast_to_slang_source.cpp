@@ -1415,6 +1415,7 @@ void AstToSlangSource::visit(const CallExpr *expr) noexcept {
 
         case CallOp::UNREACHABLE:       OC_SLANG_WRAP(unreachable);       break;
         case CallOp::MAKE_RAY:          OC_SLANG_WRAP(make_ray);          break;
+        case CallOp::RAY_CALLABLE:      OC_SLANG_WRAP(invoke_callable);   break;
         case CallOp::TRACE_OCCLUSION:   OC_SLANG_WRAP(trace_occlusion);   break;
         case CallOp::RAY_OFFSET_ORIGIN: OC_SLANG_WRAP(offset_ray_origin); break;
         case CallOp::TRACE_CLOSEST:     OC_SLANG_WRAP(trace_closest);     break;

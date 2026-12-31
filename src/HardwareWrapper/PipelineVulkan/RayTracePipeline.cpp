@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <list>
+#include <chrono>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -489,6 +491,101 @@ HardwareExecutor::Command RayTracePipeline<Stages...>::AccelerationStructure::bu
     return HardwareExecutor::Command(std::move(build));
 }
 
+// The descriptor tables and snapshot layout are fixed for a device. Parameter
+// sizes complete the layout key. Keep libraries, never scene resources or SBTs.
+struct DeviceManager::RayLibraryCache {
+    struct Library {
+        VkDevice device{};
+        VkPipeline pipeline{};
+        VkShaderStageFlagBits kind{};
+        uint32_t push{}, uniform{};
+        std::string entry;
+        std::vector<uint32_t> code;
+        ~Library() { if (pipeline) vkDestroyPipeline(device, pipeline, nullptr); }
+    };
+    std::list<std::shared_ptr<Library>> recent;
+    std::mutex mutex;
+
+    VkPipeline link(DeviceManager &manager, VkPipelineLayout layout, const Ray::RuntimeShader &shader) {
+        const auto device = manager.getLogicalDevice();
+        const auto &caps = rayDevice();
+        if (!caps.rayPipelineLibrary || !caps.rayQuery)
+            throw std::runtime_error("Callable pipelines require RayQuery and VK_KHR_pipeline_library");
+        std::lock_guard lock(mutex);
+        VkRayTracingPipelineInterfaceCreateInfoKHR abi{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_INTERFACE_CREATE_INFO_KHR};
+        abi.maxPipelineRayPayloadSize = 16;
+        abi.maxPipelineRayHitAttributeSize = 8;
+        VkRayTracingPipelineCreateInfoKHR base{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+        base.layout = layout;
+        base.maxPipelineRayRecursionDepth = 1;
+        base.pLibraryInterface = &abi;
+        auto library = [&](VkShaderStageFlagBits kind, const auto &code, const std::string &entry) {
+            const char *label = kind == VK_SHADER_STAGE_RAYGEN_BIT_KHR ? "raygen" : "callable";
+            for (auto it = recent.begin(); it != recent.end(); ++it) {
+                const auto &item = **it;
+                if (item.kind == kind && item.push == shader.pushBytes && item.uniform == shader.uniformBytes &&
+                    item.entry == entry && item.code == code) {
+                    recent.splice(recent.begin(), recent, it);
+                    CFW_LOG_INFO("RT library reuse stage={} words={}", label, code.size());
+                    return recent.front();
+                }
+            }
+            auto item = std::make_shared<Library>();
+            item->device = device;
+            item->kind = kind;
+            item->push = shader.pushBytes;
+            item->uniform = shader.uniformBytes;
+            item->code = code;
+            item->entry = entry;
+            VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            stage.stage = kind;
+            stage.pName = entry.c_str();
+            stage.module = getHardwareContext().getMainDevice()->resourceManager.createShaderModule(code);
+            VkRayTracingShaderGroupCreateInfoKHR group{VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+            group.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+            group.generalShader = 0;
+            group.closestHitShader = group.anyHitShader = group.intersectionShader = VK_SHADER_UNUSED_KHR;
+            auto info = base;
+            info.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+            info.stageCount = info.groupCount = 1;
+            info.pStages = &stage;
+            info.pGroups = &group;
+            const auto start = std::chrono::steady_clock::now();
+            const auto status = caps.createRayPipelines(device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, nullptr, &item->pipeline);
+            vkDestroyShaderModule(device, stage.module, nullptr);
+            coronaHardwareCheck(status);
+            CFW_LOG_INFO("RT library create stage={} words={} ms={}", label, code.size(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            recent.push_front(item);
+            if (recent.size() > 16) recent.pop_back();
+            return item;
+        };
+        auto main = library(VK_SHADER_STAGE_RAYGEN_BIT_KHR, shader.raygen, shader.raygenEntry);
+        auto material = library(VK_SHADER_STAGE_CALLABLE_BIT_KHR, shader.callable, shader.callableEntry);
+        const VkPipeline libs[]{main->pipeline, material->pipeline};
+        VkPipelineLibraryCreateInfoKHR libraries{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
+        libraries.libraryCount = 2;
+        libraries.pLibraries = libs;
+        base.pLibraryInfo = &libraries;
+        VkPipeline result{};
+        const auto start = std::chrono::steady_clock::now();
+        // A library hit alone does not prove that the driver avoided codegen
+        // while linking. Ask Vulkan first, retry normally only if necessary.
+        const bool probe = caps.featuresChain.supportsCompileControl();
+        if (probe) base.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        auto status = caps.createRayPipelines(device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &base, nullptr, &result);
+        const bool required = status == VK_PIPELINE_COMPILE_REQUIRED;
+        if (probe && required) {
+            base.flags = 0;
+            status = caps.createRayPipelines(device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &base, nullptr, &result);
+        }
+        coronaHardwareCheck(status);
+        CFW_LOG_INFO("RT library link compile_required={} ms={}", !probe ? "unknown" : required ? "yes" : "no",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        return result;
+    }
+};
+
 namespace {
 constexpr VkShaderStageFlags rayStages = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
                                          VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
@@ -528,6 +625,17 @@ struct RayTracePipelineVulkan {
         pipelineLayout.pPushConstantRanges = &range;
         coronaHardwareCheck(vkCreatePipelineLayout(device, &pipelineLayout, nullptr, &layout));
 
+        if (!shader.callable.empty()) {
+            auto &manager = context.deviceManager;
+            {
+                static std::mutex init;
+                std::lock_guard lock(init);
+                if (!manager.rayLibraries) manager.rayLibraries = std::make_shared<DeviceManager::RayLibraryCache>();
+            }
+            pipeline = manager.rayLibraries->link(manager, layout, shader);
+            createTable(2);
+            return;
+        }
         constexpr VkShaderStageFlagBits flags[]{VK_SHADER_STAGE_RAYGEN_BIT_KHR, VK_SHADER_STAGE_MISS_BIT_KHR,
                                                VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR};
         const std::array modules{&shader.raygen, &shader.miss, &shader.closestHit};
@@ -562,20 +670,27 @@ struct RayTracePipelineVulkan {
         }
         for (const auto& stage : stages) vkDestroyShaderModule(device, stage.module, nullptr);
 
+        createTable(3);
+    }
+
+    void createTable(uint32_t count) {
+        auto& context = *getHardwareContext().getMainDevice();
+        const auto& caps = rayDevice();
         const auto& props = caps.rayTracingPipelineProperties;
         const auto handleSize = props.shaderGroupHandleSize;
         const auto stride = alignUp(handleSize, props.shaderGroupHandleAlignment);
         const auto spacing = alignUp(stride, props.shaderGroupBaseAlignment);
-        std::vector<uint8_t> handles(groups.size() * handleSize);
-        coronaHardwareCheck(caps.rayGroupHandles(device, pipeline, 0, groups.size(), handles.size(), handles.data()));
-        const size_t bytes = props.shaderGroupBaseAlignment - 1 + spacing * (groups.size() - 1) + stride;
+        std::vector<uint8_t> handles(count * handleSize);
+        coronaHardwareCheck(caps.rayGroupHandles(device, pipeline, 0, count, handles.size(), handles.data()));
+        const size_t bytes = props.shaderGroupBaseAlignment - 1 + spacing * (count - 1) + stride;
         sbt.allocate(bytes, VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, true);
         const auto base = address(sbt.value);
         const auto aligned = alignUp(base, props.shaderGroupBaseAlignment);
         auto* mapped = static_cast<uint8_t*>(sbt.value.bufferAllocInfo.pMappedData);
-        for (size_t i = 0; i < groups.size(); ++i) {
-            regions[i] = {aligned + i * spacing, stride, stride};
-            std::memcpy(mapped + (regions[i].deviceAddress - base), handles.data() + i * handleSize, handleSize);
+        for (size_t i = 0; i < count; ++i) {
+            auto &region = regions[count == 2 && i == 1 ? 3 : i];
+            region = {aligned + i * spacing, stride, stride};
+            std::memcpy(mapped + (region.deviceAddress - base), handles.data() + i * handleSize, handleSize);
         }
         context.resourceManager.flushMapped(sbt.value, bytes);
     }
@@ -632,8 +747,14 @@ RayTracePipeline<Stages...>::RayTracePipeline(RuntimeShader shader) : impl_(std:
             throw std::invalid_argument("Invalid ray tracing shader or entry point");
     };
     checkStage(shader.raygen, shader.raygenEntry);
-    checkStage(shader.miss, shader.missEntry);
-    checkStage(shader.closestHit, shader.closestHitEntry);
+    if (shader.callable.empty()) {
+        checkStage(shader.miss, shader.missEntry);
+        checkStage(shader.closestHit, shader.closestHitEntry);
+    } else {
+        if (!shader.miss.empty() || !shader.closestHit.empty())
+            throw std::invalid_argument("Inline query callable pipelines cannot have hit groups");
+        checkStage(shader.callable, shader.callableEntry);
+    }
     const auto& limits = rayDevice().supportedProperties.properties.limits;
     if (shader.pushBytes % 4 || shader.pushBytes > limits.maxPushConstantsSize || shader.uniformBytes > limits.maxUniformBufferRange)
         throw std::invalid_argument("Invalid ray tracing parameter sizes");

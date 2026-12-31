@@ -1,4 +1,4 @@
-﻿#include "DeviceManager.h"
+#include "DeviceManager.h"
 
 #include <algorithm>
 
@@ -137,6 +137,7 @@ void DeviceManager::cleanUpDeviceManager()
 
     queueFamilies.clear();
 
+    rayLibraries.reset();
     vkDestroyDevice(logicalDevice, nullptr);
     logicalDevice = VK_NULL_HANDLE;
     physicalDevice = VK_NULL_HANDLE;
@@ -226,7 +227,10 @@ void DeviceManager::createDevices(const CreateCallback &initInfo, const VkInstan
                              requiredExtensions.end());
 
     vkGetPhysicalDeviceFeatures2(physicalDevice, deviceFeaturesUtils.featuresChain.getChainHead());
-    deviceFeaturesUtils.featuresChain = deviceFeaturesUtils.featuresChain & initInfo.requiredDeviceFeatures(vkInstance, physicalDevice);
+    VkPhysicalDeviceVulkan13Features optional{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    optional.pipelineCreationCacheControl = VK_TRUE;
+    deviceFeaturesUtils.featuresChain = deviceFeaturesUtils.featuresChain &
+        (initInfo.requiredDeviceFeatures(vkInstance, physicalDevice) | optional);
 
     uint32_t queueFamilyCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, nullptr);
@@ -306,6 +310,9 @@ void DeviceManager::createDevices(const CreateCallback &initInfo, const VkInstan
                 ray = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, enabledFeatures, VK_TRUE};
                 enabledFeatures = &ray;
                 deviceFeaturesUtils.rayTrace = true;
+                deviceFeaturesUtils.rayPipelineLibrary = supports(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+                if (deviceFeaturesUtils.rayPipelineLibrary)
+                    requiredExtensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
             }
             if (rayQuery.rayQuery) {
                 requiredExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);

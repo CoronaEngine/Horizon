@@ -5,7 +5,7 @@
 
 namespace ocarina {
 
-enum class ShaderStage : uint8_t { Compute, Vertex, Fragment, RayGen, Miss, ClosestHit };
+enum class ShaderStage : uint8_t { Compute, Vertex, Fragment, RayGen, Miss, ClosestHit, Callable };
 
 struct ShaderModuleCode {
     ShaderStage stage;
