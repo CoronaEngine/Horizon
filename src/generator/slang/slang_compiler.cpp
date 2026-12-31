@@ -30,6 +30,19 @@ namespace {
 using spirv::read_spirv;
 using spirv::write_cache_file;
 
+// A packaged program has the same content/target key as a runtime compilation.
+// Keep custom cache roots isolated and never write into the distribution.
+vector<uint32_t> read_compute_program(const fs::path &path) {
+    auto code = read_spirv(path);
+    const auto cache = path.parent_path().parent_path();
+    if (code.empty() && cache.filename() == ".cache-horizon-edsl" &&
+        !std::getenv("OC_DISABLE_PRECOMPILED_SHADERS")) {
+        code = read_spirv(cache.parent_path() / "precompiled" / "slang_cache" / path.filename());
+        if (!code.empty()) OC_INFO_FORMAT("shader SPIR-V package hit: {}", path.filename().string());
+    }
+    return code;
+}
+
 thread_local ShaderCompilationBatch *current_batch = nullptr;
 
 // Increment on changes to the generated code or resource binding convention.
@@ -667,7 +680,7 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
         identity = hash64(function.hash(), requirements->expression_types, function.grid_dim(),
                           context.argument_uniform_bytes, context.description, mode, defines, dependencies, wave_candidate);
         if (auto it = compute_files_.find(identity); it != compute_files_.end()) {
-            auto spirv = read_spirv(cache_dir / (it->second + ".spv"));
+            auto spirv = read_compute_program(cache_dir / (it->second + ".spv"));
             if (!spirv.empty()) {
                 OC_INFO_FORMAT("shader SPIR-V program reuse: {}.spv", it->second);
                 return {mode, {{ShaderStage::Compute, "main", std::move(spirv)}}};
@@ -702,9 +715,9 @@ ShaderProgram SlangShaderCompiler::compile_program(const Function &function, uin
         const string name = ocarina::format("{}_{}_{}", program_key, stage.label, stage.entry);
         const auto path = cache_dir / (name + ".spv");
         const auto diagnostic = cache_dir / (name + ".slang");
-        if (!fs::exists(diagnostic)) write_cache_file(diagnostic, compiled_source.data(), compiled_source.size());
-        auto spirv = read_spirv(path);
+        auto spirv = read_compute_program(path);
         if (spirv.empty()) {
+            if (!fs::exists(diagnostic)) write_cache_file(diagnostic, compiled_source.data(), compiled_source.size());
             OC_INFO_FORMAT("shader SPIR-V cache miss: {}.spv", name);
             const auto start = std::chrono::steady_clock::now();
             if (!module) {
