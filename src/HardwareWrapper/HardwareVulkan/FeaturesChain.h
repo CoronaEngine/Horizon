@@ -17,6 +17,7 @@ struct DeviceFeaturesChain
     const VkPhysicalDeviceFeatures& core() const { return deviceFeatures2.features; }
     const VkPhysicalDeviceVulkan11Features& vulkan11() const { return deviceFeatures11; }
     const VkPhysicalDeviceVulkan12Features& vulkan12() const { return deviceFeatures12; }
+    bool supportsCompileControl() const { return deviceFeatures13.pipelineCreationCacheControl; }
     bool supportsBufferAddress() const { return deviceFeatures12.bufferDeviceAddress; }
 
     DeviceFeaturesChain operator&(const DeviceFeaturesChain &features) const;

@@ -419,7 +419,7 @@ DynamicArray<float> EnableTextureSample<T, Dim>::sample(uint channel_num, const 
 template<typename T, typename Offset>
 [[nodiscard]] DynamicArray<T> BindlessArrayByteBuffer::load_dynamic_array(uint array_size, Offset &&offset) const noexcept {
     if constexpr (is_dsl_v<Offset>) {
-        offset = detail::correct_index(offset, this->size_in_byte(), typeid(*this).name(), traceback_string());
+        offset = detail::correct_index(offset, this->size_in_byte(), typeid(*this).name(), detail::index_traceback());
     }
     const CallExpr *expr = Function::current()->call_builtin(DynamicArray<T>::type(array_size),
                                                              CallOp::BINDLESS_ARRAY_BYTE_BUFFER_READ,

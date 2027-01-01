@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <array>
 #include <atomic>
@@ -13,6 +13,9 @@
 class DeviceManager
 {
   public:
+    struct RayLibraryCache;
+    std::shared_ptr<RayLibraryCache> rayLibraries;
+
     struct QueueUtils
     {
         std::shared_ptr<std::mutex> queueMutex;
@@ -57,6 +60,7 @@ class DeviceManager
         bool accelerationStructure{};
         bool rayQuery{};
         bool rayTrace{};
+        bool rayPipelineLibrary{};
         PFN_vkCreateAccelerationStructureKHR createAS{};
         PFN_vkDestroyAccelerationStructureKHR destroyAS{};
         PFN_vkGetAccelerationStructureBuildSizesKHR buildSizes{};

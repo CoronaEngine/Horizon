@@ -98,6 +98,7 @@ auto ComputePipeline<CS>::capabilities() -> Capabilities
                                              device.writeASProperties && device.copyAS;
     result.rayQuery = device.rayQuery;
     result.rayTracingPipeline = device.rayTrace;
+    result.rayPipelineLibrary = device.rayPipelineLibrary;
     result.maxRayDispatchInvocationCount = device.rayTracingPipelineProperties.maxRayDispatchInvocationCount;
     return result;
 }
