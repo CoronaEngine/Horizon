@@ -27,10 +27,6 @@ template<typename Lhs, typename Rhs>
 requires(!is_param_struct_v<expr_value_t<Lhs>> && !is_param_struct_v<expr_value_t<Rhs>>)
 void assign(Lhs &&lhs, Rhs &&rhs) noexcept;// implement in stmt_builder.h
 
-// Keep the index expression identical when bounds diagnostics are disabled.
-// Only the optional host-side diagnostic needs a stack trace.
-[[nodiscard]] OC_DSL_API string index_traceback(int skip = 0) noexcept;
-
 [[nodiscard]] OC_DSL_API Var<uint> correct_index(Var<uint> index, Var<uint> size, const string &desc,
                                                  const string &tb) noexcept;// implement in env.cpp
 
@@ -145,7 +141,7 @@ struct EnableReadAndWrite {
         Var<expr_value_t<Index>> new_index = OC_FORWARD(index);
         if (check_boundary) {
             Var<expr_value_t<Index>> size = static_cast<const T *>(this)->template size<expr_value_t<Index>>();
-            new_index = correct_index(new_index, size, typeid(T).name(), detail::index_traceback(1));
+            new_index = correct_index(new_index, size, typeid(T).name(), traceback_string(1));
         }
         auto f = self()->expression()->context();
         const SubscriptExpr *expr = f->subscript(Type::of<element_type>(),
@@ -164,7 +160,7 @@ struct EnableReadAndWrite {
             Var<expr_value_t<Index>> new_index = OC_FORWARD(index);
             if (check_boundary) {
                 Var<expr_value_t<Index>> size = static_cast<const T *>(this)->template size<expr_value_t<Index>>();
-                new_index = correct_index(new_index, size, typeid(T).name(), detail::index_traceback(1));
+                new_index = correct_index(new_index, size, typeid(T).name(), traceback_string(1));
             }
             auto f = self()->expression()->context();
             const SubscriptExpr *expr = f->subscript(Type::of<element_type>(),
@@ -183,7 +179,7 @@ struct EnableReadAndWrite {
             OC_ASSERT(index <= size);
             write(OC_FORWARD(index), OC_FORWARD(elm));
         } else {
-            index = correct_index(OC_FORWARD(index), size, desc, detail::index_traceback(1));
+            index = correct_index(OC_FORWARD(index), size, desc, traceback_string(1));
             write(OC_FORWARD(index), OC_FORWARD(elm));
         }
     }
@@ -201,7 +197,7 @@ struct EnableByteLoadAndStore {
         Var<expr_value_t<Offset>> new_offset = OC_FORWARD(offset);
         if (check_boundary) {
             new_offset = detail::correct_index(new_offset, self()->template size<expr_value_t<Offset>>(),
-                                               typeid(*this).name(), detail::index_traceback());
+                                               typeid(*this).name(), traceback_string());
         }
         self()->expression()->mark(Usage::READ);
         if constexpr (N == 1) {
@@ -227,7 +223,7 @@ struct EnableByteLoadAndStore {
         Var<expr_value_t<Offset>> new_offset = OC_FORWARD(offset);
         if (check_boundary) {
             new_offset = detail::correct_index(new_offset, self()->template size<expr_value_t<Offset>>(),
-                                               typeid(*this).name(), detail::index_traceback());
+                                               typeid(*this).name(), traceback_string());
         }
         const Type *ret_type = Type::of<Target>();
         self()->expression()->mark(Usage::READ);
@@ -245,7 +241,7 @@ struct EnableByteLoadAndStore {
         Var<expr_value_t<Offset>> new_offset = OC_FORWARD(offset);
         if (check_boundary) {
             new_offset = detail::correct_index(new_offset, self()->template size<expr_value_t<Offset>>(),
-                                               typeid(*this).name(), detail::index_traceback());
+                                               typeid(*this).name(), traceback_string());
         }
         const Type *ret_type = Type::of<Target>();
         self()->expression()->mark(Usage::WRITE);
@@ -264,7 +260,7 @@ struct EnableByteLoadAndStore {
         Var<expr_value_t<Offset>> new_offset = OC_FORWARD(offset);
         if (check_boundary) {
             new_offset = detail::correct_index(new_offset, self()->template size<expr_value_t<Offset>>(),
-                                               typeid(*this).name(), detail::index_traceback());
+                                               typeid(*this).name(), traceback_string());
         }
         const CallExpr *expr = Function::current()->call_builtin(nullptr, CallOp::BYTE_BUFFER_WRITE,
                                                                  {self()->expression(),

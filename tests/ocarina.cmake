@@ -146,7 +146,6 @@ ocarina_add_test(test-control-flow CATEGORY codegen SOURCES
     codegen/test_control_flow.cpp)
 ocarina_add_test(test-raster-pipeline CATEGORY codegen SOURCES
     codegen/test_raster_pipeline.cpp)
-ocarina_add_test(test-parallel-compile CATEGORY codegen SOURCES codegen/test_parallel_compile.cpp)
 ocarina_add_test(test-shader-library GPU CATEGORY runtime SOURCES runtime/test_shader_library.cpp)
 ocarina_shader_library(test-runtime-shader-library
     BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/runtime"

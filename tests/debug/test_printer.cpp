@@ -28,36 +28,6 @@ constexpr auto storage_buffer = HardwareBuffer::Usage::StorageBuffer;
     return false;
 }
 
-[[nodiscard]] bool test_index_diagnostics(HardwareExecutor &gpu, HardwareBuffer &printer) {
-    const bool previous = Env::valid_check();
-    Env::set_valid_check(false);
-    const bool skipped = ocarina::detail::index_traceback().empty();
-    Env::set_valid_check(true);
-    // Exercise the diagnostic without ever issuing an out-of-bounds resource read.
-    Kernel kernel = [](Var<uint> index) {
-        auto checked = ocarina::detail::correct_index(index, 4u, "test index",
-                                                     ocarina::detail::index_traceback());
-        Env::printer().info("checked {}", checked);
-    };
-    auto shader = compile_kernel(kernel, ComputePipeline<>::capabilities(), "test_index_diagnostics");
-    Env::set_valid_check(previous);
-    const ComputePipeline<> pipeline{shader.variant().compute};
-    test::PrinterWords words{};
-    if (!printer.copyFromData(words.data(), sizeof(words)))
-        throw std::runtime_error("Failed to clear the printer buffer");
-    const auto args = shader.encode(1u, 5u);
-    for (const auto &part : args.parts)
-        gpu << pipeline.dispatch(part.groups, part.push, args.bindings, args.uniform,
-                                 args.arguments, args.address_offset, args.pointers);
-    gpu.commit().wait();
-    if (!printer.copyToData(words))
-        throw std::runtime_error("Failed to read back printer output");
-    const auto logs = test::decode_logs(words);
-    return expect_true(skipped, "Disabled index diagnostics should not capture a traceback") &&
-           expect_true(logs.size() == 1 && logs.front().message.find("test index, index = 5, size = 4") != string::npos,
-                       "Enabled index diagnostics must warn and terminate the invocation");
-}
-
 [[nodiscard]] bool test_scalar_and_vector_logging(HardwareExecutor &gpu, HardwareBuffer &printer) {
     test::PrinterWords words{};
     if (!printer.copyFromData(words.data(), sizeof(words)))
@@ -194,7 +164,6 @@ int main() {
     Env::printer().init(printer);
 
     bool passed = true;
-    passed = test_index_diagnostics(gpu, printer) && passed;
     passed = test_scalar_and_vector_logging(gpu, printer) && passed;
     passed = test_outlined_local_logging(gpu, printer) && passed;
     passed = test_multiple_entries_preserve_order(gpu, printer) && passed;

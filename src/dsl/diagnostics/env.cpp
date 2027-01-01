@@ -36,12 +36,6 @@ void clear_global_vars() noexcept {
 }
 
 namespace detail {
-OC_NEVER_INLINE string index_traceback(int skip) noexcept {
-    if (!Env::valid_check()) return {};
-    // Exclude this helper so enabled diagnostics still point at the caller.
-    return traceback_string(skip + 1);
-}
-
 [[nodiscard]] Var<uint> correct_index(Var<uint> index, Var<uint> size, const string &desc,
                                       const string &tb) noexcept {
     if (Env::valid_check()) {

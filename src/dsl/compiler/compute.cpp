@@ -1,14 +1,11 @@
 #include "compute.h"
-#include "parallel_compile.h"
 #include "ast/function_requirements.h"
 #include "generator/slang/trace_requirements.h"
 #include "generator/slang/ast_to_slang_source.h"
 #include "generator/slang/shader_parameters.h"
 #include "generator/slang/software_trace_config.h"
 
-#include <atomic>
 #include <map>
-#include <thread>
 
 namespace ocarina {
 TraceCapabilities trace_capabilities(const TargetCapabilities &caps) {
@@ -19,12 +16,7 @@ TraceCapabilities trace_capabilities(const TargetCapabilities &caps) {
     return {.software = caps.bufferDeviceAddress && caps.shaderInt64};
 }
 static ShaderExecutionMode select_mode(const FunctionRequirements &requirements, ShaderCompileOptions options,
-                                       const TargetCapabilities &caps, const string &name, bool callable) {
-    if (callable) {
-        if (!requirements.uses_trace || !caps.rayPipelineLibrary || !trace_capabilities(caps).ray_query)
-            throw std::invalid_argument("Callable ray generation requires RayQuery and pipeline libraries");
-        options.trace_mode = TraceMode::RayTracingPipeline;
-    }
+                                       const TargetCapabilities &caps, const string &name) {
     if (requirements.uses_subgroup && (!caps.subgroupBasic ||
         (requirements.uses_subgroup_arithmetic && !caps.subgroupArithmetic) ||
         (requirements.uses_subgroup_ballot && !caps.subgroupBallot)))
@@ -59,7 +51,7 @@ static ShaderExecutionMode select_mode(const FunctionRequirements &requirements,
 
 ShaderExecutionMode select_mode(const Function &function, ShaderCompileOptions options,
                                 const TargetCapabilities &caps, const string &name) {
-    return select_mode(analyze_function_requirements(function), options, caps, name, !function.ray_callable().empty());
+    return select_mode(analyze_function_requirements(function), options, caps, name);
 }
 
 namespace detail {
@@ -75,24 +67,6 @@ void Parameters::capture(const Type *type, Target target, uint32_t offset, Usage
     (void)record(target, offset, bytes);
     block.resource->bind(*this, target, offset, usage);
 }
-
-namespace {
-struct CompilerSlot {
-    SlangCompilerConfig config;
-    std::shared_ptr<SlangShaderCompiler> compiler;
-
-    std::shared_ptr<SlangShaderCompiler> get(SlangCompilerConfig next) {
-        if (!compiler || config != next) {
-            compiler = std::make_shared<SlangShaderCompiler>(next);
-            config = std::move(next);
-        }
-        return compiler;
-    }
-};
-// Keep ordinary callers on the shared compiler. Only dedicated workers own
-// private global Slang sessions, released before the worker thread exits.
-thread_local CompilerSlot *worker_slot = nullptr;
-} // namespace
 
 std::shared_ptr<SlangShaderCompiler> shader_compiler(const TargetCapabilities &caps) {
     auto &files = ShaderFiles::instance();
@@ -111,11 +85,16 @@ std::shared_ptr<SlangShaderCompiler> shader_compiler(const TargetCapabilities &c
                       | (uint32_t(caps.roundingModeRTEFloat64) << 2u);
     config.independent_float32_rounding = caps.independentFloat32Rounding;
     config.code_obfuscation = Env::code_obfuscation();
-    if (worker_slot) return worker_slot->get(std::move(config));
+    // A compiler owns its Slang sessions, including the modules for runtime variants.
     static std::mutex mutex;
-    static CompilerSlot slot;
+    static SlangCompilerConfig previous;
+    static std::shared_ptr<SlangShaderCompiler> compiler;
     std::lock_guard lock(mutex);
-    return slot.get(std::move(config));
+    if (!compiler || previous != config) {
+        compiler = std::make_shared<SlangShaderCompiler>(config);
+        previous = std::move(config);
+    }
+    return compiler;
 }
 
 struct KernelCode {
@@ -150,7 +129,6 @@ struct KernelCode {
                     case ShaderStage::RayGen: take(shader.raygen, shader.raygenEntry); break;
                     case ShaderStage::Miss: take(shader.miss, shader.missEntry); break;
                     case ShaderStage::ClosestHit: take(shader.closestHit, shader.closestHitEntry); break;
-                    case ShaderStage::Callable: take(shader.callable, shader.callableEntry); break;
                     default: throw std::runtime_error("Unexpected ray tracing stage");
                 }
             }
@@ -174,7 +152,7 @@ shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabil
     if (!fn || fn->has_raster_interface()) throw std::invalid_argument("Expected a compute kernel");
     auto kernel = std::make_shared<KernelCode>(fn);
     const auto requirements = analyze_function_requirements(*fn, options.reuse_static_program);
-    kernel->mode = select_mode(requirements, options, caps, name, !fn->ray_callable().empty());
+    kernel->mode = select_mode(requirements, options, caps, name);
     kernel->limits = caps.maxGroupCount;
     auto compiler = shader_compiler(caps);
     const bool native = kernel->mode == ShaderExecutionMode::RayTracingPipeline;
@@ -307,40 +285,4 @@ DispatchArguments encode_dispatches(const KernelCode &code, ShaderArgumentPack &
     return result;
 }
 }// namespace detail
-
-void compile_independent_kernels(std::span<const std::function<void()>> jobs, unsigned workers) {
-    if (jobs.empty()) return;
-    workers = std::min(workers, std::max(1u, std::thread::hardware_concurrency()));
-    if (workers <= 1 || jobs.size() == 1 || detail::worker_slot) {
-        for (const auto &job : jobs) job();
-        return;
-    }
-
-    std::atomic_size_t next{0};
-    auto drain = [&] {
-        for (;;) {
-            const auto i = next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= jobs.size()) return;
-            jobs[i]();
-        }
-    };
-    // Futures join on unwinding too, so a failed compilation cannot leave
-    // background work referencing a destroyed graph or output shader.
-    std::vector<std::future<void>> pending;
-    for (size_t i = 1; i < std::min<size_t>(workers, jobs.size()); ++i) {
-        try {
-            pending.emplace_back(std::async(std::launch::async, [&] {
-                detail::CompilerSlot slot;
-                struct ResetSlot { ~ResetSlot() { detail::worker_slot = nullptr; } } reset;
-                detail::worker_slot = &slot;
-                ShaderCompilationBatch batch;
-                drain();
-            }));
-        } catch (const std::system_error &) {
-            break; // The caller and any workers already started drain the queue.
-        }
-    }
-    drain();
-    for (auto &worker : pending) worker.get();
-}
 }// namespace ocarina
