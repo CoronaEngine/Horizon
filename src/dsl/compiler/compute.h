@@ -9,9 +9,9 @@
 #include "ast/shader_compile_options.h"
 #include "generator/slang/slang_compiler.h"
 #include "generator/uniforms.h"
-#include "core/concurrency/thread_pool.h"
 #include <functional>
 #include <future>
+#include <memory>
 #include <span>
 
 namespace ocarina {
@@ -213,6 +213,18 @@ template<class T>
     return KernelProgram<T>{kernel, caps, name, options};
 }
 
+// Supplied by the host. parallel invokes up to 'workers' consumers (including
+// the caller), joins them and propagates failures. submit takes one owned task.
+// Bind a static table before compilation and unbind after draining the host.
+struct KernelExecutor {
+    void (*parallel)(unsigned workers, const std::function<void()> &consume);
+    bool (*submit)(std::function<void()> task);
+};
+void set_kernel_executor(const KernelExecutor *executor) noexcept;
+namespace detail {
+void schedule_kernel_compile(std::function<void()> task);
+}
+
 // Build the EDSL graphs on the owner thread first. Each task may compile an
 // independent graph into a distinct destination. All jobs finish before return.
 // The worker limit includes the caller. One worker preserves serial compilation.
@@ -221,8 +233,12 @@ void compile_independent_kernels(std::span<const std::function<void()>> jobs, un
 template<class T>
 [[nodiscard]] auto async_compile_kernel(Kernel<T> &&kernel, TargetCapabilities caps,
                                         string name = {}, ShaderCompileOptions options = {}) {
-    return async([kernel = ocarina::move(kernel), caps, name = std::move(name), options] {
-        return compile_kernel(kernel, caps, name, options);
-    });
+    auto task = std::make_shared<std::packaged_task<KernelProgram<T>()>>(
+        [kernel = ocarina::move(kernel), caps, name = std::move(name), options] {
+            return compile_kernel(kernel, caps, name, options);
+        });
+    auto result = task->get_future().share();
+    detail::schedule_kernel_compile([task] { (*task)(); });
+    return result;
 }
 }// namespace ocarina

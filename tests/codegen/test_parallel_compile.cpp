@@ -40,6 +40,22 @@ int main() {
         std::fputs("Concurrent AST builders shared the current function\n", stderr);
         return 1;
     }
+    // A standalone host has no scheduler. The built-in fallback must stay serial.
+    const auto owner = std::this_thread::get_id();
+    std::array<std::function<void()>, 2> serial;
+    for (auto &job : serial) job = [&] {
+        if (std::this_thread::get_id() != owner) throw std::runtime_error("Unexpected worker");
+    };
+    compile_independent_kernels(serial, 2);
+    // Supply one test worker without introducing a scheduler dependency in Horizon.
+    static const KernelExecutor host{
+        [](unsigned workers, const std::function<void()> &consume) {
+            if (workers != 2) throw std::runtime_error("Unexpected concurrency");
+            auto helper = std::async(std::launch::async, consume);
+            consume();
+            helper.get();
+        }, nullptr};
+    set_kernel_executor(&host);
     TargetCapabilities caps{};
     caps.maxGroupSize = ktm::uvec3(256u, 256u, 64u);
     caps.maxGroupInvocations = 256u;
@@ -81,6 +97,7 @@ int main() {
     try {
         compile_independent_kernels(jobs, 2);
     } catch (const std::invalid_argument &) {
+        set_kernel_executor(nullptr);
         return 0;
     }
     throw std::runtime_error("Lost compilation failure");

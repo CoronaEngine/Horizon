@@ -276,6 +276,11 @@ ocarina_add_test(test-my-check CATEGORY core SOURCES core/test_my_check.cpp)
 
 重新配置 `ocarina-tests-debug` 后，`test-core-my-check` 会出现在 target 列表中；不需要修改依赖配置。
 
+### 并行编译
+
+宿主可通过 `set_kernel_executor` 注册编译调度接口，批量编译由宿主同步调度，单个异步任务交给宿主队列。
+未注册时，`compile_independent_kernels` 在调用线程串行执行，`async_compile_kernel` 在调用线程编译并返回已就绪的 future。
+
 ### Ocarina 运行时光追模式
 
 `compile_kernel(kernel, target, name, options)` 和 `async_compile_kernel(ocarina::move(kernel), target, name, options)` 默认使用 `TraceMode::Auto`。没有求交调用的 Kernel 使用普通计算。含有直接或间接 `trace_closest`、`trace_occlusion` 调用时，自动模式优先选择 RayQuery，其次是兼容的原生光追管线。两种硬件路径均不可用时，可在具备缓冲区设备地址和 64 位整数支持的设备上使用[软件求交](#软件求交)。

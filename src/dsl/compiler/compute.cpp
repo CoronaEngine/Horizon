@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <map>
+#include <stdexcept>
 #include <thread>
 
 namespace ocarina {
@@ -83,9 +84,19 @@ struct CompilerSlot {
         return compiler;
     }
 };
-// Keep ordinary callers on the shared compiler. Only dedicated workers own
-// private global Slang sessions, released before the worker thread exits.
+// Borrow a private compiler only while this pool worker drains a batch.
+// Nothing that owns Slang state survives on the host's long-lived threads.
 thread_local CompilerSlot *worker_slot = nullptr;
+std::atomic<const KernelExecutor *> executor{nullptr};
+
+void run_compile_worker(const std::function<void()> &work) {
+    if (worker_slot) return work();
+    CompilerSlot slot;
+    struct ResetSlot { ~ResetSlot() { worker_slot = nullptr; } } reset;
+    worker_slot = &slot;
+    ShaderCompilationBatch batch;
+    work();
+}
 } // namespace
 
 std::shared_ptr<SlangShaderCompiler> shader_compiler(const TargetCapabilities &caps) {
@@ -301,39 +312,40 @@ DispatchArguments encode_dispatches(const KernelCode &code, ShaderArgumentPack &
 }
 }// namespace detail
 
+void set_kernel_executor(const KernelExecutor *executor) noexcept {
+    detail::executor.store(executor, std::memory_order_release);
+}
+
+void detail::schedule_kernel_compile(std::function<void()> task) {
+    const auto *host = executor.load(std::memory_order_acquire);
+    if (!host || !host->submit || worker_slot) return task();
+    if (!host->submit([task = std::move(task)] { run_compile_worker(task); }))
+        throw std::runtime_error("Host rejected kernel compilation");
+}
+
 void compile_independent_kernels(std::span<const std::function<void()>> jobs, unsigned workers) {
     if (jobs.empty()) return;
+    const auto *host = detail::executor.load(std::memory_order_acquire);
     workers = std::min(workers, std::max(1u, std::thread::hardware_concurrency()));
-    if (workers <= 1 || jobs.size() == 1 || detail::worker_slot) {
+    if (!host || !host->parallel || workers <= 1 || jobs.size() == 1 || detail::worker_slot) {
         for (const auto &job : jobs) job();
         return;
     }
 
+    // One Slang session per participating worker, reused across its kernels.
+    const auto owner = std::this_thread::get_id();
     std::atomic_size_t next{0};
-    auto drain = [&] {
+    const std::function<void()> drain = [&] {
         for (;;) {
             const auto i = next.fetch_add(1, std::memory_order_relaxed);
             if (i >= jobs.size()) return;
             jobs[i]();
         }
     };
-    // Futures join on unwinding too, so a failed compilation cannot leave
-    // background work referencing a destroyed graph or output shader.
-    std::vector<std::future<void>> pending;
-    for (size_t i = 1; i < std::min<size_t>(workers, jobs.size()); ++i) {
-        try {
-            pending.emplace_back(std::async(std::launch::async, [&] {
-                detail::CompilerSlot slot;
-                struct ResetSlot { ~ResetSlot() { detail::worker_slot = nullptr; } } reset;
-                detail::worker_slot = &slot;
-                ShaderCompilationBatch batch;
-                drain();
-            }));
-        } catch (const std::system_error &) {
-            break; // The caller and any workers already started drain the queue.
-        }
-    }
-    drain();
-    for (auto &worker : pending) worker.get();
+    host->parallel(static_cast<unsigned>(std::min<size_t>(workers, jobs.size())), [&] {
+        if (next.load(std::memory_order_relaxed) >= jobs.size()) return;
+        if (std::this_thread::get_id() == owner) drain();
+        else detail::run_compile_worker(drain);
+    });
 }
 }// namespace ocarina
