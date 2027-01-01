@@ -250,7 +250,6 @@ enum struct CallOp : uint32_t {
     TEX2D_GATHER,
     EXTERNAL,
     FIRSTBITLOW,
-    RAY_CALLABLE,
 
     COUNT
 };

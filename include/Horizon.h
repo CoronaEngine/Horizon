@@ -377,7 +377,7 @@ public:
         bool signedZeroInfNanPreserveFloat16{}, signedZeroInfNanPreserveFloat32{}, signedZeroInfNanPreserveFloat64{};
         bool roundingModeRTEFloat16{}, roundingModeRTEFloat32{}, roundingModeRTEFloat64{};
         bool independentFloat32Rounding{};
-        bool accelerationStructure{}, rayQuery{}, rayTracingPipeline{}, rayPipelineLibrary{};
+        bool accelerationStructure{}, rayQuery{}, rayTracingPipeline{};
         uint32_t maxRayDispatchInvocationCount{};
         ktm::uvec3 maxRayDimensions{};
         bool accelerationStructureCompaction{};
@@ -587,9 +587,6 @@ struct RayTracePipeline
         std::vector<uint32_t> raygen, miss, closestHit;
         std::string raygenEntry{"main"}, missEntry{"ocMiss"}, closestHitEntry{"ocClosestHit"};
         uint32_t pushBytes{}, uniformBytes{};
-        // Inline RayQuery traversal. The only SBT records are raygen and callable 0.
-        std::vector<uint32_t> callable;
-        std::string callableEntry{"ocCallable"};
     };
     explicit RayTracePipeline(RuntimeShader shader);
     [[nodiscard]] HardwareExecutor::Command dispatch(
