@@ -46,7 +46,9 @@ void Function::StructureSet::add(const ocarina::Type *type) noexcept {
 }
 
 Function::stack_type &Function::_function_stack() noexcept {
-    static stack_type ret;
+    // Nested DSL calls share a builder only on the same thread. Even type
+    // lookups consult current() and can append structures to the active AST.
+    static thread_local stack_type ret;
     return ret;
 }
 

@@ -3,13 +3,43 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <future>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 
 using namespace ocarina;
 
+// Force the two builders to overlap, but order every stack access. This
+// exposes cross-thread aliasing without racing any vector mutations in the test.
+static bool independent_builders() {
+    bool isolated = false;
+    auto outer = Function::define_kernel([&] {
+        auto *owner = Function::current();
+        std::promise<Function *> entered;
+        std::promise<void> resume;
+        auto other = std::async(std::launch::async, [&] {
+            const bool clean = Function::current() == nullptr;
+            auto inner = Function::define_kernel([&] {
+                entered.set_value(Function::current());
+                resume.get_future().wait();
+            });
+            return clean && Function::current() == nullptr;
+        });
+        auto *peer = entered.get_future().get();
+        isolated = owner && peer && owner != peer && Function::current() == owner;
+        resume.set_value();
+        isolated = other.get() && isolated && Function::current() == owner;
+    });
+    return isolated && !Function::current();
+}
+
 int main() {
+    if (!independent_builders()) {
+        std::fputs("Concurrent AST builders shared the current function\n", stderr);
+        return 1;
+    }
     TargetCapabilities caps{};
     caps.maxGroupSize = ktm::uvec3(256u, 256u, 64u);
     caps.maxGroupInvocations = 256u;
