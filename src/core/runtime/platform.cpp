@@ -143,6 +143,9 @@ vector<TraceItem> traceback(int top) noexcept {
     auto process = GetCurrentProcess();
     SymInitialize(process, nullptr, true);
     auto frame_count = CaptureStackBackTrace(0, 100, stack, nullptr);
+    // Stack capture can fail on a worker. Do not subtract the tracing
+    // frame from zero and reserve UINT_MAX entries in this noexcept path.
+    if (frame_count <= 1u) return {};
 
     struct Symbol : SYMBOL_INFO {
         char name_storage[1023];
