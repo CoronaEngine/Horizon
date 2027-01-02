@@ -10,6 +10,7 @@
 #include "generator/slang/slang_compiler.h"
 #include "generator/uniforms.h"
 #include "core/concurrency/thread_pool.h"
+#include <functional>
 #include <future>
 
 namespace ocarina {
@@ -115,6 +116,8 @@ std::shared_ptr<SlangShaderCompiler> shader_compiler(const TargetCapabilities &c
 std::shared_ptr<KernelCode> compile_code(shared_ptr<Function> fn, const TargetCapabilities &caps,
                                          ShaderCompileOptions options, const string &name);
 const KernelVariant &select_variant(KernelCode &code);
+size_t prepare_variants(KernelCode &code, size_t count,
+                        const std::function<void(size_t)> &prepare, uint32_t workers);
 const KernelVariant *static_variant(const KernelCode &code) noexcept;
 ShaderExecutionMode execution_mode(const KernelCode &code);
 const UniformLayout &kernel_uniforms(const KernelCode &code);
@@ -178,6 +181,17 @@ public:
     [[nodiscard]] const KernelVariant &variant() const & {
         if (!code_) throw std::logic_error("Uninitialized kernel");
         return detail::select_variant(*code_);
+    }
+
+    // Evaluate host conditions for count configurations and prepare all
+    // missing variants. prepare(i) runs in order on the calling thread before
+    // any variant is linked; host conditions must not change until this
+    // returns. The host condition state is left at the last configuration.
+    // Returns the number of variants newly inserted.
+    [[nodiscard]] size_t prepare_variants(size_t count, const std::function<void(size_t)> &prepare,
+                                          uint32_t workers = 0) const & {
+        if (!code_) throw std::logic_error("Uninitialized kernel");
+        return detail::prepare_variants(*code_, count, prepare, workers);
     }
 
     template<class T>

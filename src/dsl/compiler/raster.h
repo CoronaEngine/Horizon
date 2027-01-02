@@ -23,6 +23,12 @@ public:
     [[nodiscard]] ::RasterPipeline<>::RuntimeShader variant() const && { return this->variant(); }
     [[nodiscard]] const ::RasterPipeline<>::RuntimeShader &variant() const &;
 
+    // Same condition-sampling and parallel-linking contract as
+    // KernelProgram::prepare_variants. Host conditions must stay unchanged
+    // until this returns; the state is left at the last configuration.
+    [[nodiscard]] size_t prepare_variants(size_t count, const std::function<void(size_t)> &prepare,
+                                          uint32_t workers = 0) const &;
+
     template<typename T>
     void set(const Var<T> &uniform, const T &value) {
         uniforms().set_value(values_, uniform.expression(), &value, sizeof(T), "Raster");

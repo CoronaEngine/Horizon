@@ -11,12 +11,15 @@
 #include "core/util/switch_profile.h"
 #include "core/util/util.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iterator>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -64,6 +67,53 @@ vector<std::byte> read_module_ir(const fs::path &path) {
     file.read(reinterpret_cast<char *>(blob.data()), static_cast<std::streamsize>(blob.size()));
     if (!file) return {};
     return blob;
+}
+
+// Front-end Slang operations must stay serialized. The caller keeps its
+// compiler mutex while this runs, and distinct linked components then generate
+// backend code in parallel. Local threads avoid reusing the global thread pool
+// when this is invoked from an engine worker thread.
+template<typename F>
+void parallel_for_local(size_t count, uint32_t max_workers, F &&function) {
+    if (!count) return;
+    const auto hardware = std::thread::hardware_concurrency();
+    const size_t requested = max_workers ? size_t(max_workers) : size_t(hardware ? hardware : 1u);
+    const size_t concurrency = std::max<size_t>(1u, std::min(count, requested));
+    if (concurrency == 1u) {
+        for (size_t index = 0u; index < count; ++index) function(index);
+        return;
+    }
+    std::atomic<size_t> next{0u};
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+    auto worker = [&]() noexcept {
+        try {
+            for (;;) {
+                const auto index = next.fetch_add(1u);
+                if (index >= count) break;
+                function(index);
+            }
+        } catch (...) {
+            std::lock_guard lock(failure_mutex);
+            if (!failure) failure = std::current_exception();
+        }
+    };
+    vector<std::thread> threads;
+    try {
+        threads.reserve(concurrency - 1u);
+        for (size_t index = 1u; index < concurrency; ++index) {
+            try {
+                threads.emplace_back(worker);
+            } catch (...) {
+                break;
+            }
+        }
+    } catch (...) {
+        // Thread creation failed; the caller still processes all remaining jobs.
+    }
+    worker();
+    for (auto &thread : threads) thread.join();
+    if (failure) std::rethrow_exception(failure);
 }
 
 uint64_t builtin_hash(const fs::path &directory) {
@@ -969,6 +1019,109 @@ ShaderProgram SlangPrunedStage::link(const vector<bool> &conditions) const noexc
     ShaderProgram program{state_->mode, {}};
     program.modules.push_back({state_->stage, "main", std::move(spirv)});
     return program;
+}
+
+vector<bool> SlangPrunedStage::evaluate_conditions() const {
+    vector<bool> conditions;
+    conditions.reserve(state_->detectors.size());
+    for (const auto &test : state_->detectors) conditions.push_back(test());
+    return conditions;
+}
+
+vector<ShaderProgram> SlangPrunedStage::link_many(const vector<vector<bool>> &conditions,
+                                                  uint32_t workers) const {
+    if (conditions.empty()) return {};
+    struct Job {
+        string bits;
+        string name;
+        vector<uint32_t> spirv;
+        Slang::ComPtr<slang::IComponentType> linked;
+        bool failed{};
+    };
+    vector<Job> jobs;
+    jobs.reserve(conditions.size());
+    const auto batch_start = std::chrono::steady_clock::now();
+    std::lock_guard lock(*state_->compiler_mutex);
+    for (const auto &condition_set : conditions) {
+        OC_ERROR_IF(state_->detectors.size() != condition_set.size(),
+                    "Branch pruning condition count mismatch for '", state_->cache_prefix, "'");
+        Job job;
+        job.bits.reserve(condition_set.size());
+        for (bool value : condition_set) job.bits.push_back(value ? '1' : '0');
+        job.name = state_->cache_prefix + "_" + job.bits;
+        if (auto iter = state_->raster_variants.find(job.bits); iter != state_->raster_variants.end()) {
+            job.spirv = iter->second;
+        } else {
+            const auto path = state_->cache_dir / (job.name + ".spv");
+            job.spirv = read_spirv(path);
+            if (!job.spirv.empty()) OC_INFO_FORMAT("pruned shader SPIR-V cache hit: {}", path.string());
+        }
+        jobs.push_back(std::move(job));
+    }
+    vector<size_t> pending;
+    pending.reserve(jobs.size());
+    for (size_t index = 0u; index < jobs.size(); ++index) {
+        auto &job = jobs[index];
+        if (!job.spirv.empty()) continue;
+        OC_INFO_FORMAT("pruned shader SPIR-V cache miss: {}.spv", job.name);
+        const auto &condition_set = conditions[index];
+        vector<slang::IComponentType *> components;
+        components.reserve(3u + state_->branches.size());
+        components.push_back(state_->core.get());
+        components.push_back(state_->entry_point.get());
+        components.push_back(state_->header.get());
+        for (size_t branch = 0u; branch < state_->branches.size(); ++branch) {
+            components.push_back(condition_set[branch] ? state_->branches[branch].true_module.get()
+                                                       : state_->branches[branch].false_module.get());
+        }
+        Slang::ComPtr<slang::IComponentType> composite;
+        Slang::ComPtr<slang::IBlob> diagnostics;
+        auto result = state_->session->createCompositeComponentType(
+            components.data(), SlangInt(components.size()), composite.writeRef(), diagnostics.writeRef());
+        report_diagnostics(diagnostics.get());
+        OC_ERROR_IF(SLANG_FAILED(result) || !composite, "Slang branch composition failed for ", job.name);
+        Slang::ComPtr<slang::IComponentType> linked;
+        Slang::ComPtr<slang::IBlob> link_diagnostics;
+        result = composite->link(linked.writeRef(), link_diagnostics.writeRef());
+        report_diagnostics(link_diagnostics.get());
+        OC_ERROR_IF(SLANG_FAILED(result) || !linked, "Slang branch link failed for ", job.name);
+        job.linked = ocarina::move(linked);
+        pending.push_back(index);
+    }
+    parallel_for_local(pending.size(), workers, [&](size_t pending_index) {
+        auto &job = jobs[pending[pending_index]];
+        Slang::ComPtr<slang::IBlob> diagnostics, blob;
+        const auto result = job.linked->getEntryPointCode(0, 0, blob.writeRef(), diagnostics.writeRef());
+        report_diagnostics(diagnostics.get());
+        if (SLANG_FAILED(result) || !blob) {
+            job.failed = true;
+            return;
+        }
+        const auto *words = static_cast<const uint32_t *>(blob->getBufferPointer());
+        job.spirv.assign(words, words + blob->getBufferSize() / sizeof(uint32_t));
+        finalize_spirv(job.spirv, state_->mode, state_->controls, state_->has_libraries);
+        const auto path = state_->cache_dir / (job.name + ".spv");
+        write_cache_file(path, job.spirv.data(), job.spirv.size() * sizeof(uint32_t));
+    });
+    for (const auto &job : jobs) {
+        if (job.failed) OC_ERROR("Slang SPIR-V generation failed for ", job.name);
+    }
+    if (!pending.empty()) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - batch_start).count();
+        OC_INFO_FORMAT("task Slang link {} variants ({} cache misses) is take {} ms",
+                       jobs.size(), pending.size(), ms);
+    }
+    vector<ShaderProgram> programs;
+    programs.reserve(jobs.size());
+    for (auto &job : jobs) {
+        if (state_->stage != ShaderStage::Compute)
+            state_->raster_variants.try_emplace(std::move(job.bits), job.spirv);
+        ShaderProgram program{state_->mode, {}};
+        program.modules.push_back({state_->stage, "main", std::move(job.spirv)});
+        programs.push_back(std::move(program));
+    }
+    return programs;
 }
 
 std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(

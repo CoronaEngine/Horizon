@@ -194,6 +194,28 @@ int main() {
         return value;
     };
 
+    // Prepare all regular combinations through the parallel batch API. The
+    // GPU loop below still verifies every dispatched result.
+    host_early = false;
+    host_checked_write = true;
+    host_shared = true;
+    host_same = true;
+    const size_t prepared = shader.prepare_variants(
+        64u,
+        [&](size_t combination) {
+            host_boost = (combination & 1u) != 0u;
+            host_nested = (combination & 2u) != 0u;
+            host_extra = (combination & 4u) != 0u;
+            host_mode = (combination & 8u) != 0u ? 1 : 0;
+            host_callable = (combination & 16u) != 0u;
+            host_resource = (combination & 32u) != 0u;
+        },
+        4u);
+    if (prepared != 64u) {
+        std::cerr << "branch pruning batch prepared " << prepared << " of 64 variants" << std::endl;
+        failures = true;
+    }
+
     // After all combinations, check that a bare return skips the final write.
     for (uint combination = 0u; combination <= 64u; ++combination) {
         host_early = combination == 64u;

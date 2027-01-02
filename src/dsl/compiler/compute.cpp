@@ -6,6 +6,7 @@
 #include "generator/slang/software_trace_config.h"
 
 #include <map>
+#include <unordered_set>
 
 namespace ocarina {
 TraceCapabilities trace_capabilities(const TargetCapabilities &caps) {
@@ -207,6 +208,45 @@ const KernelVariant &select_variant(KernelCode &kernel) {
     std::lock_guard lock(kernel.mutex);
     if (const auto it = kernel.variants.find(key); it != kernel.variants.end()) return it->second;
     return kernel.variants.emplace(key, kernel.make_variant(kernel.pruned->link(conditions), key)).first->second;
+}
+
+size_t prepare_variants(KernelCode &kernel, size_t count,
+                        const std::function<void(size_t)> &prepare, uint32_t workers) {
+    if (count && !prepare) throw std::invalid_argument("Missing kernel variant preparation callback");
+    if (!kernel.pruned || !count) return 0;
+    struct Request {
+        string key;
+        vector<bool> conditions;
+    };
+    vector<Request> requests;
+    requests.reserve(count);
+    std::unordered_set<string> seen;
+    seen.reserve(count);
+    for (size_t index = 0u; index < count; ++index) {
+        prepare(index);
+        auto conditions = kernel.pruned->evaluate_conditions();
+        string key;
+        key.reserve(conditions.size());
+        for (bool value : conditions) key.push_back(value ? '1' : '0');
+        if (seen.insert(key).second) requests.push_back({std::move(key), std::move(conditions)});
+    }
+    if (requests.empty()) return 0;
+    std::lock_guard lock(kernel.mutex);
+    vector<Request> missing;
+    missing.reserve(requests.size());
+    for (auto &request : requests) {
+        if (!kernel.variants.contains(request.key)) missing.push_back(std::move(request));
+    }
+    if (missing.empty()) return 0;
+    vector<vector<bool>> condition_sets;
+    condition_sets.reserve(missing.size());
+    for (auto &request : missing) condition_sets.push_back(std::move(request.conditions));
+    auto programs = kernel.pruned->link_many(condition_sets, workers);
+    for (size_t index = 0u; index < missing.size(); ++index) {
+        auto variant = kernel.make_variant(std::move(programs[index]), missing[index].key);
+        kernel.variants.emplace(missing[index].key, std::move(variant));
+    }
+    return missing.size();
 }
 
 DispatchArguments encode_dispatches(const KernelCode &code, ShaderArgumentPack &pack, uint3 dim,

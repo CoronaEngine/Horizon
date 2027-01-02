@@ -7,6 +7,8 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace ocarina {
 
@@ -101,6 +103,72 @@ struct RasterProgram::Stages {
         auto shader = link(std::move(vert.modules.at(0)), std::move(frag.modules.at(0)));
         return variants.emplace(std::move(key), std::move(shader)).first->second;
     }
+
+    size_t prepare_variants(size_t count, const std::function<void(size_t)> &prepare, uint32_t workers) {
+        if (count && !prepare) throw std::invalid_argument("Missing raster variant preparation callback");
+        if (!vs || !count) return 0;
+        struct Request {
+            string key;
+            string vertex_key;
+            string fragment_key;
+            vector<bool> vertex;
+            vector<bool> fragment;
+        };
+        auto bits = [](const vector<bool> &conditions) {
+            string key;
+            key.reserve(conditions.size());
+            for (bool value : conditions) key.push_back(value ? '1' : '0');
+            return key;
+        };
+        vector<Request> requests;
+        requests.reserve(count);
+        std::unordered_set<string> seen;
+        seen.reserve(count);
+        for (size_t index = 0u; index < count; ++index) {
+            prepare(index);
+            auto vertex = vs->evaluate_conditions();
+            auto fragment = fs->evaluate_conditions();
+            auto vertex_key = bits(vertex);
+            auto fragment_key = bits(fragment);
+            auto key = vertex_key + fragment_key;
+            if (seen.insert(key).second) {
+                requests.push_back({std::move(key), std::move(vertex_key), std::move(fragment_key),
+                                    std::move(vertex), std::move(fragment)});
+            }
+        }
+        if (requests.empty()) return 0;
+        std::lock_guard guard(mutex);
+        vector<Request> missing;
+        missing.reserve(requests.size());
+        for (auto &request : requests) {
+            if (!variants.contains(request.key)) missing.push_back(std::move(request));
+        }
+        if (missing.empty()) return 0;
+        vector<string> vertex_keys, fragment_keys;
+        vector<vector<bool>> vertex_conditions, fragment_conditions;
+        std::unordered_map<string, size_t> vertex_indices, fragment_indices;
+        for (auto &request : missing) {
+            if (!vertex_indices.contains(request.vertex_key)) {
+                vertex_indices.emplace(request.vertex_key, vertex_keys.size());
+                vertex_keys.push_back(request.vertex_key);
+                vertex_conditions.push_back(std::move(request.vertex));
+            }
+            if (!fragment_indices.contains(request.fragment_key)) {
+                fragment_indices.emplace(request.fragment_key, fragment_keys.size());
+                fragment_keys.push_back(request.fragment_key);
+                fragment_conditions.push_back(std::move(request.fragment));
+            }
+        }
+        auto vertex_programs = vs->link_many(vertex_conditions, workers);
+        auto fragment_programs = fs->link_many(fragment_conditions, workers);
+        for (auto &request : missing) {
+            auto vertex = vertex_programs.at(vertex_indices.at(request.vertex_key)).modules.at(0);
+            auto fragment = fragment_programs.at(fragment_indices.at(request.fragment_key)).modules.at(0);
+            auto shader = link(std::move(vertex), std::move(fragment));
+            variants.emplace(std::move(request.key), std::move(shader));
+        }
+        return missing.size();
+    }
 };
 
 RasterProgram::RasterProgram(shared_ptr<Function> vertex, shared_ptr<Function> fragment,
@@ -114,6 +182,12 @@ RasterProgram::RasterProgram(shared_ptr<Function> vertex, shared_ptr<Function> f
 const ::RasterPipeline<>::RuntimeShader &RasterProgram::variant() const & {
     if (!stages_) throw std::logic_error("Missing raster program");
     return stages_->select();
+}
+
+size_t RasterProgram::prepare_variants(size_t count, const std::function<void(size_t)> &prepare,
+                                       uint32_t workers) const & {
+    if (!stages_) throw std::logic_error("Missing raster program");
+    return stages_->prepare_variants(count, prepare, workers);
 }
 
 const UniformLayout &RasterProgram::uniforms() const {

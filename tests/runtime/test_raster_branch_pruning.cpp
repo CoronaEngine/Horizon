@@ -61,6 +61,16 @@ int main() {
     };
 
     auto code = compile_raster(vertex, fragment, caps, "branch-pruning-raster");
+    auto configure_variant = [&](size_t index) {
+        host_shift = (index & 1u) != 0u;
+        host_red = (index & 2u) != 0u;
+    };
+    const size_t prepared = code.prepare_variants(4u, configure_variant, 2u);
+    check(prepared == 4u, "raster batch should prepare every host variant");
+    check(code.prepare_variants(4u, configure_variant, 2u) == 0u,
+          "raster batch should reuse already prepared variants");
+    host_shift = false;
+    host_red = true;
     auto invalid = code.variant();
     invalid.vertexAttributes.front().format = static_cast<Pipeline::VertexFormat>(0xff);
     try {

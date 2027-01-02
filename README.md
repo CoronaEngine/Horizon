@@ -24,6 +24,7 @@ gpu.commit().wait();
 ```
 
 - **分支与参数**　每次调用先用 `variant()` 求值主机分支，按当前程序的变体选择或复用原生管线。再用 `encode()` 打包本次参数。遍历全部 `parts` 可处理超过单次工作组数量限制的网格。
+- **批量变体准备**　已知需要哪些 host 分支组合时，可以先用 `program.prepare_variants(count, setup, workers)` 在调用线程按顺序设置条件，再并行链接缺失的变体；完成后仍用 `variant()` 取当前变体。`setup` 执行期间及函数返回前不要修改 host 条件；`workers=0` 自动选择线程数。`RasterProgram` 提供相同接口。
 - **缓冲区**　用 `HardwareBuffer::deviceLocal` 分配设备存储。参数可直接传原生缓冲区。用 `Buffer<T>::view()` 按元素切片，用 `ByteBuffer::view()` 按字节切片。`DynamicBuffer<T>` 描述精度和 AOS 或 SOA 布局，主机编解码交给 `HostDynamicBuffer<T>`。用 `StoragePrecisionPolicy` 指定存储精度，`ComputePipeline<>::capabilities().shaderFloat16` 表示原生半精度能力。
 - **计数与绑定表**　`CountedBuffer` 使用载荷末尾的 4 字节对齐计数器，首次追加前由应用清零。已满时 `push_back` 返回 `UINT32_MAX`。绑定表删槽会压紧索引。再次编码前须恢复捕获时的槽位数量或重新构建 Kernel。
 - **设备能力**　`ComputePipeline<>::capabilities()` 返回设备本地堆总字节数 `deviceLocalMemoryBytes` 和各表实际容量 `bindlessCapacity`。用 `RuntimeShaderLayout` 的集合编号索引容量，2D 和 3D 纹理共用采样表。用 `HardwareImage::supportsFormat(format, usage, linearFiltering)` 查询二维格式支持。
@@ -240,7 +241,7 @@ $examples = Resolve-Path build/examples/release/bin/Release/HorizonExamples.exe
 
 需要比较显示开销时，单独构建并运行 [OcarinaRasterReadbackBenchmark](examples/OcarinaRasterization/README.md#readback-benchmark)。它忽略两个截图变量，在相同的场景和显示配置下，依次测量直接显示和逐帧读回 CPU、重新上传再显示的耗时。
 
-需要分析编译开销时，可单独构建并运行 [OcarinaCompileBenchmark](examples/CompileBenchmark/README.md)。它用“算法变体 × 材质变体”模拟场景打开，比较全量编译与 Ocarina 分支裁剪（按 shader 拆分阶段，或共享同一个阶段）的编译、链接耗时；只在 CPU 上编译，不创建 GPU 管线。本机实测数据和编译速度优化方向见该示例的 README。
+需要分析编译开销时，可单独构建并运行 [OcarinaCompileBenchmark](examples/CompileBenchmark/README.md)。它用“算法变体 × 材质变体”模拟场景打开，比较全量编译与 Ocarina 分支裁剪（按 shader 拆分阶段，或共享同一个阶段）的编译、链接耗时，并测量 module IR cache 和批量并行 link 的收益；只在 CPU 上编译，不创建 GPU 管线。本机实测数据、已落地优化和后续方向见该示例的 README。
 
 窗口标题每半秒更新一次，显示模式、平均帧率和平均帧耗时，例如 `baseline_raster | 125.0 FPS | 8.00 ms`。Baseline 和 DrawStress 的动画从首帧零秒开始。将[主循环](examples/ExampleWindow.h)中的 `fixed_dt` 设为正数可指定动画每帧推进的秒数，帧率和耗时仍按实际时间计算。
 

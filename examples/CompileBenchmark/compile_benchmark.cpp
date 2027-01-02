@@ -60,6 +60,7 @@ struct Options {
     bool local_pruned = true;
     bool shared_pruned = true;
     bool keep_cache = false;
+    int link_workers = 0;
 };
 
 struct Branch {
@@ -364,12 +365,19 @@ Timing measure_local_pruned(const TargetCapabilities &caps, const Options &optio
         require(program.static_variant() == nullptr,
                 "branch pruning was not activated for the local stage: " + name);
 
+        const auto link_start = Clock::now();
+        const size_t prepared = program.prepare_variants(
+            static_cast<size_t>(options.materials),
+            [&](size_t material) { host.select_material(material); },
+            static_cast<uint32_t>(options.link_workers));
+        timing.link_ms += elapsed_ms(link_start);
+        require(prepared == static_cast<size_t>(options.materials),
+                "local branch-pruned batch did not prepare every material variant: " + name);
+
         std::set<std::string> keys;
         for (int material = 0; material < options.materials; ++material) {
             host.select_material(static_cast<size_t>(material));
-            const auto link_start = Clock::now();
             const KernelVariant &variant = program.variant();
-            timing.link_ms += elapsed_ms(link_start);
             require(!variant.compute.spirv.empty(), "local branch-pruned link did not produce SPIR-V: " + name);
             require(keys.insert(variant.key).second,
                     "two local material variants produced the same condition key: " + name);
@@ -399,19 +407,28 @@ Timing measure_shared_pruned(const TargetCapabilities &caps, const Options &opti
     require(program.static_variant() == nullptr,
             "branch pruning was not activated (host branch condition was resolved statically): " + name);
 
+    const size_t algorithm_count = static_cast<size_t>(options.algorithms);
+    const size_t variant_count = algorithm_count * static_cast<size_t>(options.materials);
+    const auto link_start = Clock::now();
+    const size_t prepared = program.prepare_variants(
+        variant_count,
+        [&](size_t index) { host.select(index % algorithm_count, index / algorithm_count); },
+        static_cast<uint32_t>(options.link_workers));
+    timing.link_ms += elapsed_ms(link_start);
+    require(prepared == variant_count,
+            "branch-pruned batch did not prepare every algorithm/material variant: " + name);
+
     std::set<std::string> keys;
     for (int material = 0; material < options.materials; ++material) {
         for (int algorithm = 0; algorithm < options.algorithms; ++algorithm) {
             host.select(static_cast<size_t>(algorithm), static_cast<size_t>(material));
-            const auto link_start = Clock::now();
             const KernelVariant &variant = program.variant();
-            timing.link_ms += elapsed_ms(link_start);
             require(!variant.compute.spirv.empty(), "branch-pruned link did not produce SPIR-V: " + name);
             require(keys.insert(variant.key).second,
                     "two branch-pruned variants produced the same condition key: " + name);
         }
     }
-    require(keys.size() == static_cast<size_t>(options.algorithms) * static_cast<size_t>(options.materials),
+    require(keys.size() == variant_count,
             "branch-pruned variant count does not match the algorithm/material grid: " + name);
     return timing;
 }
@@ -507,6 +524,16 @@ int parse_positive(std::string_view value, std::string_view option) {
     return parsed;
 }
 
+int parse_non_negative(std::string_view value, std::string_view option) {
+    int parsed{};
+    const auto *begin = value.data();
+    const auto *end = begin + value.size();
+    const auto [ptr, error] = std::from_chars(begin, end, parsed);
+    if (error != std::errc{} || ptr != end || parsed < 0)
+        throw std::runtime_error(std::format("{} requires a non-negative integer, got '{}'", option, value));
+    return parsed;
+}
+
 Options parse_options(int argc, char **argv) {
     Options options;
     for (int i = 1; i < argc; ++i) {
@@ -540,6 +567,7 @@ Options parse_options(int argc, char **argv) {
                     "unknown strategy '{}'; expected all, monolithic, local, shared or pruned", strategy));
             }
         } else if (argument == "--keep-cache") options.keep_cache = true;
+        else if (argument == "--link-workers") options.link_workers = parse_non_negative(value(), argument);
         else throw std::runtime_error(std::format("unknown option '{}'", argument));
     }
     if (options.algorithms > static_cast<int>(kMaxBranches) ||
@@ -570,6 +598,7 @@ void print_usage(const char *program) {
               << "                     local: one pruned stage per algorithm\n"
               << "                     shared: one pruned stage for all algorithms and materials\n"
               << "                     pruned: local + shared\n"
+              << "  --link-workers N  worker limit for each pruned batch link (default 0 = auto)\n"
               << "  --keep-cache     keep the private per-run SPIR-V cache\n"
               << "  -h, --help       show this help\n";
 }
@@ -611,7 +640,8 @@ int main(int argc, char **argv) {
         std::cout << "Ocarina compile benchmark\n"
                   << "algorithms=" << options.algorithms << " materials=" << options.materials
                   << " permutations=" << options.algorithms * options.materials
-                  << " revisions=" << options.revisions << " repeats=" << options.repeats << '\n'
+                  << " revisions=" << options.revisions << " repeats=" << options.repeats
+                  << " link_workers=" << options.link_workers << '\n'
                   << "cache=" << cache.string() << " (cold, unique names; process-warm)\n"
                   << "capabilities=synthetic-desktop-vulkan\n"
                   << std::fixed << std::setprecision(3);

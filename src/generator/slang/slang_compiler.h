@@ -58,6 +58,13 @@ public:
     SlangPrunedStage &operator=(const SlangPrunedStage &) = delete;
 
     [[nodiscard]] ShaderProgram link(const vector<bool> &conditions) const noexcept;
+    // Link distinct condition combinations. Module/composite linking stays on
+    // the caller thread; the expensive per-variant getEntryPointCode work runs
+    // on up to \p workers threads (0 selects the hardware concurrency).
+    [[nodiscard]] vector<ShaderProgram> link_many(const vector<vector<bool>> &conditions,
+                                                  uint32_t workers = 0) const;
+    // Evaluate host conditions on the calling thread.
+    [[nodiscard]] vector<bool> evaluate_conditions() const;
     [[nodiscard]] const vector<std::function<bool()>> &conditions() const noexcept;
 
 private:
