@@ -4,9 +4,13 @@
 #include "ast/shader_library.h"
 #include "shader_program.h"
 #include <array>
+#include <cstddef>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace slang { struct IGlobalSession; struct ISession; }
 
@@ -86,6 +90,17 @@ private:
     mutable slang::IGlobalSession *library_global_session_{};
     // Protected by compile_mutex_. No captured resources or native handles.
     mutable unordered_map<uint64_t, string> compute_files_;
+    // Serialized checked-module IR for branch-pruned stages. The cache key is
+    // derived from module content, compiler configuration and module imports;
+    // entries are loaded into each new stage session through Slang's IR API.
+    mutable std::unordered_map<uint64_t, vector<std::byte>> module_ir_blobs_;
+    mutable std::deque<uint64_t> module_ir_order_;
+    mutable size_t module_ir_bytes_{};
+
+    [[nodiscard]] bool load_module_ir(uint64_t key, vector<std::byte> &blob) const;
+    void remember_module_ir(uint64_t key, const vector<std::byte> &blob) const;
+    void store_module_ir(uint64_t key, const vector<std::byte> &blob) const;
+    void drop_module_ir(uint64_t key) const;
 
     slang::IGlobalSession *global_for(const ShaderLibraries &libraries) const noexcept;
     slang::ISession *acquire_session(ShaderExecutionMode mode, const ShaderLibraries &libraries) const noexcept;

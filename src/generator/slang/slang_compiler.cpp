@@ -12,9 +12,11 @@
 #include "core/util/util.h"
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -34,6 +36,10 @@ thread_local ShaderCompilationBatch *current_batch = nullptr;
 
 // Increment on changes to the generated code or resource binding convention.
 constexpr unsigned slang_source_cache_version = 19u;
+// Increment when changing the per-module IR cache format or key composition.
+constexpr uint32_t slang_module_ir_cache_version = 1u;
+constexpr size_t slang_module_ir_max_entries = 256u;
+constexpr size_t slang_module_ir_max_bytes = 64u * 1024u * 1024u;
 // Route any implicit Slang descriptor heap outside Ocarina's explicit sets.
 // Such heaps can be synthesized during lowering and escape module reflection.
 constexpr uint32_t library_heap_set = RuntimeShaderLayout::parameterSet + 1u;
@@ -41,6 +47,23 @@ constexpr uint32_t library_heap_set = RuntimeShaderLayout::parameterSet + 1u;
 string read_source(const fs::path &path) {
     std::ifstream stream(path, std::ios::binary);
     return {std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
+}
+
+fs::path module_ir_path(const SlangCompilerConfig &config, uint64_t key) {
+    return config.cache_directory / "slang_modules" /
+           ocarina::format("ocarina_module_{:x}.slang-module", key);
+}
+
+vector<std::byte> read_module_ir(const fs::path &path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return {};
+    const auto size = file.tellg();
+    if (size <= 0) return {};
+    vector<std::byte> blob(static_cast<size_t>(size));
+    file.seekg(0);
+    file.read(reinterpret_cast<char *>(blob.data()), static_cast<std::streamsize>(blob.size()));
+    if (!file) return {};
+    return blob;
 }
 
 uint64_t builtin_hash(const fs::path &directory) {
@@ -530,6 +553,61 @@ ShaderCompilationBatch::~ShaderCompilationBatch() noexcept {
 SlangShaderCompiler::SlangShaderCompiler(SlangCompilerConfig config) noexcept
     : config_(std::move(config)) {}
 
+bool SlangShaderCompiler::load_module_ir(uint64_t key, vector<std::byte> &blob) const {
+    if (const auto it = module_ir_blobs_.find(key); it != module_ir_blobs_.end()) {
+        blob = it->second;
+        return true;
+    }
+    auto data = read_module_ir(module_ir_path(config_, key));
+    if (data.empty()) return false;
+    blob = data;
+    remember_module_ir(key, data);
+    return true;
+}
+
+void SlangShaderCompiler::remember_module_ir(uint64_t key, const vector<std::byte> &blob) const {
+    if (blob.empty() || blob.size() > slang_module_ir_max_bytes) return;
+    if (const auto it = module_ir_blobs_.find(key); it != module_ir_blobs_.end()) {
+        module_ir_bytes_ -= it->second.size();
+        it->second = blob;
+        module_ir_bytes_ += blob.size();
+        return;
+    }
+    while (!module_ir_order_.empty() &&
+           (module_ir_blobs_.size() >= slang_module_ir_max_entries ||
+            module_ir_bytes_ + blob.size() > slang_module_ir_max_bytes)) {
+        const auto oldest = module_ir_order_.front();
+        module_ir_order_.pop_front();
+        if (const auto it = module_ir_blobs_.find(oldest); it != module_ir_blobs_.end()) {
+            module_ir_bytes_ -= it->second.size();
+            module_ir_blobs_.erase(it);
+        }
+    }
+    module_ir_blobs_.emplace(key, blob);
+    module_ir_order_.push_back(key);
+    module_ir_bytes_ += blob.size();
+}
+
+void SlangShaderCompiler::store_module_ir(uint64_t key, const vector<std::byte> &blob) const {
+    if (blob.empty()) return;
+    const auto path = module_ir_path(config_, key);
+    std::error_code error;
+    fs::create_directories(path.parent_path(), error);
+    write_cache_file(path, blob.data(), blob.size());
+    remember_module_ir(key, blob);
+}
+
+void SlangShaderCompiler::drop_module_ir(uint64_t key) const {
+    if (const auto it = module_ir_blobs_.find(key); it != module_ir_blobs_.end()) {
+        module_ir_bytes_ -= it->second.size();
+        module_ir_blobs_.erase(it);
+        module_ir_order_.erase(std::remove(module_ir_order_.begin(), module_ir_order_.end(), key),
+                               module_ir_order_.end());
+    }
+    std::error_code error;
+    fs::remove(module_ir_path(config_, key), error);
+}
+
 SlangShaderCompiler::~SlangShaderCompiler() noexcept {
     if (global_session_) global_session_->release();
     if (library_global_session_) library_global_session_->release();
@@ -931,6 +1009,16 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
     }
 
     const auto dependency_key = controls.cache_key(builtins, global_for(emitted.libraries), emitted.libraries);
+    // Module identity is deliberately independent of the stage description and
+    // of the other branch bodies. Header dependencies are folded into core and
+    // branch keys because those modules import type_header.
+    const auto module_environment = hash64(
+        slang_module_ir_cache_version, dependency_key, builtins, static_cast<uint32_t>(mode),
+        static_cast<uint32_t>(stage_flag), string_view(label), config_.supports_warp32,
+        config_.supports_native_float32_fma, config_.has_ray_query, config_.has_ray_tracing_pipeline,
+        config_.preserve_float32, config_.preserve_float16, config_.rte_widths,
+        config_.independent_float32_rounding, config_.code_obfuscation, context.argument_uniform_bytes, defines);
+    const auto header_key = hash64(module_environment, string_view("type_header"), header_source);
     auto key = hash64(dependency_key, header_source, core_source,
                       context.description, string_view(label), stage_flag);
     for (size_t index = 0u; index < emitted.branches.size(); ++index) {
@@ -955,26 +1043,49 @@ std::shared_ptr<SlangPrunedStage> SlangShaderCompiler::compile_pruned_impl(
 
     Slang::ComPtr<slang::ISession> session;
     session.attach(create_session(mode, emitted.libraries));
-    auto load_module = [&](const string &name, const string &source) {
+    auto load_module = [&](const string &name, const string &source, uint64_t module_key) {
+        vector<std::byte> cached;
+        if (load_module_ir(module_key, cached)) {
+            Slang::ComPtr<slang::IBlob> blob, diagnostics;
+            blob.attach(slang_createBlob(cached.data(), cached.size()));
+            if (blob) {
+                // ISession keeps ownership of loaded modules; the returned pointer is
+                // borrowed, so let ComPtr add its own reference instead of attaching.
+                Slang::ComPtr<slang::IModule> module;
+                module = session->loadModuleFromIRBlob(name.c_str(), nullptr, blob.get(), diagnostics.writeRef());
+                if (module) return module;
+            }
+            drop_module_ir(module_key);
+        }
         Slang::ComPtr<slang::IBlob> diagnostics;
-        // ISession keeps ownership of loaded modules; the returned pointer is
-        // borrowed, so let ComPtr add its own reference instead of attaching.
         Slang::ComPtr<slang::IModule> module;
         module = session->loadModuleFromSourceString(name.c_str(), nullptr, source.c_str(), diagnostics.writeRef());
         report_diagnostics(diagnostics.get());
         OC_ERROR_IF(!module, "Slang branch-pruning module failed to load: ", name);
+        Slang::ComPtr<slang::IBlob> serialized;
+        const auto serialize_result = module->serialize(serialized.writeRef());
+        if (!SLANG_FAILED(serialize_result) && serialized && serialized->getBufferSize() > 0) {
+            vector<std::byte> blob(static_cast<size_t>(serialized->getBufferSize()));
+            std::memcpy(blob.data(), serialized->getBufferPointer(), blob.size());
+            store_module_ir(module_key, blob);
+        }
         return module;
     };
     const auto modules_start = std::chrono::steady_clock::now();
-    Slang::ComPtr<slang::IModule> header = load_module("type_header", header_source);
+    Slang::ComPtr<slang::IModule> header = load_module("type_header", header_source, header_key);
     auto state = std::make_shared<SlangPrunedStage::State>();
     for (size_t index = 0u; index < emitted.branches.size(); ++index) {
         SlangPrunedStage::State::Branch branch;
-        branch.true_module = load_module("branch_" + std::to_string(index) + "_true", true_sources[index]);
-        branch.false_module = load_module("branch_" + std::to_string(index) + "_false", false_sources[index]);
+        const string true_name = "branch_" + std::to_string(index) + "_true";
+        const string false_name = "branch_" + std::to_string(index) + "_false";
+        const auto true_key = hash64(module_environment, true_name, true_sources[index], header_key);
+        const auto false_key = hash64(module_environment, false_name, false_sources[index], header_key);
+        branch.true_module = load_module(true_name, true_sources[index], true_key);
+        branch.false_module = load_module(false_name, false_sources[index], false_key);
         state->branches.push_back(ocarina::move(branch));
     }
-    Slang::ComPtr<slang::IModule> core = load_module("core_source", core_source);
+    const auto core_key = hash64(module_environment, string_view("core_source"), core_source, header_key);
+    Slang::ComPtr<slang::IModule> core = load_module("core_source", core_source, core_key);
     Slang::ComPtr<slang::IEntryPoint> entry;
     auto result = core->findEntryPointByName("main", entry.writeRef());
     OC_ERROR_IF(SLANG_FAILED(result) || !entry, "Slang branch-pruning entry point missing: main");
