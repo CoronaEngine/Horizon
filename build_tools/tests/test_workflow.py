@@ -125,7 +125,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(target_family_for_target("Horizon"), "engine")
         self.assertEqual(target_family_for_target("HorizonPackageArtifacts"), "engine")
         for target in (
-            "HorizonExamples", "OcarinaRasterizationExample", "OcarinaRasterReadbackBenchmark", "OcarinaRasterScene"
+            "HorizonExamples", "OcarinaRasterizationExample", "OcarinaRasterReadbackBenchmark", "OcarinaRasterScene",
+            "OcarinaCompileBenchmark"
         ):
             with self.subTest(target=target):
                 self.assertEqual(target_family_for_target(target), "examples")

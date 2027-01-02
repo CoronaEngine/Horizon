@@ -240,6 +240,8 @@ $examples = Resolve-Path build/examples/release/bin/Release/HorizonExamples.exe
 
 需要比较显示开销时，单独构建并运行 [OcarinaRasterReadbackBenchmark](examples/OcarinaRasterization/README.md#readback-benchmark)。它忽略两个截图变量，在相同的场景和显示配置下，依次测量直接显示和逐帧读回 CPU、重新上传再显示的耗时。
 
+需要分析编译开销时，可单独构建并运行 [OcarinaCompileBenchmark](examples/CompileBenchmark/README.md)。它用“算法变体 × 材质变体”模拟场景打开，比较全量编译与 Ocarina 分支裁剪（按 shader 拆分阶段，或共享同一个阶段）的编译、链接耗时；只在 CPU 上编译，不创建 GPU 管线。本机实测数据和编译速度优化方向见该示例的 README。
+
 窗口标题每半秒更新一次，显示模式、平均帧率和平均帧耗时，例如 `baseline_raster | 125.0 FPS | 8.00 ms`。Baseline 和 DrawStress 的动画从首帧零秒开始。将[主循环](examples/ExampleWindow.h)中的 `fixed_dt` 设为正数可指定动画每帧推进的秒数，帧率和耗时仍按实际时间计算。
 
 构建实现位于 `build_tools/`：Python 入口、CMake 模块、子模块/二进制依赖准备脚本和构建工具测试均在这里。

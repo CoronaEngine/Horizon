@@ -42,7 +42,8 @@ def target_family_for_target(target: str) -> str:
     if target in {"Horizon", "HorizonPackageArtifacts", "horizon-test-hardware"}:
         return "engine"
     if target in {
-        "HorizonExamples", "OcarinaRasterizationExample", "OcarinaRasterReadbackBenchmark", "OcarinaRasterScene"
+        "HorizonExamples", "OcarinaRasterizationExample", "OcarinaRasterReadbackBenchmark", "OcarinaRasterScene",
+        "OcarinaCompileBenchmark"
     }:
         return "examples"
     if target == "ocarina-tests" or target in TRACE_TEST_TARGETS or target.startswith("test-"):

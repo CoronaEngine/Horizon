@@ -31,7 +31,13 @@ add_executable(OcarinaRasterReadbackBenchmark OcarinaRasterization/benchmark_ras
 target_link_libraries(OcarinaRasterizationExample PRIVATE OcarinaRasterScene)
 target_link_libraries(OcarinaRasterReadbackBenchmark PRIVATE OcarinaRasterScene)
 
-foreach(target IN ITEMS HorizonExamples OcarinaRasterizationExample OcarinaRasterReadbackBenchmark)
+# Compile-only experiment for material/algorithm module separation through Ocarina branch pruning.
+add_executable(OcarinaCompileBenchmark CompileBenchmark/compile_benchmark.cpp)
+target_include_directories(OcarinaCompileBenchmark PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(OcarinaCompileBenchmark PRIVATE ocarina-native)
+
+foreach(target IN ITEMS HorizonExamples OcarinaRasterizationExample OcarinaRasterReadbackBenchmark
+                     OcarinaCompileBenchmark)
     set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 endforeach()
 
